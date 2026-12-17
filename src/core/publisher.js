@@ -10,9 +10,12 @@
  *   rules.json    替换规则数组
  *   manifest.json release_id / generated_at / 每文件 sha256+count（版本/幂等）
  *
- * 关键点：每条书源的 lastUpdateTime 必须随内容变化才递增——APP 靠
+ * 关键点：每条书源的 lastUpdateTime 必须随内容变化"严格递增"——APP 靠
  *   local.lastUpdateTime < remote.lastUpdateTime 判是否更新。
- *   这里用内容指纹映射成一个单调递增的时间戳（从基准时间 + hash 派生偏移）。
+ *   早期实现用「固定基准 + 内容 hash 偏移」，哈希随机导致内容变化后时间戳可能变小、
+ *   且常小于上游自带时间，APP 永不拉取。现改为持久化账本：每条源内容指纹变化时才
+ *   分配新时间戳 = max(上次值+1, 墙上时钟)，保证严格递增且不低于上游原值。
+ *   键顺序稳定（stableStringify），避免字段顺序抖动造成无谓更新。
  */
 
 const crypto = require('node:crypto')
@@ -21,46 +24,100 @@ const path = require('node:path')
 const store = require('./store')
 const { pushLog } = require('./log')
 
-const BASE_TIME = Date.UTC(2026, 0, 1) // 时间戳基准，保证 hash 映射落在其后
+const BASE_TIME = Date.UTC(2026, 0, 1) // 保留：供 fingerprintTimestamp 兼容旧测试
 
 function sha(s) { return crypto.createHash('sha256').update(String(s || '')).digest('hex') }
 
-/** 内容指纹 → 毫秒时间戳（内容不变则不变；不同内容大概率不同） */
+/** 稳定序列化：对象键排序，避免等价内容因键顺序不同产生不同指纹 */
+function stableStringify(v) {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v)
+  if (Array.isArray(v)) return '[' + v.map(stableStringify).join(',') + ']'
+  const out = {}
+  for (const k of Object.keys(v).sort()) out[k] = v[k]
+  return '{' + Object.keys(out).map(k => JSON.stringify(k) + ':' + stableStringify(out[k])).join(',') + '}'
+}
+
+/** 内容指纹（稳定序列化后取 sha256） */
+function contentFingerprint(obj) { return sha(stableStringify(obj)) }
+
+/**
+ * 兼容旧接口：内容指纹 → 毫秒时间戳。
+ * 注意：此函数本身仍非单调，仅供指纹演示/旧单测使用；发布链路已改用
+ * allocateUpdateTime 的持久化账本保证严格递增。
+ */
 function fingerprintTimestamp(obj) {
-  const h = sha(JSON.stringify(obj))
-  const offset = parseInt(h.slice(0, 12), 16) % (365 * 24 * 3600 * 1000) // 一年内偏移
+  const h = sha(stableStringify(obj))
+  const offset = parseInt(h.slice(0, 12), 16) % (365 * 24 * 3600 * 1000)
   return BASE_TIME + offset
 }
 
-/** 只保留健康源（ok/weak），去掉内部 _meta 字段 */
-function exportSources(pool) {
-  return pool
+/** 读取发布时间账本 { [id]: { fp, ts } } */
+function loadUpdateLedger() {
+  return store.readJson(store.dataPath('publish', 'update-ledger.json'), {})
+}
+
+/**
+ * 为一条源分配 lastUpdateTime。
+ * - 内容指纹没变 → 沿用旧时间戳（APP 不会重复拉取）；
+ * - 首次出现或内容变了 → 新时间戳 = max(上游原值+1, 上次值+1, 墙上时钟)，严格递增。
+ */
+function allocateUpdateTime(id, content, originTime, ledger, dirty) {
+  const fp = contentFingerprint(content)
+  const prev = ledger[id]
+  if (prev && prev.fp === fp && Number(prev.ts) > 0) return Number(prev.ts)
+  const origin = Number(originTime) > 0 ? Number(originTime) : 0
+  const last = prev && Number(prev.ts) > 0 ? Number(prev.ts) : 0
+  const ts = Math.max(Date.now(), origin + 1, last + 1)
+  ledger[id] = { fp, ts }
+  if (dirty) dirty.add(id)
+  return ts
+}
+
+/**
+ * 只保留健康源（ok/weak），去掉内部 _meta 字段
+ * @param ledger 可选：发布账本；不传时按内容生成但保证同内容稳定（单测用）
+ */
+function exportSources(pool, ledger, dirty) {
+  const ownLedger = ledger || {}
+  const ownDirty = dirty || new Set()
+  const out = pool
     .filter(s => {
       const st = (s._meta && s._meta.health && s._meta.health.status) || 'ok'
       return st === 'ok' || st === 'weak'
     })
     .map(s => {
-      const out = {}
-      for (const k of Object.keys(s)) if (k !== '_meta') out[k] = s[k]
-      out.enabled = s.enabled !== false
-      out.lastUpdateTime = fingerprintTimestamp({ url: s.bookSourceUrl, rules: s.ruleSearch, toc: s.ruleToc, content: s.ruleContent })
-      return out
+      const o = {}
+      for (const k of Object.keys(s)) if (k !== '_meta') o[k] = s[k]
+      o.enabled = s.enabled !== false
+      const content = { url: s.bookSourceUrl, rules: s.ruleSearch, toc: s.ruleToc, content: s.ruleContent, info: s.ruleBookInfo, header: s.header, group: s.bookSourceGroup, name: s.bookSourceName }
+      o.lastUpdateTime = allocateUpdateTime('src:' + s.bookSourceUrl, content, s.lastUpdateTime, ownLedger, ownDirty)
+      return o
     })
     .sort((a, b) => (b.weight || 0) - (a.weight || 0))
+  if (!ledger) attachPendingLedger(out, ownLedger, ownDirty)
+  return out
 }
 
-function exportRss(pool) {
-  return pool
+/** 单测等不传 ledger 的场景：把本次账本挂到返回数组上供 publishAll 之外使用（无副作用落盘） */
+function attachPendingLedger(arr, ledger, dirty) { Object.defineProperty(arr, '_updateLedger', { value: { ledger, dirty }, enumerable: false }) }
+
+function exportRss(pool, ledger, dirty) {
+  const ownLedger = ledger || {}
+  const ownDirty = dirty || new Set()
+  const out = pool
     .filter(s => {
       const st = (s._meta && s._meta.rssHealth && s._meta.rssHealth.status) || 'ok'
       return st === 'ok' || st === 'weak'
     })
     .map(s => {
-      const out = {}
-      for (const k of Object.keys(s)) if (k !== '_meta') out[k] = s[k]
-      out.lastUpdateTime = fingerprintTimestamp({ url: s.sourceUrl, rules: s.ruleArticles, title: s.ruleTitle })
-      return out
+      const o = {}
+      for (const k of Object.keys(s)) if (k !== '_meta') o[k] = s[k]
+      const content = { url: s.sourceUrl, rules: s.ruleArticles, title: s.ruleTitle }
+      o.lastUpdateTime = allocateUpdateTime('rss:' + s.sourceUrl, content, s.lastUpdateTime, ownLedger, ownDirty)
+      return o
     })
+  if (!ledger) attachPendingLedger(out, ownLedger, ownDirty)
+  return out
 }
 
 function exportRules(pool) {
@@ -82,11 +139,20 @@ function publishAll() {
   const pubDir = store.dataPath('publish')
   fs.mkdirSync(pubDir, { recursive: true })
 
+  const ledger = loadUpdateLedger()
+  const dirty = new Set()
   const files = {
-    'sources.json': exportSources(store.loadPool('sources')),
-    'rss.json': exportRss(store.loadPool('subscriptions')),
+    'sources.json': exportSources(store.loadPool('sources'), ledger, dirty),
+    'rss.json': exportRss(store.loadPool('subscriptions'), ledger, dirty),
     'rules.json': exportRules(store.loadPool('rules'))
   }
+  // 清理账本里已不在池中的条目（软删除/移除的源），避免无限增长
+  const liveKeys = new Set([
+    ...files['sources.json'].map(s => 'src:' + s.bookSourceUrl),
+    ...files['rss.json'].map(s => 'rss:' + s.sourceUrl)
+  ])
+  for (const k of Object.keys(ledger)) if (!liveKeys.has(k)) { delete ledger[k]; dirty.add(k) }
+  if (dirty.size) store.atomicWriteJson(path.join(pubDir, 'update-ledger.json'), ledger)
   const generatedAt = new Date().toISOString()
   const fileMeta = {}
   for (const [name, data] of Object.entries(files)) {
@@ -106,4 +172,4 @@ function publishAll() {
   return manifest
 }
 
-module.exports = { publishAll, exportSources, exportRss, exportRules, fingerprintTimestamp }
+module.exports = { publishAll, exportSources, exportRss, exportRules, fingerprintTimestamp, stableStringify, contentFingerprint, allocateUpdateTime, loadUpdateLedger }

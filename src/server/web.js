@@ -7,6 +7,7 @@
 const http = require('node:http')
 const fs = require('node:fs')
 const path = require('node:path')
+const crypto = require('node:crypto')
 const store = require('../core/store')
 const net = require('../core/net')
 const log = require('../core/log')
@@ -18,6 +19,7 @@ const ruleChecker = require('../core/ruleChecker')
 const publisher = require('../core/publisher')
 const scheduler = require('../core/scheduler')
 const parser = require('../core/parser')
+const { withLock } = require('../core/lock')
 
 const PORT = Number(process.env.PORT || 8736)
 const PUBLIC_PORT = Number(process.env.PUBLIC_PORT || 0)
@@ -89,6 +91,29 @@ function readBody(req) {
   })
 }
 
+// ---------- 鉴权（Basic Auth；仅当配置了密码才启用；/publish/* 与 /api/health 永远公开） ----------
+function safeEqual(a, b) {
+  const ba = Buffer.from(String(a)), bb = Buffer.from(String(b))
+  if (ba.length !== bb.length) return false
+  try { return crypto.timingSafeEqual(ba, bb) } catch (e) { return false }
+}
+function checkBasicAuth(req) {
+  const needed = !!(cfg.auth && cfg.auth.password)
+  if (!needed) return true // 未设密码保持开放，避免升级后把自己锁在外面
+  const h = (req.headers && req.headers.authorization) || ''
+  if (!h.startsWith('Basic ')) return false
+  let u = '', p = ''
+  try { const s = Buffer.from(h.slice(6), 'base64').toString('utf-8'); const i = s.indexOf(':'); u = s.slice(0, i); p = s.slice(i + 1) } catch (e) { return false }
+  return safeEqual(u, cfg.auth.user || 'admin') && safeEqual(p, cfg.auth.password)
+}
+/** 公开路径：手机订阅、健康检查、CORS 预检 */
+function isPublicPath(url, method) {
+  if (method === 'OPTIONS') return true
+  if (url.pathname.startsWith('/publish/')) return true
+  if (url.pathname === '/api/health') return true
+  return false
+}
+
 // ---------- 路由 ----------
 const routes = {
   'GET /api/health': async () => ({
@@ -142,95 +167,112 @@ const routes = {
 
   'POST /api/collect': async (req) => {
     const body = await readBody(req)
-    store.backupPool('before-collect')
-    const ups = loadUpstreams().filter(u => !body.upstreamId || u.id === body.upstreamId)
-    const state = store.loadState()
-    const r = await collector.collectAll(cfg.collect, ups, state)
-    const merged = mergeCollected(r.items)
-    state.lastCollect = Date.now()
-    store.saveState(state)
-    log.pushLog({ module: '采集', level: 'info', msg: `采集完成，新增书源 ${merged.addedSources}，订阅 ${merged.addedSubscriptions}，规则 ${merged.addedRules}` })
-    return { ok: true, results: r.results, ...merged }
+    return withLock('write:all', async () => {
+      store.backupPool('before-collect')
+      const ups = loadUpstreams().filter(u => !body.upstreamId || u.id === body.upstreamId)
+      const state = store.loadState()
+      const r = await collector.collectAll(cfg.collect, ups, state)
+      const merged = mergeCollected(r.items)
+      state.lastCollect = Date.now()
+      store.saveState(state)
+      log.pushLog({ module: '采集', level: 'info', msg: `采集完成，新增书源 ${merged.addedSources}，更新 ${merged.updatedSources || 0}，订阅 ${merged.addedSubscriptions}，规则 ${merged.addedRules}` })
+      return { ok: true, results: r.results, ...merged }
+    })
   },
 
   'POST /api/check': async (req) => {
     const body = await readBody(req)
-    const all = store.loadPool('sources')
-    // 只在选中的子集上测活，但回写必须落到完整池子（避免 limit 切片覆盖整池）
-    let targets = all
-    if (body.id) targets = targets.filter(s => s.bookSourceUrl === body.id)
-    if (body.limit) targets = targets.slice(0, Number(body.limit))
-    const kwPath = path.join(CONFIG_DIR, 'keywords.json')
-    const kwConfig = fs.existsSync(kwPath) ? JSON.parse(fs.readFileSync(kwPath, 'utf-8')) : {}
-    let checked = 0
-    const summary = {}
-    await checker.checkAll(targets, cfg.check, kwConfig, (source, result, changed) => {
-      checked++
-      summary[result.status] = (summary[result.status] || 0) + 1
+    return withLock('write:all', async () => {
+      const all = store.loadPool('sources')
+      // 只在选中的子集上测活，但回写必须落到完整池子（避免 limit 切片覆盖整池）
+      let targets = all
+      if (body.id) targets = targets.filter(s => s.bookSourceUrl === body.id)
+      if (body.limit) targets = targets.slice(0, Number(body.limit))
+      const kwPath = path.join(CONFIG_DIR, 'keywords.json')
+      const kwConfig = fs.existsSync(kwPath) ? JSON.parse(fs.readFileSync(kwPath, 'utf-8')) : {}
+      let checked = 0
+      const summary = {}
+      // force=强制重测（忽略当日已测与退避）
+      const checkCfg = Object.assign({}, cfg.check, body.force ? { force: true } : {})
+      if (body.ids && Array.isArray(body.ids)) {
+        const idSet = new Set(body.ids)
+        targets = targets.filter(s => idSet.has(s.bookSourceUrl))
+      }
+      await checker.checkAll(targets, checkCfg, kwConfig, (source, result, changed) => {
+        checked++
+        summary[result.status] = (summary[result.status] || 0) + 1
+      })
+      // targets 里的对象引用就是 all 里的同一批对象，checkAll 已原地改好，保存完整 all
+      store.savePool('sources', all)
+      return { ok: true, checked, summary }
     })
-    // targets 里的对象引用就是 all 里的同一批对象，checkAll 已原地改好，保存完整 all
-    store.savePool('sources', all)
-    return { ok: true, checked, summary }
   },
 
   'POST /api/check/rss': async (req) => {
     const body = await readBody(req)
-    const all = store.loadPool('subscriptions')
-    let targets = all
-    if (body.id) targets = targets.filter(s => s.sourceUrl === body.id)
-    if (body.limit) targets = targets.slice(0, Number(body.limit))
-    let checked = 0
-    const summary = {}
-    for (const s of targets) {
-      const r = await rssChecker.checkRssOne(s, cfg.check)
-      checked++
-      summary[r.status] = (summary[r.status] || 0) + 1
-      s._meta = s._meta || {}
-      // 防旧结果覆盖：ruleHash/sortUrlHash 一致才写
-      const prev = s._meta.rssHealth || {}
-      if (!prev.ruleHash || prev.ruleHash === r.ruleHash) s._meta.rssHealth = r
-      if (cfg.check.jitterMs) await new Promise(res => setTimeout(res, Math.floor(Math.random() * cfg.check.jitterMs)))
-    }
-    store.savePool('subscriptions', all)
-    return { ok: true, checked, summary }
+    return withLock('write:all', async () => {
+      const all = store.loadPool('subscriptions')
+      let targets = all
+      if (body.id) targets = targets.filter(s => s.sourceUrl === body.id)
+      if (body.limit) targets = targets.slice(0, Number(body.limit))
+      let checked = 0
+      const summary = {}
+      for (const s of targets) {
+        const r = await rssChecker.checkRssOne(s, cfg.check)
+        checked++
+        summary[r.status] = (summary[r.status] || 0) + 1
+        s._meta = s._meta || {}
+        // 防旧结果覆盖：ruleHash/sortUrlHash 一致才写
+        const prev = s._meta.rssHealth || {}
+        if (!prev.ruleHash || prev.ruleHash === r.ruleHash) s._meta.rssHealth = r
+        if (cfg.check.jitterMs) await new Promise(res => setTimeout(res, Math.floor(Math.random() * cfg.check.jitterMs)))
+      }
+      store.savePool('subscriptions', all)
+      return { ok: true, checked, summary }
+    })
   },
 
   'POST /api/check/rules': async (req) => {
     const body = await readBody(req)
-    const all = store.loadPool('rules')
-    let targets = all
-    if (body.limit) targets = targets.slice(0, Number(body.limit))
-    // 样本可从请求体传（bookName/origin/title/content），无样本则仅语法校验
-    const sample = body.sample || null
-    let checked = 0
-    const summary = {}
-    for (const r of targets) {
-      const out = ruleChecker.checkRuleOne(r, sample)
-      checked++
-      summary[out.status] = (summary[out.status] || 0) + 1
-      r._meta = r._meta || {}
-      r._meta.ruleHealth = out
-    }
-    store.savePool('rules', all)
-    return { ok: true, checked, summary }
+    return withLock('write:all', async () => {
+      const all = store.loadPool('rules')
+      let targets = all
+      if (body.limit) targets = targets.slice(0, Number(body.limit))
+      // 样本可从请求体传（bookName/origin/title/content），无样本则仅语法校验
+      const sample = body.sample || null
+      let checked = 0
+      const summary = {}
+      for (const r of targets) {
+        const out = ruleChecker.checkRuleOne(r, sample)
+        checked++
+        summary[out.status] = (summary[out.status] || 0) + 1
+        r._meta = r._meta || {}
+        r._meta.ruleHealth = out
+      }
+      store.savePool('rules', all)
+      return { ok: true, checked, summary }
+    })
   },
 
   'POST /api/publish': async (req) => {
-    const manifest = publisher.publishAll()
-    // 用请求 Host 动态生成订阅 URL：手机用哪个 IP/域名访问，就返回对应的地址
-    const rawHost = (req && req.headers && req.headers.host) || `127.0.0.1:${PORT}`
-    const host = rawHost.includes(':') && !rawHost.startsWith('[') ? rawHost : `${rawHost}:${PORT}`
-    const base = `http://${host}/publish`
-    return { ok: true, manifest, urls: {
-      sources: `${base}/sources.json`,
-      rss: `${base}/rss.json`,
-      rules: `${base}/rules.json`,
-      manifest: `${base}/manifest.json`
-    } }
+    return withLock('write:all', async () => {
+      const manifest = publisher.publishAll()
+      // 用请求 Host 动态生成订阅 URL：手机用哪个 IP/域名访问，就返回对应的地址
+      const rawHost = (req && req.headers && req.headers.host) || `127.0.0.1:${PORT}`
+      const host = rawHost.includes(':') && !rawHost.startsWith('[') ? rawHost : `${rawHost}:${PORT}`
+      const base = `http://${host}/publish`
+      return { ok: true, manifest, urls: {
+        sources: `${base}/sources.json`,
+        rss: `${base}/rss.json`,
+        rules: `${base}/rules.json`,
+        manifest: `${base}/manifest.json`
+      } }
+    })
   },
 
   'POST /api/reload-config': async () => {
     cfg = loadConfig()
+    applyScheduler()
     return { ok: true, msg: '配置已重载', port: cfg.server.port }
   },
 
@@ -252,13 +294,24 @@ const routes = {
   // 接收配置补丁，深合并进用户覆盖层 data/config.json，随后热重载
   'POST /api/config': async (req) => {
     const body = await readBody(req)
-    const patch = body && body.config ? body.config : body
+    let patch = body && body.config ? body.config : body
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return { ok: false, error: '配置格式错误' }
+    // 敏感字段若为脱敏占位 ********，跳过不写回（防止直接调 API 把真密码/token 覆盖成星号）
+    const stripMasked = (o) => {
+      if (!o || typeof o !== 'object' || Array.isArray(o)) return
+      for (const k of Object.keys(o)) {
+        if (/password|token|secret/i.test(k) && o[k] === '********') { delete o[k]; continue }
+        if (o[k] && typeof o[k] === 'object') stripMasked(o[k])
+      }
+    }
+    patch = JSON.parse(JSON.stringify(patch)) // 不改调用方对象
+    stripMasked(patch)
     const userFile = store.dataPath('config.json')
     const user = fs.existsSync(userFile) ? JSON.parse(fs.readFileSync(userFile, 'utf-8')) : {}
     const merged = deepMerge(user, patch)
     store.atomicWriteJson(userFile, merged)
     cfg = loadConfig()
+    applyScheduler()
     log.pushLog({ module: '设置', level: 'info', msg: '配置已保存并重载' })
     return { ok: true, msg: '配置已保存并重载' }
   },
@@ -274,16 +327,103 @@ function loadUpstreams() {
   catch (e) { return [] }
 }
 
+// ---------- 调度器（模块级，供配置热重建） ----------
+let sch = null
+const KW_PATH = path.join(CONFIG_DIR, 'keywords.json')
+
+/** 构造定时任务集合；每个任务体都包进 write:all 锁，与手动 API 串行，避免并发覆盖池子 */
+function buildSchedulerTasks() {
+  return {
+    collect: async () => withLock('write:all', async () => {
+      store.backupPool('scheduled-collect')
+      const state = store.loadState()
+      const r = await collector.collectAll(cfg.collect, loadUpstreams(), state)
+      mergeCollected(r.items)
+      state.lastCollect = Date.now()
+      store.saveState(state)
+    }),
+    check: async () => withLock('write:all', async () => {
+      const kw = fs.existsSync(KW_PATH) ? JSON.parse(fs.readFileSync(KW_PATH, 'utf-8')) : {}
+      const pool = store.loadPool('sources')
+      await checker.checkAll(pool, cfg.check, kw)
+      store.savePool('sources', pool)
+    }),
+    checkRss: async () => withLock('write:all', async () => {
+      const pool = store.loadPool('subscriptions')
+      for (const s of pool) {
+        const r = await rssChecker.checkRssOne(s, cfg.check)
+        s._meta = s._meta || {}
+        const prev = s._meta.rssHealth || {}
+        if (!prev.ruleHash || prev.ruleHash === r.ruleHash) s._meta.rssHealth = r
+      }
+      store.savePool('subscriptions', pool)
+    }),
+    publish: async () => withLock('write:all', async () => { publisher.publishAll() })
+  }
+}
+
+function buildSchedulerIntervals() {
+  return {
+    collect: cfg.collect.intervalHours,
+    check: cfg.check.intervalHours,
+    checkRss: cfg.scheduler.checkRssIntervalHours,
+    publish: cfg.scheduler.publishIntervalHours
+  }
+}
+
+/** 按当前 cfg 应用调度：关闭则停，开启则启动或热重建 */
+function applyScheduler() {
+  const enabled = !!(cfg.scheduler && cfg.scheduler.enabled)
+  if (!enabled) {
+    if (sch) { sch.stop(); log.pushLog({ module: '调度', level: 'info', msg: '定时调度已关闭' }) }
+    return
+  }
+  if (!sch) {
+    sch = scheduler.createScheduler(store, cfg, { proxyHealthy: () => !!(net.getProxy && net.getProxy()) })
+    sch.start(buildSchedulerTasks(), buildSchedulerIntervals())
+    log.pushLog({ module: '调度', level: 'info', msg: '定时调度已启用' })
+  } else {
+    sch.reconfigure(buildSchedulerTasks(), buildSchedulerIntervals())
+  }
+}
+
 /** 把采集结果按类型去重合并入三个池子（/api/collect 与定时采集共用） */
 function mergeCollected(items) {
   const pool = store.loadPool('sources')
-  let addedSources = 0
-  const subItems = [], ruleItems = []
+  let addedSources = 0, updatedSources = 0
+  const subItems = [], ruleItems = [], sourceItems = []
   for (const it of items || []) {
     if (it._kind === 'rssSource') { subItems.push(it); continue }
     if (it._kind === 'replaceRule') { ruleItems.push(it); continue }
-    const d = dedupe.dedupeSources([it], pool)
-    if (d.kept.length) { pool.push(d.kept[0]); addedSources++ }
+    sourceItems.push(it)
+  }
+  // 一次性批量去重：采集项之间先按 better 合并，再按 URL 与现有池比较。
+  // 关键：池里已有同 URL 的项只做"原位替换"，绝不 push，否则产生同 URL 两条、统计虚高。
+  if (sourceItems.length) {
+    const byUrl = new Map()
+    for (let i = 0; i < pool.length; i++) if (pool[i].bookSourceUrl) byUrl.set(pool[i].bookSourceUrl, i)
+    const pending = new Map()
+    for (const it of sourceItems) {
+      const key = it.bookSourceUrl
+      if (!key) continue
+      const prev = pending.get(key)
+      pending.set(key, prev ? dedupe.better(prev, it) : it)
+    }
+    for (const [url, item] of pending) {
+      const idx = byUrl.get(url)
+      if (idx === undefined) {
+        pool.push(item)
+        byUrl.set(url, pool.length - 1)
+        addedSources++
+      } else if (dedupe.better(pool[idx], item) === item) {
+        // 采到的更好 → 原位替换；继承旧测活状态（内容指纹变了会被版本保护自动重测）
+        const oldMeta = pool[idx]._meta
+        if (oldMeta && oldMeta.health && item._meta && !item._meta.health) item._meta.health = oldMeta.health
+        pool[idx] = item
+        updatedSources++
+      }
+      // 池里的更好 → 保留原样，什么都不做
+    }
   }
   store.savePool('sources', pool)
   if (subItems.length) {
@@ -298,13 +438,24 @@ function mergeCollected(items) {
     for (const r of ruleItems) { const k = r.name + '|' + r.pattern; if (!seen.has(k)) { cur.push(r); seen.add(k) } }
     store.savePool('rules', cur)
   }
-  return { addedSources, addedSubscriptions: subItems.length, addedRules: ruleItems.length }
+  return { addedSources, updatedSources, addedSubscriptions: subItems.length, addedRules: ruleItems.length }
 }
 
 // ---------- 服务器 ----------
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost')
   const key = req.method + ' ' + url.pathname
+
+  // 鉴权：管理台页面与所有管理 API 需 Basic Auth（浏览器弹原生框，登录后 fetch 自动带凭据）；
+  // /publish/* 与 /api/health 公开，保证手机 Legado 订阅不受影响。
+  if (!isPublicPath(url, req.method) && !checkBasicAuth(req)) {
+    res.writeHead(401, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'WWW-Authenticate': 'Basic realm="booksource-hub", charset="UTF-8"',
+      'Cache-Control': 'no-store'
+    })
+    return res.end(JSON.stringify({ ok: false, error: '需要登录' }))
+  }
 
   if (key === 'GET /api/events') {
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Connection': 'keep-alive' })
@@ -359,43 +510,11 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, '0.0.0.0', () => {
   log.pushLog({ module: '系统', level: 'info', msg: `booksource-hub 监听 0.0.0.0:${PORT}` })
   console.log(`[booksource-hub] listening on 0.0.0.0:${PORT}`)
+  if (!(cfg.auth && cfg.auth.password)) {
+    log.pushLog({ module: '安全', level: 'warn', msg: '未设置 ADMIN_PASSWORD / auth.password，管理台无鉴权（同网段任何人可改配置）。建议设置密码后重启。' })
+    console.warn('[booksource-hub] WARNING: 未设置管理密码，管理台无鉴权暴露在 0.0.0.0')
+  }
 
   // 定时调度（默认关闭；data/config.json 里 scheduler.enabled=true 打开）
-  if (cfg.scheduler && cfg.scheduler.enabled) {
-    const sch = scheduler.createScheduler(store, cfg)
-    const kwPath = path.join(CONFIG_DIR, 'keywords.json')
-    sch.start({
-      collect: async () => {
-        store.backupPool('scheduled-collect')
-        const state = store.loadState()
-        const r = await collector.collectAll(cfg.collect, loadUpstreams(), state)
-        mergeCollected(r.items)
-        state.lastCollect = Date.now()
-        store.saveState(state)
-      },
-      check: async () => {
-        const kw = fs.existsSync(kwPath) ? JSON.parse(fs.readFileSync(kwPath, 'utf-8')) : {}
-        const pool = store.loadPool('sources')
-        await checker.checkAll(pool, cfg.check, kw)
-        store.savePool('sources', pool)
-      },
-      checkRss: async () => {
-        const pool = store.loadPool('subscriptions')
-        for (const s of pool) {
-          const r = await rssChecker.checkRssOne(s, cfg.check)
-          s._meta = s._meta || {}
-          const prev = s._meta.rssHealth || {}
-          if (!prev.ruleHash || prev.ruleHash === r.ruleHash) s._meta.rssHealth = r
-        }
-        store.savePool('subscriptions', pool)
-      },
-      publish: async () => { publisher.publishAll() }
-    }, {
-      collect: cfg.collect.intervalHours,
-      check: cfg.check.intervalHours,
-      checkRss: cfg.scheduler.checkRssIntervalHours,
-      publish: cfg.scheduler.publishIntervalHours
-    })
-    log.pushLog({ module: '系统', level: 'info', msg: '定时调度已启用' })
-  }
+  applyScheduler()
 })

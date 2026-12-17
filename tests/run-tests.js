@@ -12,12 +12,17 @@ const rssChecker = require('../src/core/rssChecker')
 const ruleChecker = require('../src/core/ruleChecker')
 const schedulerLib = require('../src/core/scheduler')
 const publisher = require('../src/core/publisher')
+const net = require('../src/core/net')
+const { withLock } = require('../src/core/lock')
 
 let pass = 0, fail = 0
 function t(name, fn) {
   try { fn(); console.log('  ✓ ' + name); pass++ }
   catch (e) { console.log('  ✗ ' + name + ' → ' + e.message); fail++ }
 }
+// 异步断言队列：在文件末尾统一 await 后再统计
+const asyncTests = []
+function ta(name, fn) { asyncTests.push({ name, fn }) }
 
 console.log('parser:')
 t('解析书源数组', () => {
@@ -139,6 +144,25 @@ t('轻失败保护：瞬时失败不推翻已验证 ok', () => {
   assert.equal(src._meta.health.status, 'ok')
   assert.equal(src._meta.health.retryAfterHours, 1)
 })
+// 端到端验证 #2：checkOne 必须把 doSearch 的 transient 标记透传出来，
+// 否则 applyHealth 的保护拿不到标记，网络抖动就会把 ok 打成 dead。
+ta('checkOne 透传 transient（超时不误杀）', async () => {
+  const orig = { doh: net.dohLookup, resolve: net.resolveHostIps, rl: net.rateLimitAcquire, fetch: net.fetchWithTimeout }
+  net.dohLookup = async () => ({ ok: true })
+  net.resolveHostIps = async () => ({ ok: true, ips: ['8.8.8.8'] })
+  net.rateLimitAcquire = async () => {}
+  net.fetchWithTimeout = async () => { const e = new Error('abort/timeout'); throw e }
+  try {
+    const src = { bookSourceUrl: 'https://test-transient.com', bookSourceName: 'T', searchUrl: 'https://test-transient.com/search?q={{key}}', _meta: { sha256: 'H', mediaType: 'text' } }
+    const r = await checker.checkOne(src, { timeoutMs: 1000 }, { generic: ['重生'] })
+    assert.equal(r.transient, true, 'checkOne 返回值必须带 transient=true')
+    const after = { bookSourceName: 'T', _meta: { sha256: 'H', health: { status: 'ok', revision: 'H', checkedAt: 1 } } }
+    checker.applyHealth(after, r, {})
+    assert.equal(after._meta.health.status, 'ok', '瞬时失败后已验证 ok 必须保留')
+  } finally {
+    net.dohLookup = orig.doh; net.resolveHostIps = orig.resolve; net.rateLimitAcquire = orig.rl; net.fetchWithTimeout = orig.fetch
+  }
+})
 t('退避阶梯 1/6/24/72/168', () => {
   assert.deepEqual(checker.COOL_DOWN_HOURS, [1, 6, 24, 72, 168])
   assert.equal(checker.backoffHours(1), 1)
@@ -209,6 +233,28 @@ t('调度器退避：失败越多间隔越长', () => {
   assert.ok(backed > normal)
   assert.ok(typeof sch.start === 'function' && typeof sch.stop === 'function')
 })
+t('调度器状态落盘：恢复 lastRun/fails', () => {
+  let saved = null
+  const fakeStore = {
+    dataPath: (f) => 'fake/' + f,
+    readJson: () => ({ collect: { lastRun: 12345, fails: 2, lastOk: 1, lastResult: { ok: false, attempts: 2 } } }),
+    atomicWriteJson: (f, obj) => { saved = obj }
+  }
+  const sch = schedulerLib.createScheduler(fakeStore, {})
+  assert.equal(sch.state.collect.lastRun, 12345, '启动应恢复持久化的 lastRun')
+  assert.equal(sch.state.collect.fails, 2, '启动应恢复失败次数')
+  sch.savePersist()
+  assert.ok(saved && saved.collect && saved.collect.lastRun === 12345, 'savePersist 应落盘')
+})
+t('调度器 reconfigure 存在且可热重建', () => {
+  const sch = schedulerLib.createScheduler({}, {})
+  assert.equal(typeof sch.reconfigure, 'function')
+  let ran = 0
+  sch.start({ collect: async () => { ran++ } }, { collect: 24 })
+  assert.ok(sch.state.collect)
+  sch.reconfigure({ collect: async () => { ran++ } }, { collect: 48 })
+  sch.stop()
+})
 
 console.log('publisher:')
 t('内容指纹时间戳稳定且随内容变化', () => {
@@ -216,6 +262,29 @@ t('内容指纹时间戳稳定且随内容变化', () => {
   const t1 = publisher.fingerprintTimestamp(a)
   assert.equal(publisher.fingerprintTimestamp(a), t1)
   assert.notEqual(publisher.fingerprintTimestamp({ url: 'https://a.com', rules: 'y' }), t1)
+})
+t('稳定序列化：键顺序不同指纹一致', () => {
+  assert.equal(publisher.stableStringify({ a: 1, b: 2 }), publisher.stableStringify({ b: 2, a: 1 }))
+  assert.equal(publisher.contentFingerprint({ a: 1, b: 2 }), publisher.contentFingerprint({ b: 2, a: 1 }))
+})
+t('发布时间严格递增：内容变化时间变大，同内容不变', () => {
+  const ledger = {}
+  const dirty = new Set()
+  const content1 = { url: 'u', rules: 'r1' }
+  const t1 = publisher.allocateUpdateTime('src:u', content1, 0, ledger, dirty)
+  const t2 = publisher.allocateUpdateTime('src:u', content1, 0, ledger, dirty) // 同内容
+  assert.equal(t2, t1, '同内容应沿用旧时间戳')
+  const content2 = { url: 'u', rules: 'r2' }
+  const t3 = publisher.allocateUpdateTime('src:u', content2, 0, ledger, dirty)
+  assert.ok(t3 > t2, '内容变化后时间戳必须严格变大')
+  const t4 = publisher.allocateUpdateTime('src:u', { url: 'u', rules: 'r1' }, 0, ledger, dirty)
+  assert.ok(t4 > t3, '内容改回去也要比上一次大（不能回退）')
+})
+t('发布时间不低于上游原始时间戳', () => {
+  const ledger = {}
+  const origin = Date.now() + 86400000 // 上游给了一个未来时间
+  const t1 = publisher.allocateUpdateTime('src:z', { url: 'z' }, origin, ledger, new Set())
+  assert.ok(t1 > origin, '必须大于上游原值，APP 才能判为更新')
 })
 t('只发布健康源，剔内部字段，补 lastUpdateTime', () => {
   const pool = [
@@ -273,5 +342,34 @@ t('classifySource 返回完整分类', () => {
   assert.equal(c.rawFormat, 'legado-json')
 })
 
-console.log(`\n结果: ${pass} 通过 / ${fail} 失败`)
-process.exit(fail ? 1 : 0)
+// 统一执行异步断言
+;(async () => {
+  for (const { name, fn } of asyncTests) {
+    try { await fn(); console.log('  ✓ ' + name); pass++ }
+    catch (e) { console.log('  ✗ ' + name + ' → ' + e.message); fail++ }
+  }
+  // 锁相关测试（内联，避免 ta 队列顺序影响）
+  try {
+    const order = []
+    const tasks = [1, 2, 3].map(i => withLock('k', async () => {
+      order.push('start' + i)
+      await new Promise(r => setTimeout(r, 5 - i))
+      order.push('end' + i)
+    }))
+    await Promise.all(tasks)
+    assert.deepEqual(order, ['start1', 'end1', 'start2', 'end2', 'start3', 'end3'], '同 key 必须严格串行')
+    console.log('  ✓ 任务锁：同 key 严格串行'); pass++
+  } catch (e) { console.log('  ✗ 任务锁：同 key 严格串行 → ' + e.message); fail++ }
+  try {
+    // 不同 key 并行：b 若被 a 阻塞，b-end 会在 a-end 之后；并行则 b-end 在 a-end 之前
+    const order = []
+    await Promise.all([
+      withLock('a', async () => { order.push('a-start'); await new Promise(r => setTimeout(r, 30)); order.push('a-end') }),
+      withLock('b', async () => { order.push('b-start'); order.push('b-end') })
+    ])
+    assert.ok(order.indexOf('b-end') < order.indexOf('a-end'), '不同 key 应并行，b 不被 a 阻塞')
+    console.log('  ✓ 任务锁：不同 key 并行'); pass++
+  } catch (e) { console.log('  ✗ 任务锁：不同 key 并行 → ' + e.message); fail++ }
+  console.log(`\n结果: ${pass} 通过 / ${fail} 失败`)
+  process.exit(fail ? 1 : 0)
+})()

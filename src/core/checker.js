@@ -309,22 +309,35 @@ async function checkOne(source, cfg, kwConfig) {
   }
 
   pushLog({ module: '测活', level: best.status === 'ok' ? 'info' : 'warn', msg: (source.bookSourceName || source.bookSourceUrl) + ' → ' + best.status + ' (' + best.detail + ')' })
+  // 关键：透传 transient 标记，否则 applyHealth 的"瞬时失败不推翻已验证结论"保护永远走不到，
+  // 一次网络抖动就会把已验证的 ok 打成 dead/blocked。
   return Object.assign(base, {
     status: best.status,
     detail: best.detail,
     latencyMs: best.latencyMs || 0,
-    evidence: best.evidence || null
+    evidence: best.evidence || null,
+    transient: !!best.transient
   })
 }
 
 /** 批量测活（低频串行 + 断点续跑）；onResult 回调用于实时回写 */
 async function checkAll(sources, cfg, kwConfig, onResult) {
-  const done = store.loadedTodayIds()
+  const force = !!(cfg && cfg.force)
+  const done = force ? new Set() : store.loadedTodayIds()
   const results = []
   const exclude = cfg.excludeSources || []
+  const now = Date.now()
   for (const s of sources) {
     if (done.has(s.bookSourceUrl)) continue
     if (exclude.some(x => (s.bookSourceUrl || '').includes(x))) continue
+    // 退避期内跳过：瞬时失败后按 retryAfterHours 等待，避免每次全量都重测刚失败的源。
+    // force 模式下忽略退避（运营强制复测）。
+    if (!force) {
+      const h = s._meta && s._meta.health
+      if (h && Number(h.retryAfterHours) > 0 && Number(h.lastFailAt) > 0) {
+        if (now - Number(h.lastFailAt) < Number(h.retryAfterHours) * 3600 * 1000) continue
+      }
+    }
     let result
     try {
       result = await checkOne(s, cfg, kwConfig)
