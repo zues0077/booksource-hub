@@ -179,6 +179,12 @@ function publishAll() {
       const af = `sources-${cls.audience}.json`
       ;(files[af] = files[af] || []).push(src)
     }
+    // APP 订阅：sources-app-<app>.json（按目标APP/规则方言派生）
+    const appFam = (cls.facets && cls.facets.appFamily) || 'unknown'
+    if (appFam && appFam !== 'unknown') {
+      const pf = `sources-app-${appFam}.json`
+      ;(files[pf] = files[pf] || []).push(src)
+    }
   }
 
   // 站点订阅：同站≥2源的站点各生成一份，方便按站订阅/比对；最多 50 个避免文件爆炸。
@@ -218,6 +224,7 @@ function publishAll() {
   }
   const MEDIA_LABEL = { text: '文本', audio: '有声', comic: '漫画', video: '视频', file: '文件' }
   const AUD_LABEL = { adult: '成人', female: '女频', liubei: '刘备' }
+  const APP_LABEL = { legado: '阅读(Legado)', 'legado-js': '阅读JS源', xiangse: '香色闺阁', qread: '轻阅读QRead', yiciyuan: '异次元图源', ifreetime: '爱阅书香', 'legado-compatible': 'Legado兼容', other: '其它', unknown: '未知' }
   const subscribe = {
     'sources.json': { label: '全部书源', kind: 'sources', url: 'sources.json' },
     'rss.json': { label: '全部订阅', kind: 'rss', url: 'rss.json' },
@@ -228,6 +235,10 @@ function publishAll() {
   }
   for (const a of AUDS) if (files[`sources-${a}.json`]) {
     subscribe[`sources-${a}.json`] = { label: AUD_LABEL[a] + '书源', kind: 'sources', mediaType: '', audience: a, url: `sources-${a}.json` }
+  }
+  for (const app of Object.keys(APP_LABEL)) {
+    const fn = `sources-app-${app}.json`
+    if (files[fn]) subscribe[fn] = { label: APP_LABEL[app] + '书源', kind: 'sources', appFamily: app, url: fn }
   }
   for (const [fn, sk] of Object.entries(siteFiles)) {
     subscribe[fn] = { label: sk + ' 站源', kind: 'sources', siteKey: sk, url: fn }

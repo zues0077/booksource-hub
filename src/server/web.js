@@ -447,11 +447,14 @@ const routes = {
         // 只清分类字段，保留治理标注（二者共用 _meta.manual）
         const m = pool[idx]._meta.manual || {}
         for (const f of ['mediaType', 'tags', 'audience']) delete m[f]
+        if (m.facets) { delete m.facets.appFamily; if (!Object.keys(m.facets).length) delete m.facets }
         if (!Object.keys(m).length) delete pool[idx]._meta.manual
         else pool[idx]._meta.manual = m
       } else {
         pool[idx]._meta.manual = Object.assign({}, pool[idx]._meta.manual, manual)
       }
+      // 人工覆盖后重算落库分面，保证 _meta.facets（appFamily 等）随 manual 即时生效
+      pool[idx]._meta.facets = facets.inferFacets(pool[idx])
       store.savePool('sources', pool)
       return { ok: true, category: category.effectiveCategory(pool[idx]) }
     })
@@ -681,9 +684,14 @@ const routes = {
     const kind = (url.searchParams.get('kind') || '').toLowerCase()
     const surface = (url.searchParams.get('surface') || '').toLowerCase()
     const site = (url.searchParams.get('site') || '').toLowerCase()
+    const app = (url.searchParams.get('app') || '').toLowerCase()
     let list = pool
-    if (kind) list = list.filter(s => facets.inferFacets(s).contentKind === kind)
-    if (surface) list = list.filter(s => facets.inferFacets(s).surface.includes(surface))
+    // 一次算好分面，避免每个筛选重复推断
+    const facetOf = new Map()
+    for (const s of pool) facetOf.set(s.bookSourceUrl, facets.inferFacets(s))
+    if (app) list = list.filter(s => (facetOf.get(s.bookSourceUrl) || {}).appFamily === app)
+    if (kind) list = list.filter(s => (facetOf.get(s.bookSourceUrl) || {}).contentKind === kind)
+    if (surface) list = list.filter(s => ((facetOf.get(s.bookSourceUrl) || {}).surface || []).includes(surface))
     if (site) list = list.filter(s => facets.siteKey(s).includes(site))
     const groups = facets.groupBySite(list)
     return { ok: true, total: list.length, siteCount: groups.length, groups }

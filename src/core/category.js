@@ -64,10 +64,11 @@ function normalizeManual(input) {
     const ff = m.facets
     const f = {}
     const VF = facets.VALID_KINDS, VA = facets.VALID_AUDS, VAc = facets.VALID_ACCESS,
-      VS = facets.VALID_SURFACE, VP = facets.VALID_PURPOSE
+      VS = facets.VALID_SURFACE, VP = facets.VALID_PURPOSE, VApp = facets.VALID_APP
     const pick = (v, valid) => Array.isArray(v) ? v.map(x => String(x).trim()).filter(x => valid.includes(x)).slice(0, 8) : []
     if (VF.includes(ff.contentKind)) f.contentKind = ff.contentKind
     if (VA.includes(ff.audience)) f.audience = ff.audience
+    if (VApp.includes(ff.appFamily)) f.appFamily = ff.appFamily
     const acc = pick(ff.access, VAc); if (acc.length) f.access = acc
     const sur = pick(ff.surface, VS); if (sur.length) f.surface = sur
     const pur = pick(ff.purpose, VP); if (pur.length) f.purpose = pur

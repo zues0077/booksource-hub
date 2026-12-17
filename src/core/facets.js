@@ -12,7 +12,8 @@
 /** 内容形态：对齐 legado BookSourceType 0文本/1音频/2图片/3文件/4视频 */
 const CONTENT_KIND = {
   0: 'text', 1: 'audio', 2: 'comic', 3: 'file', 4: 'video',
-  text: 'text', audio: 'audio', comic: 'comic', image: 'comic', video: 'video', file: 'file'
+  text: 'text', audio: 'audio', comic: 'comic', image: 'comic', 漫画: 'comic', 漫畫: 'comic',
+  有声: 'audio', 听书: 'audio', video: 'video', 视频: 'video', file: 'file', 文件: 'file'
 }
 const KIND_LABEL = { text: '文本', audio: '有声', comic: '漫画/图片', video: '视频', file: '文件', unknown: '未知' }
 const VALID_KINDS = ['text', 'audio', 'comic', 'video', 'file', 'unknown']
@@ -20,6 +21,14 @@ const VALID_AUDS = ['general', 'female', 'liubei', 'unknown']
 const VALID_ACCESS = ['free', 'login', 'vip', 'unknown']
 const VALID_PURPOSE = ['reading', 'search', 'tts', 'export']
 const VALID_SURFACE = ['web', 'desktop', 'mobile', 'app-api', 'fusion']
+
+/** 目标 APP（规则方言）：与内容形态正交——"漫画"是内容，不是"异次元图源APP" */
+const VALID_APP = ['legado', 'legado-js', 'xiangse', 'qread', 'yiciyuan', 'ifreetime', 'legado-compatible', 'other', 'unknown']
+const APP_LABEL = {
+  legado: '阅读(Legado)', 'legado-js': '阅读-JS源', xiangse: '香色闺阁', qread: '轻阅读QRead',
+  yiciyuan: '异次元图源', ifreetime: '爱阅书香', 'legado-compatible': 'Legado兼容(未验证)',
+  other: '其它', unknown: '未知'
+}
 
 /**
  * 别名表：旧 tags / group 里的自由词 → 受控面。
@@ -129,6 +138,58 @@ function inferPurpose(s, ev) {
   return out
 }
 
+/**
+ * 目标 APP / 规则方言推断（与内容形态正交，互不推断）。
+ * 返回 { value, confidence, evidence[] }。结构信号 > 专有函数 > 来源URL > 兜底。
+ */
+function inferAppFamily(s) {
+  const src = s || {}
+  const ev = evidenceText(src) // 已含 name/group/comment/url/ruleSearch/ruleContent
+  const has = k => Object.prototype.hasOwnProperty.call(src, k)
+  const meta = src._meta || {}
+  // 已有明确值（人工或采集写入）直接用
+  if (meta.targetApp && VALID_APP.includes(meta.targetApp)) {
+    return { value: meta.targetApp, confidence: 'high', evidence: ['meta.targetApp'] }
+  }
+  // P0 结构：异次元图源（扁平 ruleXxx / 中文 type / enable）
+  if (has('ruleSearchUrl') || has('ruleChapterList') || has('ruleBookContent') ||
+      has('ruleFindUrl') || has('ruleSearchNoteUrl') ||
+      (typeof src.bookSourceType === 'string' && /漫画|图/.test(src.bookSourceType)) || has('enable')) {
+    return { value: 'yiciyuan', confidence: 'high', evidence: ['flat-ruleXxx-or-cn-type'] }
+  }
+  // P0 结构：香色（顶层是 站点名→对象 map，含 sourceUrl+sourceType 字符串 或 searchBook/bookDetail）
+  if ((has('sourceType') && /^(text|comic|audio|video)$/.test(String(src.sourceType))) ||
+      has('searchBook') || has('bookDetail') || has('chapterContent') || has('miniAppVersion')) {
+    return { value: 'xiangse', confidence: 'high', evidence: ['sourceType-or-xsgg-keys'] }
+  }
+  // P0 结构：Legado 纯 JS 单文件源（顶层 mainJs 且无标准 rule 对象）
+  if (has('mainJs') && !has('ruleSearch') && !has('ruleToc')) {
+    return { value: 'legado-js', confidence: 'high', evidence: ['mainJs-only'] }
+  }
+  // P1 专有函数：QRead
+  if (/java\.qread\(|getWebViewUANEW|getusePhone|headusePhone|postusePhone|usePhone|startBrowserDp|"type"\s*:\s*"qread"/i.test(ev)) {
+    return { value: 'qread', confidence: 'high', evidence: ['qread-only-js-api'] }
+  }
+  // P1 结构：标准 Legado（bookSourceUrl + 规则字段 + 整数 type 或直接有 rule）
+  if (has('bookSourceUrl') && (has('ruleSearch') || has('ruleToc') || has('ruleContent'))) {
+    return { value: 'legado', confidence: 'high', evidence: ['fields:bookSourceUrl+ruleXxx'] }
+  }
+  // P2 来源 URL 线索
+  const u = String(src.bookSourceUrl || meta.source || '')
+  if (/\.xbs($|\?)|sources\/xsreader|xiangse/i.test(u)) return { value: 'xiangse', confidence: 'medium', evidence: ['url:xbs/xsreader'] }
+  if (/qread|autobcb\/read/i.test(u)) return { value: 'qread', confidence: 'medium', evidence: ['url:qread'] }
+  if (/yiciyuan|异次元/i.test(u)) return { value: 'yiciyuan', confidence: 'medium', evidence: ['url:yiciyuan'] }
+  if (/sources\/legado|legado:\/\/import/i.test(u)) return { value: 'legado', confidence: 'medium', evidence: ['url:legado'] }
+  // P3 名称/分组提示（低置信，仅提示不强制）
+  if (/异次元/.test(ev)) return { value: 'yiciyuan', confidence: 'low', evidence: ['text:异次元'] }
+  if (/香色|xsgg/.test(ev)) return { value: 'xiangse', confidence: 'low', evidence: ['text:香色'] }
+  if (/轻阅读|qread/.test(ev)) return { value: 'qread', confidence: 'low', evidence: ['text:qread'] }
+  if (/爱阅书香|\.ibs/.test(ev)) return { value: 'ifreetime', confidence: 'low', evidence: ['text:ifreetime'] }
+  // 兜底：有书源基本骨架但无强信号 → legado-compatible；完全空 → unknown
+  if (has('bookSourceUrl')) return { value: 'legado-compatible', confidence: 'low', evidence: ['basic-shape-no-signal'] }
+  return { value: 'unknown', confidence: 'low', evidence: ['no-signal'] }
+}
+
 /** 从旧 tags 归并出各面值 + 剩余 freeTags */
 function migrateTags(tags) {
   const out = { contentKind: null, audience: null, access: [], freeTags: [] }
@@ -157,18 +218,21 @@ function inferFacets(source) {
   const surface = inferSurface(s, ev)
   const access = inferAccess(s, ev)
   const purpose = inferPurpose(s, ev)
+  const app = inferAppFamily(s)
   const migrated = migrateTags(meta.tags || [])
   const manualFacets = manual.facets || {}
 
-  // 人工覆盖：manual.facets.contentKind / audience / surface[] / access[] 等
+  // 人工覆盖：manual.facets.contentKind / audience / surface[] / access[] / appFamily 等
   const contentKind = manualFacets.contentKind || migrated.contentKind || kind.value
   const audience = manual.audience || manualFacets.audience || migrated.audience || meta.audience || 'general'
   const accessVals = (manualFacets.access && manualFacets.access.slice()) || (access.length ? access.map(x => x.value) : migrated.access)
   const surfaceVals = (manualFacets.surface && manualFacets.surface.slice()) || surface.map(x => x.value)
   const purposeVals = (manualFacets.purpose && manualFacets.purpose.slice()) || purpose.map(x => x.value)
+  const appFamily = manualFacets.appFamily || app.value
 
   return {
     siteKey: siteKey(s),
+    appFamily: VALID_APP.includes(appFamily) ? appFamily : 'unknown',
     contentKind: VALID_KINDS.includes(contentKind) ? contentKind : 'unknown',
     audience: VALID_AUDS.includes(audience) ? audience : 'general',
     access: accessVals.filter(v => VALID_ACCESS.includes(v)),
@@ -179,11 +243,13 @@ function inferFacets(source) {
       contentKind: kind.confidence,
       surface: surface.length ? 'medium' : 'low',
       access: access.length ? 'medium' : 'low',
-      purpose: 'low'
+      purpose: 'low',
+      appFamily: app.confidence
     },
     provenance: {
       contentKind: kind.source,
       surface: surface.length ? surface[0].source : '',
+      appFamily: app.evidence,
       manual: Object.keys(manualFacets).length > 0 || !!manual.audience
     }
   }
@@ -219,11 +285,12 @@ function groupBySite(sources) {
 /** 统计各面分布 + 交叉表（供校验推断是否跑偏） */
 function summary(sources) {
   const list = Array.isArray(sources) ? sources : []
-  const byKind = {}, byAudience = {}, bySurface = {}, bySite = {}
+  const byKind = {}, byAudience = {}, bySurface = {}, bySite = {}, byApp = {}
   for (const s of list) {
     const f = inferFacets(s)
     byKind[f.contentKind] = (byKind[f.contentKind] || 0) + 1
     byAudience[f.audience] = (byAudience[f.audience] || 0) + 1
+    byApp[f.appFamily] = (byApp[f.appFamily] || 0) + 1
     for (const v of f.surface) bySurface[v] = (bySurface[v] || 0) + 1
     if (f.siteKey) bySite[f.siteKey] = (bySite[f.siteKey] || 0) + 1
   }
@@ -233,6 +300,7 @@ function summary(sources) {
     byContentKind: byKind,
     byAudience: byAudience,
     bySurface: bySurface,
+    byAppFamily: byApp,
     siteCount: Object.keys(bySite).length,
     multiSourceSites: multiSite.length,
     multiSourceItems: multiSite.reduce((a, [, n]) => a + n, 0)
@@ -240,6 +308,7 @@ function summary(sources) {
 }
 
 module.exports = {
-  inferFacets, siteKey, facetKey, groupBySite, summary, migrateTags,
-  CONTENT_KIND, KIND_LABEL, VALID_KINDS, VALID_AUDS, VALID_ACCESS, VALID_PURPOSE, VALID_SURFACE
+  inferFacets, siteKey, facetKey, groupBySite, summary, migrateTags, inferAppFamily,
+  CONTENT_KIND, KIND_LABEL, VALID_KINDS, VALID_AUDS, VALID_ACCESS, VALID_PURPOSE, VALID_SURFACE,
+  VALID_APP, APP_LABEL
 }

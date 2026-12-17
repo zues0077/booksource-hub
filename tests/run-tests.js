@@ -378,7 +378,7 @@ t('classifySource 返回完整分类（成人→liubei+刘备）', () => {
   assert.equal(c.audience, 'liubei')
   assert.ok(c.tags.includes('刘备'))
   assert.ok(c.bookSourceGroup.includes('🚬刘备'))
-  assert.equal(c.targetApp, 'legado3')
+  assert.equal(c.targetApp, 'unknown', '无结构信号时兜底 unknown，不再写死 legado3')
   assert.equal(c.rawFormat, 'legado-json')
 })
 
@@ -696,6 +696,41 @@ t('facets：内容形态按 bookSourceType 映射（2=图片/漫画，非漫画�
   assert.equal(facets.inferFacets(mk(4)).contentKind, 'video')
   assert.equal(facets.inferFacets(mk(3)).contentKind, 'file')
   assert.equal(facets.inferFacets(mk(2)).confidence.contentKind, 'high')
+})
+
+t('facets/appFamily：各 APP 家族按结构/专有函数推断（高置信）', () => {
+  assert.equal(facets.inferAppFamily({ bookSourceUrl: 'https://a.com', ruleSearch: {}, bookSourceType: 0 }).value, 'legado')
+  assert.equal(facets.inferAppFamily({ bookSourceUrl: 'https://b.com', ruleSearchUrl: 'x', bookSourceType: '漫画' }).value, 'yiciyuan')
+  assert.equal(facets.inferAppFamily({ sourceUrl: 'x', sourceType: 'comic', searchBook: 'y' }).value, 'xiangse')
+  assert.equal(facets.inferAppFamily({ bookSourceUrl: 'https://c.com', ruleSearch: {}, ruleContent: 'java.qread()&&getWebViewUANEW()' }).value, 'qread')
+  assert.equal(facets.inferAppFamily({ bookSourceUrl: 'https://d.com', mainJs: 'function main(){}' }).value, 'legado-js')
+  assert.equal(facets.inferAppFamily({ bookSourceUrl: 'https://d.com', mainJs: 'x' }).confidence, 'high')
+})
+
+t('facets/appFamily：与内容形态正交——漫画≠异次元图源、type=2仍是legado', () => {
+  const legadoComic = facets.inferFacets({ bookSourceUrl: 'https://m.com/c', ruleSearch: {}, bookSourceType: 2 })
+  assert.equal(legadoComic.contentKind, 'comic')
+  assert.equal(legadoComic.appFamily, 'legado', '漫画内容但标准结构应判 legado，不是异次元图源')
+  const ycy = facets.inferFacets({ bookSourceUrl: 'https://e.com', ruleBookContent: 'x', bookSourceType: '漫画' })
+  assert.equal(ycy.appFamily, 'yiciyuan')
+  assert.equal(ycy.contentKind, 'comic', '异次元图源内容是漫画，但 APP 维度独立')
+})
+
+t('facets/appFamily：manual.facets.appFamily 人工覆盖 + summary.byAppFamily 统计', () => {
+  const s = { bookSourceUrl: 'https://a.com', bookSourceName: 'A', ruleSearch: {}, bookSourceType: 0,
+    _meta: { manual: { facets: { appFamily: 'qread' } } } }
+  assert.equal(facets.inferFacets(s).appFamily, 'qread', '人工覆盖优先于自动推断')
+  const sum = facets.summary([s, { bookSourceUrl: 'https://b.com', ruleSearch: {}, bookSourceType: 0 }])
+  assert.equal(sum.byAppFamily.qread, 1)
+  assert.equal(sum.byAppFamily.legado, 1)
+})
+
+t('parser：normalizeBookSource 的 targetApp/rawFormat 不再写死 legado3', () => {
+  const s = parser.normalizeBookSource({ bookSourceUrl: 'https://m.com/c', bookSourceName: 'C', bookSourceType: 2, searchUrl: 'x' }, 't')
+  assert.notEqual(s._meta.targetApp, 'legado3', '旧写死值应被推断值取代')
+  assert.equal(s._meta.targetApp, 'legado')
+  assert.equal(s._meta.rawFormat, 'legado-json')
+  assert.equal(s._meta.facets.appFamily, 'legado')
 })
 
 t('facets：别名归并（漫画/成人/免费归面，长尾留 freeTags）', () => {

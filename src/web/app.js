@@ -167,8 +167,10 @@
       const st = (mt.health || (s._meta && s._meta.health) || {}).status || 'pending'
       const lat = ((s._meta && s._meta.health) || {}).latencyMs || 0
       const manual = mt.manual ? '<span class="badge" style="background:#6a5">已改</span>' : ''
+      const appFam = (mt.facets && mt.facets.appFamily) || ''
+      const appBadge = appFam && appFam !== 'legado' ? `<span class="badge brand">${esc(FC_APP[appFam] || appFam)}</span> ` : ''
       return `<tr><td><div class="name">${esc(s.bookSourceName || '')}</div><div class="url">${esc(s.bookSourceUrl || '')}</div></td>
-        <td><span class="badge ${MEDIA_BADGE[media] || 'gray'}">${MEDIA[media] || media}</span> ${audBadge}${manual}</td>
+        <td>${appBadge}<span class="badge ${MEDIA_BADGE[media] || 'gray'}">${MEDIA[media] || media}</span> ${audBadge}${manual}</td>
         <td>${tags || '<span class="sub">-</span>'}</td>
         <td>${statusBadge(st)}</td><td class="sub">${lat ? lat + 'ms' : '-'}</td><td class="sub">${esc((s._meta && s._meta.source) || '')}</td>
         <td><button class="ghost" data-src-cat="${esc(s.bookSourceUrl || '')}">改分类</button> ${govButtons('sources', s.bookSourceUrl || '', !!(s.enabled === false || (s._meta && s._meta.manual && s._meta.manual.disabled)))}</td></tr>`
@@ -189,8 +191,10 @@
   // ---- 按作用浏览（分面）----
   const FC_KIND = { text: '文本', comic: '漫画/图片', audio: '有声', video: '视频', file: '文件', unknown: '未知' }
   const FC_SURFACE = { web: '网页', desktop: '电脑', mobile: '手机', 'app-api': 'APP接口', fusion: '融合源' }
+  const FC_APP = { legado: '阅读', 'legado-js': '阅读JS', xiangse: '香色', qread: '轻阅读', yiciyuan: '异次元图源', ifreetime: '爱阅书香', 'legado-compatible': 'Legado兼容', other: '其它', unknown: '未知' }
   function facetBadges(f) {
     const b = []
+    if (f.appFamily && f.appFamily !== 'legado') b.push(`<span class="badge brand">${esc(FC_APP[f.appFamily] || f.appFamily)}</span>`)
     b.push(`<span class="badge ${MEDIA_BADGE[f.contentKind] || 'gray'}">${esc(FC_KIND[f.contentKind] || f.contentKind)}</span>`)
     if (f.audience && f.audience !== 'general') b.push(`<span class="badge brand">${esc(AUD_LABEL[f.audience] || f.audience)}</span>`)
     for (const v of (f.surface || [])) b.push(`<span class="badge gray">${esc(FC_SURFACE[v] || v)}</span>`)
@@ -203,6 +207,7 @@
     box.innerHTML = '加载中…'
     const params = []
     if ($('fcKind') && $('fcKind').value) params.push('kind=' + encodeURIComponent($('fcKind').value))
+    if ($('fcApp') && $('fcApp').value) params.push('app=' + encodeURIComponent($('fcApp').value))
     if ($('fcSurface') && $('fcSurface').value) params.push('surface=' + encodeURIComponent($('fcSurface').value))
     if ($('fcSite') && $('fcSite').value.trim()) params.push('site=' + encodeURIComponent($('fcSite').value.trim()))
     const r = await api.facets(params.join('&'))
@@ -258,9 +263,12 @@
     wrap.style.cssText = 'position:fixed;top:80px;left:50%;transform:translateX(-50%);z-index:99;width:520px;background:var(--card,#fff)'
     const mediaOpts = [['text','文本'],['audio','有声'],['comic','漫画'],['video','视频'],['file','文件']]
     const audOpts = [['general','普通'],['female','女频'],['adult','成人'],['liubei','刘备']]
+    const appOpts = [['','自动推断'],['legado','阅读(Legado)'],['legado-js','阅读-JS源'],['xiangse','香色闺阁'],['qread','轻阅读QRead'],['yiciyuan','异次元图源'],['ifreetime','爱阅书香'],['legado-compatible','Legado兼容'],['other','其它'],['unknown','未知']]
+    const curApp = (eff.facets && eff.facets.appFamily) || ''
     wrap.innerHTML = `<h3>改分类</h3><div class="sub" style="margin-bottom:8px">${esc(s.bookSourceName || id)}</div>
       <div class="field"><label>媒体类型</label><select data-cf="mediaType">${mediaOpts.map(([k,l]) => `<option value="${k}" ${eff.mediaType === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
       <div class="field"><label>受众</label><select data-cf="audience">${audOpts.map(([k,l]) => `<option value="${k}" ${eff.audience === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+      <div class="field"><label>目标APP/方言</label><select data-cf="appFamily">${appOpts.map(([k,l]) => `<option value="${k}" ${curApp === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
       <div class="field"><label>标签(逗号分隔)</label><input data-cf="tags" value="${esc((eff.tags || []).join(','))}"></div>
       <div id="catSuggest" style="font-size:12px;margin:8px 0;color:var(--muted,#888)"></div>
       <div style="margin-top:10px"><button id="catSave">保存</button>
@@ -268,11 +276,16 @@
       ${eff.manual ? '<button id="catReset" class="ghost">恢复自动</button>' : ''}
       <button id="catCancel" class="ghost">取消</button></div>`
     document.body.appendChild(wrap)
-    const collect = () => ({
-      mediaType: wrap.querySelector('[data-cf="mediaType"]').value,
-      audience: wrap.querySelector('[data-cf="audience"]').value,
-      tags: wrap.querySelector('[data-cf="tags"]').value
-    })
+    const collect = () => {
+      const o = {
+        mediaType: wrap.querySelector('[data-cf="mediaType"]').value,
+        audience: wrap.querySelector('[data-cf="audience"]').value,
+        tags: wrap.querySelector('[data-cf="tags"]').value
+      }
+      const appFamily = wrap.querySelector('[data-cf="appFamily"]').value
+      if (appFamily) o.facets = { appFamily }
+      return o
+    }
     wrap.querySelector('#catCancel').onclick = () => wrap.remove()
     wrap.querySelector('#catSave').onclick = async () => {
       const rr = await api.setCategory(id, collect())

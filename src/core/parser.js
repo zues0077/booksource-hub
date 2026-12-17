@@ -73,7 +73,7 @@ function classifySource(source) {
     tags: outTags,
     audience: isAdult ? 'liubei' : audience,
     bookSourceGroup: isAdult ? withLiubeiGroup(grp) : grp,
-    targetApp: (source && source._meta && source._meta.targetApp) || 'legado3',
+    targetApp: (source && source._meta && source._meta.targetApp) || facets.inferAppFamily(source).value,
     rawFormat: (source && source._meta && source._meta.rawFormat) || 'legado-json'
   }
 }
@@ -198,6 +198,9 @@ function normalizeBookSource(raw, upstreamId = '') {
   if (isAdult) out.bookSourceGroup = withLiubeiGroup(out.bookSourceGroup)
   const cls = classifyGroups(out.bookSourceGroup)
   if (isAdult && !cls.tags.includes('刘备')) cls.tags.push('刘备')
+  // APP 归属：按结构推断（不再写死 legado3）；rawFormat 随之确定
+  const appInfo = facets.inferAppFamily(out)
+  const rawFormatByApp = { 'legado-js': 'legado-js', xiangse: 'xbs', yiciyuan: 'yiciyuan-json', qread: 'legado-json', ifreetime: 'ibs' }
   out._meta = {
     source: upstreamId,
     fetchedAt: Date.now(),
@@ -205,8 +208,8 @@ function normalizeBookSource(raw, upstreamId = '') {
     mediaType: MEDIA_TYPE[out.bookSourceType],
     tags: cls.tags,
     audience: isAdult ? 'liubei' : cls.audience,
-    targetApp: 'legado3',
-    rawFormat: 'legado-json',
+    targetApp: appInfo.value,
+    rawFormat: rawFormatByApp[appInfo.value] || 'legado-json',
     health: { status: 'pending', checkedAt: 0, latencyMs: 0, detail: '', revision: ruleFingerprint(raw) }
   }
   // URL 尾部注释保留（##组名等），供同站多源说明
