@@ -17,10 +17,51 @@ const CONTENT_KIND = {
 }
 const KIND_LABEL = { text: '文本', audio: '有声', comic: '漫画/图片', video: '视频', file: '文件', unknown: '未知' }
 const VALID_KINDS = ['text', 'audio', 'comic', 'video', 'file', 'unknown']
-const VALID_AUDS = ['general', 'female', 'liubei', 'unknown']
+const VALID_AUDS = ['general', 'female', 'liubei', 'adult', 'unknown'] // 兼容历史值；对外收敛为 general/adult
+const VALID_GRADE = ['general', 'adult'] // 内容分级：普通/成人（成人含原刘备）
+const VALID_GENRE = ['腐向BL', '百合GL', '同志Gay', '言情BG'] // 题材标签（女频上位类的细分）
 const VALID_ACCESS = ['free', 'login', 'vip', 'unknown']
 const VALID_PURPOSE = ['reading', 'search', 'tts', 'export']
 const VALID_SURFACE = ['web', 'desktop', 'mobile', 'app-api', 'fusion']
+
+/**
+ * 内容分级信号：成人=年龄限制级。不含裸"bl/gay"（易误伤 public/blade/Jable/gayuan）。
+ */
+const ADULT_SIG = /成人|18\+|r18|nsfw|福利|porn|adult|涩漫|色漫|肉漫|🔞|禁漫|色情|黄漫|hentai|18禁|限制级|腐漫|成人向/i
+/**
+ * 女性向/性向题材词表：命中即 female=true + 对应 genre 标签。
+ * 只用中文词 + 明确域名白名单；短英文 bl/gay 需配合明确域名，排除误伤。
+ */
+const FEMALE_SIG = {
+  '腐向BL': {
+    words: /耽美|耽漫|腐漫|腐向|腐女|主受|主攻|双男主|yaoi|boyslove/gi,
+    domains: /mybl\.|boylove|boylov\.|ydan\.|yidan\.|dmxs\.|blxsw\.|gaygg\.|fuhouse\.|fumanmanhua/i
+  },
+  '百合GL': {
+    words: /百合|yuri|girlslove/gi,
+    domains: /yamibo\./i
+  },
+  '同志Gay': {
+    words: /同志|男同|蔷薇/gi,
+    domains: /^$/ // 不靠域名裸匹配（排除 magayuan 等）
+  },
+  '言情BG': {
+    words: /言情小说|言情网|女生网/gi,
+    domains: /yqxz\./i
+  }
+}
+// 明确排除的误伤：命中这些即不算女性向（即便文本里有 bl/gay 字母）
+const FEMALE_EXCLUDE = /public\.|blade|jable|plent|magayuan|comicbl|评书/i
+/** 女性向推断的可信文本：绝不含规则JSON（普通小说站规则里满是"言情/百合"泛词） */
+function femaleText(s) {
+  const meta = (s && s._meta) || {}
+  const tags = meta.tags || []
+  return [
+    s && s.bookSourceName, s && s.bookSourceGroup, s && s.bookSourceComment,
+    s && s.bookSourceUrl,
+    Array.isArray(tags) ? tags.join(' ') : String(tags)
+  ].filter(Boolean).join(' ').toLowerCase()
+}
 
 /** 目标 APP（规则方言）：与内容形态正交——"漫画"是内容，不是"异次元图源APP" */
 const VALID_APP = ['legado', 'legado-js', 'xiangse', 'qread', 'yiciyuan', 'ifreetime', 'legado-compatible', 'other', 'unknown']
@@ -196,6 +237,57 @@ function inferAppFamily(s) {
   return { value: 'unknown', confidence: 'low', evidence: ['no-signal'] }
 }
 
+/**
+ * 内容分类：grade（普通/成人）+ female（女频布尔）+ genre[]（题材标签）。
+ * 三者正交可叠加：成人+女频可共存。文本用 name/group/tags/url 综合判定。
+ */
+function inferGender(s, ev) {
+  const src = s || {}
+  const fText = femaleText(src)                     // 可信字段：name/group/comment/url/tags，绝不碰规则JSON
+  const adultText = fText                           // 成人信号同样只用可信字段（规则里的 por n/福利会误判）
+  const meta = src._meta || {}
+  const manual = meta.manual || {}
+  const mf = manual.facets || {}
+  const tags = manual.tags || meta.tags || []
+  const tagText = Array.isArray(tags) ? tags.join(' ') : String(tags)
+
+  // ---- 成人分级：人工优先，再信号 ----
+  let grade = 'general'
+  if (mf.grade && VALID_GRADE.includes(mf.grade)) grade = mf.grade
+  else if (manual.audience && (manual.audience === 'liubei' || manual.audience === 'adult')) grade = 'adult'
+  else if (mf.audience && (mf.audience === 'liubei' || mf.audience === 'adult')) grade = 'adult'
+  else if (ADULT_SIG.test(adultText)) grade = 'adult'
+  else {
+    // 兼容历史 audience 值
+    const aud = meta.audience || ''
+    if (aud === 'liubei' || aud === 'adult') grade = 'adult'
+    // migrated tags 里的成人/刘备
+    if (/成人|刘备|r18/i.test(tagText)) grade = 'adult'
+  }
+
+  // ---- 女频 + 题材：人工优先，再信号（排除误伤） ----
+  let female = false
+  const genre = []
+  if (typeof mf.female === 'boolean') female = mf.female
+  const excluded = FEMALE_EXCLUDE.test(fText)
+  if (!excluded) {
+    // 显式"女频"标签直接算女性向（genre 细分由下面词表补）
+    if (/女频|女頻|女性向/.test(fText)) female = true
+    const url = String(src.bookSourceUrl || '')
+    for (const [g, sig] of Object.entries(FEMALE_SIG)) {
+      if (sig.words.test(fText) || sig.domains.test(url) || sig.domains.test(fText)) {
+        genre.push(g)
+        female = true
+      }
+    }
+  }
+  return {
+    grade,
+    female: !!female,
+    genre: genre.filter(v => VALID_GENRE.includes(v))
+  }
+}
+
 /** 从旧 tags 归并出各面值 + 剩余 freeTags */
 function migrateTags(tags) {
   const out = { contentKind: null, audience: null, access: [], freeTags: [] }
@@ -225,12 +317,18 @@ function inferFacets(source) {
   const access = inferAccess(s, ev)
   const purpose = inferPurpose(s, ev)
   const app = inferAppFamily(s)
+  const gender = inferGender(s, ev)
   const migrated = migrateTags(meta.tags || [])
   const manualFacets = manual.facets || {}
 
-  // 人工覆盖：manual.facets.contentKind / audience / surface[] / access[] / appFamily 等
+  // 人工覆盖：manual.facets.contentKind / audience / surface[] / access[] / appFamily / grade / female 等
   const contentKind = manualFacets.contentKind || migrated.contentKind || kind.value
-  const audience = manual.audience || manualFacets.audience || migrated.audience || meta.audience || 'general'
+  // audience 对外收敛为 general/adult：兼容读取 liubei/female/adult
+  const rawAud = manual.audience || manualFacets.audience || migrated.audience || meta.audience || 'general'
+  const audience = (rawAud === 'liubei' || rawAud === 'adult') ? 'adult'
+    : (rawAud === 'female' ? (gender.female ? 'adult' : 'general') : rawAud)
+  const grade = manualFacets.grade && VALID_GRADE.includes(manualFacets.grade) ? manualFacets.grade : gender.grade
+  const female = typeof manualFacets.female === 'boolean' ? manualFacets.female : gender.female
   const accessVals = (manualFacets.access && manualFacets.access.slice()) || (access.length ? access.map(x => x.value) : migrated.access)
   const surfaceVals = (manualFacets.surface && manualFacets.surface.slice()) || surface.map(x => x.value)
   const purposeVals = (manualFacets.purpose && manualFacets.purpose.slice()) || purpose.map(x => x.value)
@@ -239,8 +337,11 @@ function inferFacets(source) {
   return {
     siteKey: siteKey(s),
     appFamily: VALID_APP.includes(appFamily) ? appFamily : 'unknown',
+    grade: VALID_GRADE.includes(grade) ? grade : 'general',
+    female: !!female,
+    genre: gender.genre,
     contentKind: VALID_KINDS.includes(contentKind) ? contentKind : 'unknown',
-    audience: VALID_AUDS.includes(audience) ? audience : 'general',
+    audience: audience === 'adult' ? 'adult' : (audience === 'female' ? 'general' : (VALID_AUDS.includes(audience) ? audience : 'general')),
     access: accessVals.filter(v => VALID_ACCESS.includes(v)),
     purpose: purposeVals.filter(v => VALID_PURPOSE.includes(v)),
     surface: surfaceVals.filter(v => VALID_SURFACE.includes(v)),
@@ -250,12 +351,14 @@ function inferFacets(source) {
       surface: surface.length ? 'medium' : 'low',
       access: access.length ? 'medium' : 'low',
       purpose: 'low',
-      appFamily: app.confidence
+      appFamily: app.confidence,
+      grade: gender.grade === 'adult' ? 'high' : 'low'
     },
     provenance: {
       contentKind: kind.source,
       surface: surface.length ? surface[0].source : '',
       appFamily: app.evidence,
+      grade: gender.genre.length ? 'genre-signal' : (gender.grade === 'adult' ? 'adult-signal' : ''),
       manual: Object.keys(manualFacets).length > 0 || !!manual.audience
     }
   }
@@ -292,11 +395,16 @@ function groupBySite(sources) {
 function summary(sources) {
   const list = Array.isArray(sources) ? sources : []
   const byKind = {}, byAudience = {}, bySurface = {}, bySite = {}, byApp = {}
+  const byGrade = {}, byGenre = {}
+  let femaleCount = 0
   for (const s of list) {
     const f = inferFacets(s)
     byKind[f.contentKind] = (byKind[f.contentKind] || 0) + 1
     byAudience[f.audience] = (byAudience[f.audience] || 0) + 1
     byApp[f.appFamily] = (byApp[f.appFamily] || 0) + 1
+    byGrade[f.grade] = (byGrade[f.grade] || 0) + 1
+    if (f.female) femaleCount++
+    for (const g of (f.genre || [])) byGenre[g] = (byGenre[g] || 0) + 1
     for (const v of f.surface) bySurface[v] = (bySurface[v] || 0) + 1
     if (f.siteKey) bySite[f.siteKey] = (bySite[f.siteKey] || 0) + 1
   }
@@ -307,6 +415,9 @@ function summary(sources) {
     byAudience: byAudience,
     bySurface: bySurface,
     byAppFamily: byApp,
+    byGrade: byGrade,
+    byGenre: byGenre,
+    femaleCount,
     siteCount: Object.keys(bySite).length,
     multiSourceSites: multiSite.length,
     multiSourceItems: multiSite.reduce((a, [, n]) => a + n, 0)
@@ -314,7 +425,7 @@ function summary(sources) {
 }
 
 module.exports = {
-  inferFacets, siteKey, hostRaw, facetKey, groupBySite, summary, migrateTags, inferAppFamily,
-  CONTENT_KIND, KIND_LABEL, VALID_KINDS, VALID_AUDS, VALID_ACCESS, VALID_PURPOSE, VALID_SURFACE,
+  inferFacets, siteKey, hostRaw, facetKey, groupBySite, summary, migrateTags, inferAppFamily, inferGender,
+  CONTENT_KIND, KIND_LABEL, VALID_KINDS, VALID_AUDS, VALID_GRADE, VALID_GENRE, VALID_ACCESS, VALID_PURPOSE, VALID_SURFACE,
   VALID_APP, APP_LABEL
 }

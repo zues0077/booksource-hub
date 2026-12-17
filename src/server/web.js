@@ -34,6 +34,7 @@ const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', '..', 'data'
 const CONFIG_DIR = path.join(__dirname, '..', '..', 'config')
 const WEB_DIR = path.join(__dirname, '..', 'web')
 const MAX_BODY = 16 * 1024 * 1024
+const tagSubCache = new Map() // 动态标签订阅缓存，发布后清空
 
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
@@ -189,16 +190,28 @@ const routes = {
     const byStatus = {}
     const byMedia = {}
     const byAudience = {}
+    const byCategory = { adult: 0, female: 0, normal: 0 } // 内容分类四选一（全部=sum）
+    const byGenre = {}
     const byTag = {}
     for (const s of sources) {
       const st = (s._meta && s._meta.health && s._meta.health.status) || 'pending'
       byStatus[st] = (byStatus[st] || 0) + 1
       const cls = category.effectiveCategory(s)
-      byMedia[cls.mediaType] = (byMedia[cls.mediaType] || 0) + 1
+      // 内容形态统一走 facets 口径（与内容下拉一致，含视频；不再用老 mediaType 的 998 口径）
+      const media = (cls.facets && cls.facets.contentKind) || cls.mediaType || 'text'
+      byMedia[media] = (byMedia[media] || 0) + 1
       byAudience[cls.audience] = (byAudience[cls.audience] || 0) + 1
       for (const t of cls.tags) byTag[t] = (byTag[t] || 0) + 1
+      // 内容分类：成人/女频可重叠；normal=两者皆否
+      const f = cls.facets || {}
+      const adult = cls.grade === 'adult' || f.grade === 'adult'
+      const female = cls.female === true || f.female === true
+      if (adult) byCategory.adult++
+      if (female) byCategory.female++
+      if (!adult && !female) byCategory.normal++
+      for (const g of (cls.genre || f.genre || [])) byGenre[g] = (byGenre[g] || 0) + 1
     }
-    return { ok: true, sources: sources.length, subscriptions: subs.length, rules: rules.length, byStatus, byMedia, byAudience, byTag }
+    return { ok: true, sources: sources.length, subscriptions: subs.length, rules: rules.length, byStatus, byMedia, byAudience, byCategory, byGenre, byTag }
   },
 
   'GET /api/governance/overview': async () => {
@@ -252,15 +265,22 @@ const routes = {
     const contentKind = (url.searchParams.get('contentKind') || '').toLowerCase()
     const surface = (url.searchParams.get('surface') || '').toLowerCase()
     const site = (url.searchParams.get('site') || '').toLowerCase()
+    const catFilter = (url.searchParams.get('category') || '').toLowerCase() // adult/female/normal（内容分类四选一）
+    const genre = (url.searchParams.get('genre') || '')                     // 腐向BL/百合GL/同志Gay/言情BG
     let arr = store.loadPool(kind)
     if (q) arr = arr.filter(s => (s.bookSourceName || s.sourceName || '').toLowerCase().includes(q) || (s.bookSourceUrl || s.sourceUrl || '').toLowerCase().includes(q))
-    if (kind === 'sources' && (type || tag || audience || status || contentKind || surface || site)) {
+    if (kind === 'sources' && (type || tag || audience || status || contentKind || surface || site || catFilter || genre)) {
       arr = arr.filter(s => {
         const cls = category.effectiveCategory(s)
         const f = (s._meta && s._meta.facets) || cls.facets || facets.inferFacets(s)
         const st = (s._meta && s._meta.health && s._meta.health.status) || 'pending'
         if (type && cls.mediaType !== type) return false
-        if (audience && cls.audience !== audience) return false
+        // audience 兼容：请求 liubei/adult 都按成人分级匹配
+        if (audience) {
+          const want = (audience === 'liubei' || audience === 'adult') ? 'adult' : audience
+          const actual = (cls.grade === 'adult' || f.grade === 'adult') ? 'adult' : (cls.audience === 'female' || f.female ? 'female' : 'general')
+          if (actual !== want) return false
+        }
         if (tag && !cls.tags.some(t => t.toLowerCase() === tag)) return false
         if (status && st !== status) return false
         if (contentKind && f.contentKind !== contentKind) return false
@@ -270,6 +290,18 @@ const routes = {
           else if (!sf.includes(surface)) return false
         }
         if (site && !facets.siteKey(s).includes(site)) return false
+        // 内容分类：adult/female 可重叠；normal=两者皆否
+        if (catFilter) {
+          const adult = cls.grade === 'adult' || f.grade === 'adult'
+          const female = cls.female === true || f.female === true
+          if (catFilter === 'adult' && !adult) return false
+          else if (catFilter === 'female' && !female) return false
+          else if (catFilter === 'normal' && (adult || female)) return false
+        }
+        if (genre) {
+          const gs = cls.genre || f.genre || []
+          if (!gs.includes(genre)) return false
+        }
         return true
       })
     }
@@ -697,6 +729,8 @@ const routes = {
     const site = (url.searchParams.get('site') || '').toLowerCase()
     const app = (url.searchParams.get('app') || '').toLowerCase()
     const status = (url.searchParams.get('status') || '').toLowerCase()
+    const catFilter = (url.searchParams.get('category') || '').toLowerCase()
+    const genre = (url.searchParams.get('genre') || '')
     let list = pool
     // 一次算好分面，避免每个筛选重复推断
     const facetOf = new Map()
@@ -711,6 +745,13 @@ const routes = {
     })
     if (site) list = list.filter(s => facets.siteKey(s).includes(site))
     if (status) list = list.filter(s => ((s._meta && s._meta.health && s._meta.health.status) || 'pending') === status)
+    if (catFilter) list = list.filter(s => {
+      const f = facetOf.get(s.bookSourceUrl) || {}
+      const adult = f.grade === 'adult'
+      const female = !!f.female
+      return catFilter === 'adult' ? adult : catFilter === 'female' ? female : (!adult && !female)
+    })
+    if (genre) list = list.filter(s => (facetOf.get(s.bookSourceUrl) || {}).genre?.includes(genre))
     const groups = facets.groupBySite(list)
     return { ok: true, total: list.length, siteCount: groups.length, groups }
   },
@@ -895,6 +936,7 @@ const routes = {
   'POST /api/publish': async (req) => {
     return withLock('write:all', async () => {
       const manifest = publisher.publishAll()
+      tagSubCache.clear() // 发布后失效动态标签订阅缓存
       // 用请求 Host 动态生成订阅 URL：手机用哪个 IP/域名访问，就返回对应的地址
       const rawHost = (req && req.headers && req.headers.host) || `127.0.0.1:${PORT}`
       const host = rawHost.includes(':') && !rawHost.startsWith('[') ? rawHost : `${rawHost}:${PORT}`
@@ -1163,6 +1205,27 @@ const server = http.createServer(async (req, res) => {
         return res.end(req.method === 'HEAD' ? undefined : buf)
       }
     }
+  }
+
+  // 动态标签订阅 /publish/tag/<encoded标签>.json（公开，供手机 Legado 订阅任意标签）
+  // 时间戳取自已发布 sources.json，稳定不抖动；缓存 10 分钟降低开销。
+  if (req.method === 'GET' && url.pathname.startsWith('/publish/tag/') && url.pathname.endsWith('.json')) {
+    let tag = ''
+    try { tag = decodeURIComponent(url.pathname.slice('/publish/tag/'.length, -'.json'.length)) } catch (e) { tag = '' }
+    if (!tag || /[\\/]/.test(tag)) return send(res, 400, { ok: false, error: 'bad tag' })
+    const now = Date.now()
+    const cached = tagSubCache.get(tag)
+    let data
+    if (cached && now - cached.at < 10 * 60 * 1000) data = cached.data
+    else {
+      data = publisher.exportByTag(tag)
+      tagSubCache.set(tag, { at: now, data })
+    }
+    return send(res, 200, JSON.stringify(data), 'application/json; charset=utf-8')
+  }
+  // 标签订阅列表（供前端订阅入口展示可订阅标签）
+  if (req.method === 'GET' && url.pathname === '/api/publish/tags') {
+    return send(res, 200, { ok: true, tags: publisher.listPublishedTags() })
   }
 
   // 静态发布产物 /publish/*

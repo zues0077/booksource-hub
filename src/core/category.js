@@ -10,23 +10,37 @@ const facets = require('./facets')
 /** 取一条源的有效分类；manual 里出现的字段覆盖自动值 */
 function effectiveCategory(source) {
   const s = source || {}
+  const rawAutoAud = (s._meta && s._meta.audience) || 'general'
   const auto = {
     mediaType: (s._meta && s._meta.mediaType) || 'text',
     tags: (s._meta && s._meta.tags) ? s._meta.tags.slice() : [],
-    audience: (s._meta && s._meta.audience) || 'general'
+    audience: (rawAutoAud === 'liubei' || rawAutoAud === 'adult') ? 'adult' : (rawAutoAud === 'female' ? 'general' : rawAutoAud)
   }
   const manual = (s._meta && s._meta.manual) || null
   if (!manual) {
     auto.facets = sourceFacets(s)
+    auto.grade = auto.facets.grade || 'general'
+    auto.female = !!auto.facets.female
+    auto.genre = (auto.facets.genre || []).slice()
     return auto
   }
   const out = Object.assign({}, auto)
+  // 新语义：audience 对外收敛为 general/adult（兼容 liubei→adult）
+  const rawAud = out.audience
+  out.audience = (rawAud === 'liubei' || rawAud === 'adult') ? 'adult' : (rawAud === 'female' ? 'general' : rawAud)
   if (manual.mediaType) out.mediaType = manual.mediaType
   if (Array.isArray(manual.tags)) out.tags = manual.tags.slice()
   else if (typeof manual.tags === 'string') out.tags = manual.tags.split(/[,，、\s]+/).filter(Boolean)
-  if (manual.audience) out.audience = manual.audience
+  if (manual.audience) {
+    const ma = manual.audience
+    out.audience = (ma === 'liubei' || ma === 'adult') ? 'adult' : (ma === 'female' ? 'general' : ma)
+  }
   out.manual = true
   out.facets = sourceFacets(s)
+  // 内容分类三字段从 facets 投射到顶层，方便发布/筛选统一读取
+  out.grade = out.facets.grade || 'general'
+  out.female = !!out.facets.female
+  out.genre = (out.facets.genre || []).slice()
   return out
 }
 
@@ -69,6 +83,9 @@ function normalizeManual(input) {
     if (VF.includes(ff.contentKind)) f.contentKind = ff.contentKind
     if (VA.includes(ff.audience)) f.audience = ff.audience
     if (VApp.includes(ff.appFamily)) f.appFamily = ff.appFamily
+    if (facets.VALID_GRADE.includes(ff.grade)) f.grade = ff.grade
+    if (typeof ff.female === 'boolean') f.female = ff.female
+    const gen = pick(ff.genre, facets.VALID_GENRE); if (gen.length) f.genre = gen
     const acc = pick(ff.access, VAc); if (acc.length) f.access = acc
     const sur = pick(ff.surface, VS); if (sur.length) f.surface = sur
     const pur = pick(ff.purpose, VP); if (pur.length) f.purpose = pur

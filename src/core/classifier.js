@@ -19,16 +19,23 @@ function ruleSuggest(source) {
   if (/manga|manhua|漫画|漫畫|comic/.test(text)) suggestions.mediaType = 'comic'
   else if (/ting shu|听书|有声|audio|mp3|tts/.test(text)) suggestions.mediaType = 'audio'
   else if (/video|影视|视频/.test(text)) suggestions.mediaType = 'video'
-  // 受众：成人统一并入「刘备」分组（liubei）；建议 tags 带成人/刘备，供 UI 采用
-  if (/成人|18\+|r18|nsfw|福利|porn|adult|涩漫|色漫/.test(text)) suggestions.audience = 'liubei'
-  else if (/女频|女頻|言情|female/.test(text)) suggestions.audience = 'female'
-  else suggestions.audience = 'general'
+  // 内容分级：成人（旧称刘备）收敛为 adult；女频靠 facets 题材识别，不占 audience
+  const ADULT = /成人|18\+|r18|nsfw|福利|porn|adult|涩漫|色漫|肉漫|🔞|禁漫|色情|黄漫|hentai|18禁|限制级|腐漫|成人向/i
+  if (ADULT.test(text)) { suggestions.audience = 'adult'; suggestions.grade = 'adult' }
+  else { suggestions.audience = 'general'; suggestions.grade = 'general' }
+  // 题材标签建议（女频上位类细分），用可信信号
+  const genres = []
+  if (/耽美|耽漫|腐漫|主受|主攻|双男主|yaoi|mybl|boylove|ydan|dmxs/.test(text)) genres.push('腐向BL')
+  if (/百合|yuri|yamibo/.test(text)) genres.push('百合GL')
+  if (/同志|男同|蔷薇/.test(text)) genres.push('同志Gay')
+  if (/言情|yqxz/.test(text)) genres.push('言情BG')
+  if (genres.length) { suggestions.genre = genres; suggestions.female = true }
   // 标签
   const tags = []
-  if (/漫画|comic/.test(text)) tags.push('漫画')
-  if (/有声|听书|audio/.test(text)) tags.push('有声')
+  if (/漫画|漫畫|comic|图源/.test(text)) tags.push('漫画')
+  if (/有声|听书|audio|tts/.test(text)) tags.push('有声')
   if (/免费|free/.test(text)) tags.push('免费')
-  if (/成人|18\+|r18|nsfw|福利|porn|adult|涩漫|色漫/.test(text)) { if (!tags.includes('成人')) tags.push('成人'); if (!tags.includes('刘备')) tags.push('刘备') }
+  if (suggestions.grade === 'adult' && !tags.includes('成人')) { tags.push('成人'); tags.push('刘备') }
   suggestions.tags = tags
   suggestions._source = 'rule'
   return suggestions

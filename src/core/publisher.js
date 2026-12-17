@@ -161,29 +161,48 @@ function publishAll() {
     'rules.json': exportRules(store.loadPool('rules'))
   }
 
-  // 分类订阅：按采集时打好的类别（mediaType / audience）派生独立文件。
-  // 复用全量发布已分配好的 lastUpdateTime（不过账本重新分配，避免时间冲突）。
-  // 每条源可能同时属于多个分类文件（如 comic + adult），各文件都是全量的一个子集。
-  // 用 bookSourceUrl 反查有效分类；已发布数组去掉了 _meta，所以从原池建索引。
-  const catByUrl = new Map()
-  for (const s of sourcePool) catByUrl.set(s.bookSourceUrl, category.effectiveCategory(s))
-  const MEDIA = ['text', 'audio', 'comic', 'video', 'file']
-  const AUDS = ['adult', 'female', 'liubei']
+  // 内容分类订阅：成人(adult，含旧别名liubei) / 女频(female) / 题材标签(genre)；general 进全量不单列。
+  // 每条源可同时属于多个分类文件（如 adult + female），各文件都是全量的一个子集。
+  const catOf = new Map()
+  for (const s of sourcePool) {
+    const cls = category.effectiveCategory(s)
+    catOf.set(s.bookSourceUrl, {
+      mediaType: cls.mediaType,
+      adult: cls.grade === 'adult' || (cls.facets && cls.facets.grade === 'adult'),
+      female: cls.female === true || !!(cls.facets && cls.facets.female),
+      genre: cls.genre || (cls.facets && cls.facets.genre) || [],
+      appFam: (cls.facets && cls.facets.appFamily) || ''
+    })
+  }
   for (const src of allSources) {
-    const cls = catByUrl.get(src.bookSourceUrl) || { mediaType: 'text', audience: 'general', tags: [] }
+    const c = catOf.get(src.bookSourceUrl) || { mediaType: 'text', adult: false, female: false, genre: [], appFam: '' }
     // 媒体类型订阅：sources-{media}.json
-    const mf = `sources-${cls.mediaType}.json`
-    ;(files[mf] = files[mf] || []).push(src)
-    // 受众订阅：sources-adult.json / sources-female.json / sources-liubei.json（general 进全量即可，不单列）
-    if (AUDS.includes(cls.audience)) {
-      const af = `sources-${cls.audience}.json`
-      ;(files[af] = files[af] || []).push(src)
+    const mf = `sources-${c.mediaType}.json`
+    if (!files[mf]) files[mf] = []
+    files[mf].push(src)
+    // 成人订阅：sources-adult.json + 旧别名 sources-liubei.json（向后兼容既有订阅链接）
+    if (c.adult) {
+      if (!files['sources-adult.json']) files['sources-adult.json'] = []
+      files['sources-adult.json'].push(src)
+      if (!files['sources-liubei.json']) files['sources-liubei.json'] = []
+      files['sources-liubei.json'].push(src)
+    }
+    // 女频订阅（可与成人重叠）
+    if (c.female) {
+      if (!files['sources-female.json']) files['sources-female.json'] = []
+      files['sources-female.json'].push(src)
+    }
+    // 题材标签订阅：sources-genre-<题材>.json
+    for (const g of c.genre) {
+      const gf = `sources-genre-${g}.json`
+      if (!files[gf]) files[gf] = []
+      files[gf].push(src)
     }
     // APP 订阅：sources-app-<app>.json（按目标APP/规则方言派生）
-    const appFam = (cls.facets && cls.facets.appFamily) || 'unknown'
-    if (appFam && appFam !== 'unknown') {
-      const pf = `sources-app-${appFam}.json`
-      ;(files[pf] = files[pf] || []).push(src)
+    if (c.appFam && c.appFam !== 'unknown') {
+      const af = `sources-app-${c.appFam}.json`
+      if (!files[af]) files[af] = []
+      files[af].push(src)
     }
   }
 
@@ -223,7 +242,10 @@ function publishAll() {
     fileMeta[name] = { sha256: sha(text), size: Buffer.byteLength(text), count: data.length }
   }
   const MEDIA_LABEL = { text: '文本', audio: '有声', comic: '漫画', video: '视频', file: '文件' }
+  const MEDIA = ['text', 'audio', 'comic', 'video', 'file']
   const AUD_LABEL = { adult: '成人', female: '女频', liubei: '刘备' }
+  const AUDS = ['adult', 'female', 'liubei']
+  const GENRES = ['腐向BL', '百合GL', '同志Gay', '言情BG']
   const APP_LABEL = { legado: '阅读(Legado)', 'legado-js': '阅读JS源', xiangse: '香色闺阁', qread: '轻阅读QRead', yiciyuan: '异次元图源', ifreetime: '爱阅书香', 'legado-compatible': 'Legado兼容', other: '其它', unknown: '未知' }
   const subscribe = {
     'sources.json': { label: '全部书源', kind: 'sources', url: 'sources.json' },
@@ -235,6 +257,10 @@ function publishAll() {
   }
   for (const a of AUDS) if (files[`sources-${a}.json`]) {
     subscribe[`sources-${a}.json`] = { label: AUD_LABEL[a] + '书源', kind: 'sources', mediaType: '', audience: a, url: `sources-${a}.json` }
+  }
+  for (const g of GENRES) {
+    const fn = `sources-genre-${g}.json`
+    if (files[fn]) subscribe[fn] = { label: g + '书源', kind: 'sources', genre: g, url: fn }
   }
   for (const app of Object.keys(APP_LABEL)) {
     const fn = `sources-app-${app}.json`
@@ -262,4 +288,54 @@ function publishAll() {
   return manifest
 }
 
-module.exports = { publishAll, exportSources, exportRss, exportRules, fingerprintTimestamp, stableStringify, contentFingerprint, allocateUpdateTime, loadUpdateLedger }
+/**
+ * 按标签动态过滤已发布书源（供 /publish/tag/<标签>.json 使用）。
+ * 时间戳直接取自已发布 sources.json（与发布账本一致，稳定不抖动，不写账本）。
+ * 标签来源：_meta.tags ∪ _meta.facets.genre ∪ 分类标签(成人/女频/刘备)。
+ */
+function exportByTag(tag) {
+  const pool = store.loadPool('sources')
+  const tagsOf = new Map()
+  for (const s of pool) {
+    const set = new Set()
+    const meta = s._meta || {}
+    for (const t of (meta.tags || [])) set.add(String(t))
+    const f = meta.facets || {}
+    for (const g of (f.genre || [])) set.add(String(g))
+    const cls = category.effectiveCategory(s)
+    if (cls.grade === 'adult' || f.grade === 'adult') { set.add('成人'); set.add('刘备'); set.add('adult') }
+    if (cls.female === true || f.female === true) set.add('女频')
+    tagsOf.set(s.bookSourceUrl, set)
+  }
+  const published = store.readJson(store.dataPath('publish', 'sources.json'), [])
+  const want = String(tag || '')
+  return (Array.isArray(published) ? published : []).filter(o => {
+    const set = tagsOf.get(o.bookSourceUrl)
+    return set && (set.has(want) || set.has(want.toLowerCase()))
+  })
+}
+
+/** 列出所有可订阅标签（有已发布源），供前端订阅入口展示 */
+function listPublishedTags() {
+  const pool = store.loadPool('sources')
+  const published = store.readJson(store.dataPath('publish', 'sources.json'), [])
+  const pubUrls = new Set((Array.isArray(published) ? published : []).map(o => o.bookSourceUrl))
+  const counts = new Map()
+  const bump = t => { if (t) counts.set(t, (counts.get(t) || 0) + 1) }
+  for (const s of pool) {
+    if (!pubUrls.has(s.bookSourceUrl)) continue
+    const meta = s._meta || {}
+    for (const t of (meta.tags || [])) bump(String(t))
+    const f = meta.facets || {}
+    for (const g of (f.genre || [])) bump(String(g))
+    const cls = category.effectiveCategory(s)
+    if (cls.grade === 'adult' || f.grade === 'adult') { bump('成人'); bump('刘备') }
+    if (cls.female === true || f.female === true) bump('女频')
+  }
+  return Array.from(counts.entries())
+    .filter(([t]) => !/^[\d\s\-._]+$/.test(t)) // 去纯数字/符号噪音标签
+    .map(([tag, count]) => ({ tag, count }))
+    .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag))
+}
+
+module.exports = { publishAll, exportSources, exportRss, exportRules, fingerprintTimestamp, stableStringify, contentFingerprint, allocateUpdateTime, loadUpdateLedger, exportByTag, listPublishedTags }

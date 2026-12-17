@@ -58,13 +58,13 @@ t('订阅源不误当书源', () => {
 t('书源必须有 searchUrl 或 exploreUrl', () => {
   assert.equal(parser.normalizeBookSource({ bookSourceUrl: 'https://a.com' }), null)
 })
-t('采集归一：成人源自动进刘备（audience=liubei + group 含🚬刘备 + 保留原组）', () => {
+t('采集归一：成人源自动进成人（audience=adult + group 含🚬刘备 + 保留原组）', () => {
   const s = parser.normalizeBookSource({
     bookSourceUrl: 'https://adult.example.com', bookSourceName: '福利站',
     bookSourceGroup: '🔞 福利,🎨漫画', searchUrl: 'https://adult.example.com/s?q={{key}}'
   })
   assert.ok(s)
-  assert.equal(s._meta.audience, 'liubei')
+  assert.equal(s._meta.audience, 'adult')
   assert.ok(s.bookSourceGroup.split(',').includes('🚬刘备'))
   assert.ok(s.bookSourceGroup.includes('福利'))
   assert.ok(s.bookSourceGroup.includes('漫画'))
@@ -78,12 +78,12 @@ t('采集归一：group 已含刘备不重复追加', () => {
   })
   assert.equal((s.bookSourceGroup.match(/刘备/g) || []).length, 1)
 })
-t('采集归一：name/url 命中成人关键词但 group 为空也归刘备', () => {
+t('采集归一：name/url 命中成人关键词但 group 为空也归成人', () => {
   const s = parser.normalizeBookSource({
     bookSourceUrl: 'https://r18.example.com', bookSourceName: 'R18 源',
     bookSourceGroup: '未分组', searchUrl: 'https://r18.example.com/s?q={{key}}'
   })
-  assert.equal(s._meta.audience, 'liubei')
+  assert.equal(s._meta.audience, 'adult')
   assert.ok(s.bookSourceGroup.includes('🚬刘备'))
 })
 
@@ -360,22 +360,24 @@ t('有声源归一（type=1）', () => {
 t('非法类型拒绝', () => {
   assert.equal(parser.normalizeBookSource({ bookSourceUrl: 'https://x.com', bookSourceType: 9, searchUrl: '/s' }), null)
 })
-t('分组去 emoji + 归一化标签（成人并入刘备）', () => {
+t('分组去 emoji + 归一化标签（成人并入成人分级）', () => {
   const c = parser.classifyGroups('🎨漫画, 漫画书源, 🔞成人书源')
   assert.ok(c.tags.includes('漫画'))
   assert.ok(c.tags.includes('成人'))
   assert.ok(c.tags.includes('刘备'))
-  assert.equal(c.audience, 'liubei')
+  assert.equal(c.audience, 'adult')
 })
-t('女频受众识别', () => {
+t('女频改为标签识别（不再是 audience）', () => {
   const c = parser.classifyGroups('🍊女频,优质')
-  assert.equal(c.audience, 'female')
+  assert.equal(c.audience, 'general')
   assert.ok(c.tags.includes('女频'))
+  const f = facets.inferFacets({ bookSourceGroup: '🍊女频,优质' })
+  assert.equal(f.female, true)
 })
-t('classifySource 返回完整分类（成人→liubei+刘备）', () => {
+t('classifySource 返回完整分类（成人→adult+刘备）', () => {
   const c = parser.classifySource({ bookSourceType: 2, bookSourceGroup: '成人书源' })
   assert.equal(c.mediaType, 'comic')
-  assert.equal(c.audience, 'liubei')
+  assert.equal(c.audience, 'adult')
   assert.ok(c.tags.includes('刘备'))
   assert.ok(c.bookSourceGroup.includes('🚬刘备'))
   assert.equal(c.targetApp, 'unknown', '无结构信号时兜底 unknown，不再写死 legado3')
@@ -402,9 +404,9 @@ t('normalizeManual：合法 liubei 受众被接受', () => {
   assert.equal(m.mediaType, 'comic')
   assert.deepEqual(m.tags, ['刘备'])
 })
-t('effectiveCategory：manual.audience=liubei 覆盖自动 adult', () => {
-  const s = { _meta: { audience: 'adult', manual: { audience: 'liubei' } } }
-  assert.equal(category.effectiveCategory(s).audience, 'liubei')
+t('effectiveCategory：manual.audience=liubei 收敛为 adult', () => {
+  const s = { _meta: { audience: 'general', manual: { audience: 'liubei' } } }
+  assert.equal(category.effectiveCategory(s).audience, 'adult')
 })
 t('normalizeManual：非法值被过滤', () => {
   const m = category.normalizeManual({ mediaType: 'hack', audience: 'xxx', tags: ['A', '', 'B'] })
@@ -415,7 +417,8 @@ ta('classifier.suggestCategory：规则版可判定漫画/成人', async () => {
   const r = await classifier.suggestCategory({ bookSourceName: '漫画源', bookSourceUrl: 'http://m.com', bookSourceGroup: '漫画' })
   assert.equal(r.mediaType, 'comic')
   const a = await classifier.suggestCategory({ bookSourceName: '成人内容', bookSourceUrl: 'http://a.com', bookSourceGroup: '成人' })
-  assert.equal(a.audience, 'liubei')
+  assert.equal(a.audience, 'adult')
+  assert.equal(a.grade, 'adult')
   assert.ok(a.tags.includes('刘备'))
 })
 
@@ -453,8 +456,9 @@ t('publisher：按类型与受众产出分类订阅文件', () => {
     assert.ok(m.subscribe['sources-liubei.json'], '应有刘备订阅')
     assert.equal(m.subscribe['sources-liubei.json'].label, '刘备书源')
     assert.equal(m.files['sources-comic.json'].count, 1)
-    assert.equal(m.files['sources-adult.json'].count, 1)
-    assert.equal(m.files['sources-liubei.json'].count, 1)
+    // 新语义：liubei 是 adult 的旧别名，两者都含全部成人源（c.com + liubei.com = 2）
+    assert.equal(m.files['sources-adult.json'].count, 2)
+    assert.equal(m.files['sources-liubei.json'].count, 2)
   } finally {
     if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
     store.setDataDir(process.env.DATA_DIR || require('node:path').join(__dirname, '..', 'data'))
@@ -855,6 +859,43 @@ t('facets：siteKey 可用于站点筛选', () => {
     assert.ok(order.indexOf('b-end') < order.indexOf('a-end'), '不同 key 应并行，b 不被 a 阻塞')
     console.log('  ✓ 任务锁：不同 key 并行'); pass++
   } catch (e) { console.log('  ✗ 任务锁：不同 key 并行 → ' + e.message); fail++ }
+  console.log('\nfacets 内容分类/题材:')
+  t('内容分级：liubei/adult 收敛为 adult，🔞/禁漫/hentai 命中成人', () => {
+    assert.equal(facets.inferFacets({ bookSourceName: '福利站' }).grade, 'adult')
+    assert.equal(facets.inferFacets({ bookSourceName: '禁漫天堂' }).grade, 'adult')
+    assert.equal(facets.inferFacets({ bookSourceName: 'hentai漫画' }).grade, 'adult')
+    const old = facets.inferFacets({ _meta: { audience: 'liubei' } })
+    assert.equal(old.grade, 'adult')
+    assert.equal(facets.inferFacets({ bookSourceName: '普通小说' }).grade, 'general')
+  })
+  t('题材识别：腐向BL/百合GL/同志Gay/言情BG 命中', () => {
+    assert.ok(facets.inferFacets({ bookSourceName: '耽美小说' }).genre.includes('腐向BL'))
+    assert.ok(facets.inferFacets({ bookSourceName: '百合会' }).genre.includes('百合GL'))
+    assert.ok(facets.inferFacets({ bookSourceGroup: '同志' }).genre.includes('同志Gay'))
+    assert.ok(facets.inferFacets({ bookSourceUrl: 'https://www.yqxz.cc' }).genre.includes('言情BG'))
+  })
+  t('题材误伤排除：public/blade/Jable/magayuan/plent 不算女频', () => {
+    for (const u of ['http://public.zgpingshu.com', 'https://jable.tv', 'https://www.magayuan.com', 'https://18-comicblade.me', 'https://web.plent.top/x']) {
+      const g = facets.inferFacets({ bookSourceUrl: u, bookSourceName: 'X' })
+      assert.equal(g.female, false, u + ' 不应判女频')
+      assert.equal(g.genre.length, 0)
+    }
+  })
+  t('规则JSON里的"言情/百合"泛词不触发女频（只看可信字段）', () => {
+    const s = { bookSourceName: '笔趣阁', bookSourceUrl: 'http://www.biquge.com', ruleSearch: { bookList: '.言情 .百合' } }
+    assert.equal(facets.inferFacets(s).female, false)
+  })
+  t('成人与女频可重叠：带🔞的腐向源同时 grade=adult 且 female=true', () => {
+    const g = facets.inferFacets({ bookSourceName: '🔞腐漫', bookSourceGroup: '耽美' })
+    assert.equal(g.grade, 'adult')
+    assert.equal(g.female, true)
+    assert.ok(g.genre.includes('腐向BL'))
+  })
+  t('effectiveCategory 投射 grade/female/genre 供发布/筛选统一读取', () => {
+    const c = category.effectiveCategory({ _meta: { audience: 'liubei' } })
+    assert.equal(c.grade, 'adult')
+    assert.equal(c.audience, 'adult')
+  })
   console.log(`\n结果: ${pass} 通过 / ${fail} 失败`)
   process.exit(fail ? 1 : 0)
 })()

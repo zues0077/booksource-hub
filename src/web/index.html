@@ -51,10 +51,10 @@
     <section class="view" id="view-sources">
       <div class="page-head"><div><h1>书源</h1><div class="sub">按内容形态 / 接入方式 / 站点筛选，表格或按站点分组查看</div></div></div>
       <div class="card">
-        <div class="tabs" id="srcTypeTabs"></div>
-        <div class="tabs" id="srcTagTabs"></div>
         <div class="toolbar">
           <select id="fcKind"><option value="">全部内容</option></select>
+          <select id="fcCategory"><option value="">内容分类</option></select>
+          <select id="fcGenre"><option value="">全部题材</option></select>
           <select id="fcSurface"><option value="">全部接入方式</option></select>
           <input id="fcSite" placeholder="按站点筛选，如 uaa.com">
           <select id="srcStatus"><option value="">全部状态</option><option value="ok">正常</option><option value="weak">迟缓</option><option value="pending">未测</option><option value="dead">失效</option><option value="invalid">无效</option></select>
@@ -195,6 +195,10 @@
       <div class="card">
         <button id="pubBtn">生成发布产物</button>
         <div id="pubResult" class="sub" style="margin-top:14px">尚未发布。</div>
+      </div>
+      <div class="card" style="margin-top:12px">
+        <div class="page-head" style="margin-bottom:8px"><div><h2 style="font-size:16px;margin:0">按标签订阅</h2><div class="sub">点标签复制对应的手机订阅链接；任意标签都可订阅</div></div></div>
+        <div id="tagSubscribeList" class="sub">加载中…</div>
       </div>
     </section>
 

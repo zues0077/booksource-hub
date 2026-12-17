@@ -116,12 +116,13 @@
     box.scrollTop = box.scrollHeight
   }
 
-  // ===== 书源列表 =====
-  const src = { srcOffset: 0, srcType: '', srcAudience: '', q: '', status: '', contentKind: '', surface: '', site: '', viewMode: 'table' }
-  // 两种视图共用的筛选参数（contentKind/surface/site/status/q + 旧 tab 条件）
+  // 书源筛选：contentKind=内容形态 / category=内容分类(adult|female|normal) / genre=题材 / surface/site/status
+  const src = { srcOffset: 0, q: '', status: '', contentKind: '', category: '', genre: '', surface: '', site: '', viewMode: 'table' }
   function filterParams() {
     const p = []
     if (src.contentKind) p.push('contentKind=' + encodeURIComponent(src.contentKind))
+    if (src.category) p.push('category=' + encodeURIComponent(src.category))
+    if (src.genre) p.push('genre=' + encodeURIComponent(src.genre))
     if (src.surface) p.push('surface=' + encodeURIComponent(src.surface))
     if (src.site) p.push('site=' + encodeURIComponent(src.site))
     if (src.status) p.push('status=' + encodeURIComponent(src.status))
@@ -130,17 +131,15 @@
   function loadSources() {
     const params = { kind: 'sources', limit: srcState.limit, offset: src.srcOffset }
     if (src.q) params.q = src.q
-    if (src.srcType) params.type = src.srcType
-    if (src.srcAudience) params.audience = src.srcAudience
-    if (src.srcTag) params.tag = src.srcTag
     if (src.contentKind) params.contentKind = src.contentKind
+    if (src.category) params.category = src.category
+    if (src.genre) params.genre = src.genre
     if (src.surface) params.surface = src.surface
     if (src.site) params.site = src.site
     if (src.status) params.status = src.status
     return api.pool(params).then(r => {
       if (!r.ok) { toast('书源加载失败：' + r.error); return }
       renderSourceTable(r)
-      renderSourceTabs()
     })
   }
   // 进入书源页：先填动态下拉，再按当前视图模式加载
@@ -149,45 +148,24 @@
     if (src.viewMode === 'site') loadFacets(); else loadSources()
   }
   const srcState = { limit: 50 }
-  function renderSourceTabs() {
-    api.stats().then(st => {
-      if (!st.ok) return
-      // 只显示有数据的类型 tab（视频/文件为 0 时隐藏，避免空选项）
-      const types = [['', '全部'], ...Object.keys(MEDIA).filter(k => k === src.srcType || (st.byMedia || {})[k] > 0).map(k => [k, MEDIA[k]])]
-      $('srcTypeTabs').innerHTML = types.map(([k, l]) => {
-        const n = k ? ((st.byMedia || {})[k] || 0) : st.sources
-        return `<span class="tab ${src.srcType === k ? 'active' : ''}" data-type="${k}">${l} ${n}</span>`
-      }).join('')
-      $('srcTypeTabs').querySelectorAll('.tab').forEach(el => el.onclick = () => {
-        src.srcType = el.dataset.type; src.srcOffset = 0; loadSources()
-      })
-      const tags = [['', '全部分类'], ['adult', '成人'], ['liubei', '刘备'], ['female', '女频']]
-      const noise = /^[\d\s\-._年月]+$/
-      Object.entries(st.byTag || {}).filter(([k]) => !noise.test(k) && k.length <= 12)
-        .sort((a, b) => b[1] - a[1]).slice(0, 10).forEach(([k, v]) => tags.push([k, `${k}(${v})`]))
-      $('srcTagTabs').innerHTML = tags.map(([k, l]) => `<span class="tab ${src.srcAudience === k ? 'active' : ''}" data-a="${k}">${l}</span>`).join('')
-      $('srcTagTabs').querySelectorAll('.tab').forEach(el => el.onclick = () => {
-        const a = el.dataset.a
-        if (a === 'adult' || a === 'female' || a === 'liubei') { src.srcAudience = (src.srcAudience === a ? '' : a); src.srcTag = '' }
-        else { src.srcTag = (src.srcTag === a ? '' : a); src.srcAudience = '' }
-        src.srcOffset = 0; loadSources()
-      })
-    })
-  }
   function renderSourceTable(r) {
     const rows = (r.items || []).map(s => {
       const mt = s._effective || s._meta || {}
-      const media = mt.mediaType || 'text'
-      const audience = mt.audience || 'general'
-      const audBadge = audience !== 'general' ? `<span class="badge brand">${esc(AUD_LABEL[audience] || audience)}</span> ` : ''
+      const facets = mt.facets || {}
+      // 内容形态统一走 facets 口径（与下拉一致，含视频），不再用老的 mediaType
+      const media = facets.contentKind || mt.mediaType || 'text'
+      const adult = mt.grade === 'adult' || facets.grade === 'adult'
+      const female = mt.female === true || facets.female === true
+      const catBadges = (adult ? '<span class="badge brand">成人</span> ' : '') + (female ? '<span class="badge" style="background:#d6a">女频</span> ' : '')
+      const genreBadges = (facets.genre || mt.genre || []).map(g => `<span class="badge gray">${esc(g)}</span>`).join('')
       const tags = (mt.tags || []).map(t => `<span class="badge gray">${esc(t)}</span>`).join('')
       const st = (mt.health || (s._meta && s._meta.health) || {}).status || 'pending'
       const lat = ((s._meta && s._meta.health) || {}).latencyMs || 0
       const manual = mt.manual ? '<span class="badge" style="background:#6a5">已改</span>' : ''
-      const appFam = (mt.facets && mt.facets.appFamily) || ''
+      const appFam = facets.appFamily || ''
       const appBadge = appFam && appFam !== 'legado' ? `<span class="badge brand">${esc(FC_APP[appFam] || appFam)}</span> ` : ''
       return `<tr><td><div class="name">${esc(s.bookSourceName || '')}</div><div class="url">${esc(s.bookSourceUrl || '')}</div></td>
-        <td>${appBadge}<span class="badge ${MEDIA_BADGE[media] || 'gray'}">${MEDIA[media] || media}</span> ${audBadge}${manual}</td>
+        <td>${appBadge}<span class="badge ${MEDIA_BADGE[media] || 'gray'}">${esc(FC_KIND[media] || MEDIA[media] || media)}</span> ${catBadges}${genreBadges}${manual}</td>
         <td>${tags || '<span class="sub">-</span>'}</td>
         <td>${statusBadge(st)}</td><td class="sub">${lat ? lat + 'ms' : '-'}</td><td class="sub">${esc((s._meta && s._meta.source) || '')}</td>
         <td><button class="ghost" data-src-cat="${esc(s.bookSourceUrl || '')}">改分类</button> ${govButtons('sources', s.bookSourceUrl || '', !!(s.enabled === false || (s._meta && s._meta.manual && s._meta.manual.disabled)))}</td></tr>`
@@ -218,26 +196,46 @@
     for (const v of (f.access || [])) b.push(`<span class="badge gray">${esc(v)}</span>`)
     return b.join(' ')
   }
-  // 用 summary 计数动态生成下拉：count=0 的选项不显示（将来有数据自动出现）
+  // 用 summary/stats 计数动态生成下拉：count=0 的选项不显示（将来有数据自动出现）
   async function loadFacetOptions() {
-    const r = await api.facetsSummary()
-    if (!r.ok || !r.summary) return
-    const kinds = r.summary.byContentKind || {}
-    const surfaces = r.summary.bySurface || {}
-    const kindSel = $('fcKind'), surfSel = $('fcSurface')
-    if (kindSel) {
-      const opts = [['', '全部内容'], ...Object.keys(FC_KIND).filter(k => kinds[k] > 0).map(k => [k, `${FC_KIND[k]} (${kinds[k]})`])]
-      kindSel.innerHTML = opts.map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('')
-      kindSel.value = src.contentKind
+    const [r, st] = await Promise.all([api.facetsSummary(), api.stats()])
+    if (r.ok && r.summary) {
+      const kinds = r.summary.byContentKind || {}
+      const surfaces = r.summary.bySurface || {}
+      const kindSel = $('fcKind'), surfSel = $('fcSurface')
+      if (kindSel) {
+        const opts = [['', '全部内容'], ...Object.keys(FC_KIND).filter(k => kinds[k] > 0).map(k => [k, `${FC_KIND[k]} (${kinds[k]})`])]
+        kindSel.innerHTML = opts.map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('')
+        kindSel.value = src.contentKind
+      }
+      if (surfSel) {
+        // desktop 并入 web 展示（都是普通网页抓取，desktop 仅个位数）
+        const merged = Object.assign({}, surfaces)
+        merged.web = (merged.web || 0) + (merged.desktop || 0)
+        delete merged.desktop
+        const opts = [['', '全部接入方式'], ...Object.keys(FC_SURFACE).filter(k => k !== 'desktop' && merged[k] > 0).map(k => [k, `${FC_SURFACE[k]} (${merged[k]})`])]
+        surfSel.innerHTML = opts.map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('')
+        surfSel.value = src.surface
+      }
     }
-    if (surfSel) {
-      // desktop 并入 web 展示（都是普通网页抓取，desktop 仅个位数）
-      const merged = Object.assign({}, surfaces)
-      merged.web = (merged.web || 0) + (merged.desktop || 0)
-      delete merged.desktop
-      const opts = [['', '全部接入方式'], ...Object.keys(FC_SURFACE).filter(k => k !== 'desktop' && merged[k] > 0).map(k => [k, `${FC_SURFACE[k]} (${merged[k]})`])]
-      surfSel.innerHTML = opts.map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('')
-      surfSel.value = src.surface
+    // 内容分类：全部 / 成人 / 女频 / 普通（按实际计数动态生成）
+    const catSel = $('fcCategory')
+    if (catSel && st.ok) {
+      const bc = st.byCategory || {}
+      const opts = [['', '内容分类']]
+      if (bc.adult > 0) opts.push(['adult', `成人 (${bc.adult})`])
+      if (bc.female > 0) opts.push(['female', `女频 (${bc.female})`])
+      if (bc.normal > 0) opts.push(['normal', `普通 (${bc.normal})`])
+      catSel.innerHTML = opts.map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('')
+      catSel.value = src.category
+    }
+    // 题材标签：全部 / 腐向BL / 百合GL / 同志Gay / 言情BG（按实际计数）
+    const genreSel = $('fcGenre')
+    if (genreSel && st.ok) {
+      const bg = st.byGenre || {}
+      const opts = [['', '全部题材'], ...Object.keys({ '腐向BL': 1, '百合GL': 1, '同志Gay': 1, '言情BG': 1 }).filter(g => bg[g] > 0).map(g => [g, `${g} (${bg[g]})`])]
+      genreSel.innerHTML = opts.map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('')
+      genreSel.value = src.genre
     }
   }
   async function loadFacets() {
@@ -264,6 +262,8 @@
     if (src.viewMode === 'site') loadFacets(); else loadSources()
   }
   if ($('fcKind')) $('fcKind').onchange = e => { src.contentKind = e.target.value; applyFilter() }
+  if ($('fcCategory')) $('fcCategory').onchange = e => { src.category = e.target.value; applyFilter() }
+  if ($('fcGenre')) $('fcGenre').onchange = e => { src.genre = e.target.value; applyFilter() }
   if ($('fcSurface')) $('fcSurface').onchange = e => { src.surface = e.target.value; applyFilter() }
   if ($('fcSite')) $('fcSite').oninput = e => { src.site = e.target.value.trim(); applyFilter() }
   if ($('fcApply')) $('fcApply').onclick = applyFilter
@@ -315,13 +315,17 @@
     const wrap = document.createElement('div')
     wrap.className = 'card'
     wrap.style.cssText = 'position:fixed;top:80px;left:50%;transform:translateX(-50%);z-index:99;width:520px;background:var(--card,#fff)'
-    const mediaOpts = [['text','文本'],['audio','有声'],['comic','漫画'],['video','视频'],['file','文件']]
-    const audOpts = [['general','普通'],['female','女频'],['adult','成人'],['liubei','刘备']]
-    const appOpts = [['','自动推断'],['legado','阅读(Legado)'],['legado-js','阅读-JS源'],['xiangse','香色闺阁'],['qread','轻阅读QRead'],['yiciyuan','异次元图源'],['ifreetime','爱阅书香'],['legado-compatible','Legado兼容'],['other','其它'],['unknown','未知']]
+    const mediaOpts = [['text','文本'],['audio','有声'],['comic','漫画/图片'],['video','视频'],['file','文件']]
+    const appOpts = [['','自动推断'],['legado','阅读(Legado)'],['legado-js','阅读-JS源'],['xiangse','香色闺阁'],['qread','轻阅读QRead'],['yiciyuan','异次元图源'],['ifreetime','爱阅书香'],['legado-compatible','Legado兼容'],['other','其它']]
+    const catOpts = [['normal','普通'],['adult','成人'],['female','女频']]
+    const genreOpts = ['腐向BL','百合GL','同志Gay','言情BG']
+    const effCat = (eff.grade === 'adult' || (eff.facets && eff.facets.grade === 'adult')) ? 'adult' : (eff.female || (eff.facets && eff.facets.female)) ? 'female' : 'normal'
+    const curGenres = (eff.facets && eff.facets.genre) || eff.genre || []
     const curApp = (eff.facets && eff.facets.appFamily) || ''
     wrap.innerHTML = `<h3>改分类</h3><div class="sub" style="margin-bottom:8px">${esc(s.bookSourceName || id)}</div>
-      <div class="field"><label>媒体类型</label><select data-cf="mediaType">${mediaOpts.map(([k,l]) => `<option value="${k}" ${eff.mediaType === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
-      <div class="field"><label>受众</label><select data-cf="audience">${audOpts.map(([k,l]) => `<option value="${k}" ${eff.audience === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+      <div class="field"><label>内容形态</label><select data-cf="mediaType">${mediaOpts.map(([k,l]) => `<option value="${k}" ${((eff.facets&&eff.facets.contentKind)||eff.mediaType) === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+      <div class="field"><label>内容分类</label><select data-cf="cat">${catOpts.map(([k,l]) => `<option value="${k}" ${effCat === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+      <div class="field"><label>题材(可多选)</label><div>${genreOpts.map(g => `<label style="margin-right:10px"><input type="checkbox" data-cf-genre="${g}" ${curGenres.includes(g) ? 'checked' : ''}> ${g}</label>`).join('')}</div></div>
       <div class="field"><label>目标APP/方言</label><select data-cf="appFamily">${appOpts.map(([k,l]) => `<option value="${k}" ${curApp === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
       <div class="field"><label>标签(逗号分隔)</label><input data-cf="tags" value="${esc((eff.tags || []).join(','))}"></div>
       <div id="catSuggest" style="font-size:12px;margin:8px 0;color:var(--muted,#888)"></div>
@@ -331,13 +335,21 @@
       <button id="catCancel" class="ghost">取消</button></div>`
     document.body.appendChild(wrap)
     const collect = () => {
+      const cat = wrap.querySelector('[data-cf="cat"]').value
+      const genre = Array.from(wrap.querySelectorAll('[data-cf-genre]:checked')).map(el => el.dataset.cfGenre)
       const o = {
         mediaType: wrap.querySelector('[data-cf="mediaType"]').value,
-        audience: wrap.querySelector('[data-cf="audience"]').value,
-        tags: wrap.querySelector('[data-cf="tags"]').value
+        tags: wrap.querySelector('[data-cf="tags"]').value,
+        facets: {
+          contentKind: wrap.querySelector('[data-cf="mediaType"]').value,
+          grade: cat === 'adult' ? 'adult' : 'general',
+          // 勾了任一题材即视为女频；与成人可重叠
+          female: cat === 'female' || genre.length > 0,
+          genre
+        }
       }
       const appFamily = wrap.querySelector('[data-cf="appFamily"]').value
-      if (appFamily) o.facets = { appFamily }
+      if (appFamily) o.facets.appFamily = appFamily
       return o
     }
     wrap.querySelector('#catCancel').onclick = () => wrap.remove()
@@ -753,9 +765,28 @@
         <div style="margin-top:10px">${Object.entries(urls).filter(([k]) => k !== 'manifest').map(([k, v]) => line(k, v)).join('')}</div>
         <div class="sub" style="margin-top:10px">手机 Legado APP 网络导入/规则订阅这些 URL 即可。按类型订阅请选对应分类 URL（如漫画/有声/成人），不想订某类就不订。分类在书源页「改分类」里可随时调。</div>`
       toast('发布完成')
+      loadTagSubscribeList()
     }
     e.target.disabled = false
   }
+  // 标签订阅入口：列出所有可订阅标签，点标签复制手机订阅链接
+  async function loadTagSubscribeList() {
+    const box = $('tagSubscribeList')
+    if (!box) return
+    box.textContent = '加载中…'
+    const r = await api.publishTags()
+    if (!r.ok || !Array.isArray(r.tags) || !r.tags.length) { box.textContent = '暂无可订阅标签（先发布一次）'; return }
+    const host = location.origin
+    box.innerHTML = r.tags.slice(0, 80).map(t => {
+      const url = `${host}/publish/tag/${encodeURIComponent(t.tag)}.json`
+      return `<span class="badge brand" style="cursor:pointer;margin:3px" data-tagurl="${esc(url)}" title="点击复制订阅链接">${esc(t.tag)} (${t.count})</span>`
+    }).join('')
+    box.querySelectorAll('[data-tagurl]').forEach(el => el.onclick = async () => {
+      try { await navigator.clipboard.writeText(el.dataset.tagurl); toast('已复制：' + el.dataset.tagurl) }
+      catch (_) { toast('复制失败，请手动复制：' + el.dataset.tagurl) }
+    })
+  }
+  loadTagSubscribeList()
 
   // ===== 上游管理 =====
   let upstreamCache = []

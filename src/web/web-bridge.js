@@ -67,6 +67,7 @@
     dedupeClearGray: (urls) => call('/api/dedupe/clear-gray', { method: 'POST', body: { urls } }),
     facets: (params) => call('/api/facets' + (params ? '?' + params : '')),
     facetsSummary: () => call('/api/facets/summary'),
+    publishTags: () => call('/api/publish/tags'),
     governanceOverview: () => call('/api/governance/overview'),
     suggestCategory: (id) => call('/api/classify/suggest', { method: 'POST', body: { id } }),
     setCategory: (id, manual) => call('/api/pool/category', { method: 'POST', body: { id, manual } }),
