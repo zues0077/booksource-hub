@@ -274,7 +274,8 @@ const routes = {
         const cls = category.effectiveCategory(s)
         const f = (s._meta && s._meta.facets) || cls.facets || facets.inferFacets(s)
         const st = (s._meta && s._meta.health && s._meta.health.status) || 'pending'
-        if (type && cls.mediaType !== type) return false
+        // type 与 contentKind 统一口径：contentKind 优先，旧 manual.mediaType 兜底兼容，二者任一匹配即可
+        if (type && f.contentKind !== type && cls.mediaType !== type) return false
         // audience 兼容：请求 liubei/adult 都按成人分级匹配
         if (audience) {
           const want = (audience === 'liubei' || audience === 'adult') ? 'adult' : audience

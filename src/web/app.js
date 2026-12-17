@@ -241,6 +241,17 @@
       genreSel.innerHTML = opts.map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('')
       genreSel.value = src.genre
     }
+    // 状态筛选：由 STATUS_MAP 生成，覆盖后端全部真实状态；有计数的显示计数
+    const statusSel = $('srcStatus')
+    if (statusSel) {
+      const bs = (st.ok && st.byStatus) || {}
+      const opts = [['', '全部状态']]
+      for (const [k, v] of Object.entries(STATUS_MAP)) {
+        opts.push([k, bs[k] > 0 ? `${v[0]} (${bs[k]})` : v[0]])
+      }
+      statusSel.innerHTML = opts.map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('')
+      statusSel.value = src.status || ''
+    }
   }
   async function loadFacets() {
     const box = $('fcBody')
@@ -466,10 +477,11 @@
   }
 
   // ===== 治理工作台 =====
-  const STATUS_LABEL = { ok: '正常', weak: '偏弱', pending: '待审核', dead: '失效', invalid: '无效', unsupported: '不支持', cooldown: '冷却中' }
+  // 治理状态标签统一由 STATUS_MAP 派生，避免两处字典漂移（旧版含幽灵状态 cooldown）
+  const STATUS_LABEL = Object.fromEntries(Object.entries(STATUS_MAP).map(([k, v]) => [k, v[0]]))
   function statusPill(st) {
     st = st || 'pending'
-    const cls = ['ok', 'weak'].includes(st) ? 'ok' : st === 'pending' ? 'warn' : 'fail'
+    const cls = (STATUS_MAP[st] && STATUS_MAP[st][1]) || 'gray'
     return `<span class="gov-pill ${cls}">${esc(STATUS_LABEL[st] || st)}</span>`
   }
   function govConfirm(msg, onYes) {

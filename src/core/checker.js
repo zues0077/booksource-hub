@@ -257,10 +257,16 @@ async function fullChainCheck(source, firstBook, cfg) {
  * @param {object} kwConfig keywords.json
  * @returns {Promise<object>} 结果（含 status/detail/latencyMs/revision/evidence）
  */
+/** 测活内容口径：与展示/发布统一，优先已落库 _meta.facets.contentKind，回退旧 mediaType */
+function resolveMediaType(source) {
+  const fm = source && source._meta && source._meta.facets
+  return (fm && fm.contentKind) || (source && source._meta && source._meta.mediaType) || 'text'
+}
+
 async function checkOne(source, cfg, kwConfig) {
   const revision = source._meta && source._meta.sha256 ? source._meta.sha256 : ''
   const base = { id: source.bookSourceUrl, name: source.bookSourceName, checkedAt: Date.now(), revision }
-  const mediaType = (source._meta && source._meta.mediaType) || 'text'
+  const mediaType = resolveMediaType(source)
   const isText = mediaType === 'text'
 
   const pre = await precheck(source, cfg)
@@ -356,4 +362,4 @@ async function checkAll(sources, cfg, kwConfig, onResult) {
   return results
 }
 
-module.exports = { checkOne, checkAll, applyHealth, detectStaticList, backoffHours, precheck, doSearch, fullChainCheck, STATUS_RANK, VERIFIED, COOL_DOWN_HOURS }
+module.exports = { checkOne, checkAll, applyHealth, detectStaticList, backoffHours, precheck, doSearch, fullChainCheck, resolveMediaType, STATUS_RANK, VERIFIED, COOL_DOWN_HOURS }

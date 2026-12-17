@@ -183,6 +183,12 @@ t('轻失败保护：瞬时失败不推翻已验证 ok', () => {
 })
 // 端到端验证 #2：checkOne 必须把 doSearch 的 transient 标记透传出来，
 // 否则 applyHealth 的保护拿不到标记，网络抖动就会把 ok 打成 dead。
+t('resolveMediaType：facets.contentKind 优先于旧 mediaType（测活口径与展示统一）', () => {
+  assert.equal(checker.resolveMediaType({ _meta: { mediaType: 'text', facets: { contentKind: 'comic' } } }), 'comic')
+  assert.equal(checker.resolveMediaType({ _meta: { mediaType: 'comic', facets: { contentKind: 'audio' } } }), 'audio')
+  assert.equal(checker.resolveMediaType({ _meta: { mediaType: 'comic' } }), 'comic')
+  assert.equal(checker.resolveMediaType({}), 'text')
+})
 ta('checkOne 透传 transient（超时不误杀）', async () => {
   const orig = { doh: net.dohLookup, resolve: net.resolveHostIps, rl: net.rateLimitAcquire, fetch: net.fetchWithTimeout }
   net.dohLookup = async () => ({ ok: true })
