@@ -190,6 +190,7 @@
   // ---- 按作用浏览（分面）----
   const FC_KIND = { text: '文本', comic: '漫画/图片', audio: '有声', video: '视频', file: '文件', unknown: '未知' }
   const FC_SURFACE = { web: '网页', desktop: '电脑', mobile: '手机', 'app-api': 'APP接口', fusion: '融合源' }
+  // 徽章用短标签；完整文案在后端 facets.APP_LABEL（发布订阅用），两者用途不同，改 APP 名时记得同步此处
   const FC_APP = { legado: '阅读', 'legado-js': '阅读JS', xiangse: '香色', qread: '轻阅读', yiciyuan: '异次元图源', ifreetime: '爱阅书香', 'legado-compatible': 'Legado兼容', other: '其它', unknown: '未知' }
   function facetBadges(f) {
     const b = []

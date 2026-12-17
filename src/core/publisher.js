@@ -248,7 +248,8 @@ function publishAll() {
   const AUD_LABEL = { adult: '成人', female: '女频', liubei: '刘备' }
   const AUDS = ['adult', 'female', 'liubei']
   const GENRES = ['腐向BL', '百合GL', '同志Gay', '言情BG']
-  const APP_LABEL = { legado: '阅读(Legado)', 'legado-js': '阅读JS源', xiangse: '香色闺阁', qread: '轻阅读QRead', yiciyuan: '异次元图源', ifreetime: '爱阅书香', 'legado-compatible': 'Legado兼容', other: '其它', unknown: '未知' }
+  // APP 文案以 facets.APP_LABEL 为唯一来源，避免多处漂移
+  const APP_LABEL = facets.APP_LABEL
   const subscribe = {
     'sources.json': { label: '全部书源', kind: 'sources', url: 'sources.json' },
     'rss.json': { label: '全部订阅', kind: 'rss', url: 'rss.json' },
@@ -291,24 +292,29 @@ function publishAll() {
 }
 
 /**
+ * 一条源的可订阅标签集合（动态标签订阅与标签列表的唯一口径，避免两处漂移）。
+ * 来源：_meta.tags ∪ _meta.facets.genre ∪ 分类标签(成人/刘备/adult + 女频)。
+ */
+function sourceTags(s) {
+  const set = new Set()
+  const meta = s._meta || {}
+  for (const t of (meta.tags || [])) set.add(String(t))
+  const f = meta.facets || {}
+  for (const g of (f.genre || [])) set.add(String(g))
+  const cls = category.effectiveCategory(s)
+  if (cls.grade === 'adult' || f.grade === 'adult') { set.add('成人'); set.add('刘备'); set.add('adult') }
+  if (cls.female === true || f.female === true) set.add('女频')
+  return set
+}
+
+/**
  * 按标签动态过滤已发布书源（供 /publish/tag/<标签>.json 使用）。
  * 时间戳直接取自已发布 sources.json（与发布账本一致，稳定不抖动，不写账本）。
- * 标签来源：_meta.tags ∪ _meta.facets.genre ∪ 分类标签(成人/女频/刘备)。
  */
 function exportByTag(tag) {
   const pool = store.loadPool('sources')
   const tagsOf = new Map()
-  for (const s of pool) {
-    const set = new Set()
-    const meta = s._meta || {}
-    for (const t of (meta.tags || [])) set.add(String(t))
-    const f = meta.facets || {}
-    for (const g of (f.genre || [])) set.add(String(g))
-    const cls = category.effectiveCategory(s)
-    if (cls.grade === 'adult' || f.grade === 'adult') { set.add('成人'); set.add('刘备'); set.add('adult') }
-    if (cls.female === true || f.female === true) set.add('女频')
-    tagsOf.set(s.bookSourceUrl, set)
-  }
+  for (const s of pool) tagsOf.set(s.bookSourceUrl, sourceTags(s))
   const published = store.readJson(store.dataPath('publish', 'sources.json'), [])
   const want = String(tag || '')
   return (Array.isArray(published) ? published : []).filter(o => {
@@ -326,13 +332,7 @@ function listPublishedTags() {
   const bump = t => { if (t) counts.set(t, (counts.get(t) || 0) + 1) }
   for (const s of pool) {
     if (!pubUrls.has(s.bookSourceUrl)) continue
-    const meta = s._meta || {}
-    for (const t of (meta.tags || [])) bump(String(t))
-    const f = meta.facets || {}
-    for (const g of (f.genre || [])) bump(String(g))
-    const cls = category.effectiveCategory(s)
-    if (cls.grade === 'adult' || f.grade === 'adult') { bump('成人'); bump('刘备') }
-    if (cls.female === true || f.female === true) bump('女频')
+    for (const t of sourceTags(s)) bump(String(t))
   }
   return Array.from(counts.entries())
     .filter(([t]) => !/^[\d\s\-._]+$/.test(t)) // 去纯数字/符号噪音标签
@@ -340,4 +340,4 @@ function listPublishedTags() {
     .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag))
 }
 
-module.exports = { publishAll, exportSources, exportRss, exportRules, fingerprintTimestamp, stableStringify, contentFingerprint, allocateUpdateTime, loadUpdateLedger, exportByTag, listPublishedTags }
+module.exports = { publishAll, exportSources, exportRss, exportRules, fingerprintTimestamp, stableStringify, contentFingerprint, allocateUpdateTime, loadUpdateLedger, sourceTags, exportByTag, listPublishedTags }

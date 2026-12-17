@@ -5,6 +5,8 @@
  * setClassifier(fn) 留插槽，后期接 AI 只换一个函数，不动业务代码。
  */
 
+const { pushLog } = require('./log')
+
 let provider = null
 
 /** 规则增强版：返回建议分类（只建议，不自动应用） */
@@ -50,7 +52,10 @@ async function suggestCategory(source) {
     try {
       const r = await provider(source)
       if (r && typeof r === 'object') return Object.assign({ _source: 'provider' }, r)
-    } catch (e) { /* provider 失败回退规则版 */ }
+    } catch (e) {
+      pushLog({ level: 'warn', scope: 'classifier', msg: 'provider 建议失败，回退规则版：' + (e && e.message ? e.message : String(e)) })
+      return Object.assign({}, fallback, { _fallback: true, _source: 'rule' })
+    }
   }
   return fallback
 }

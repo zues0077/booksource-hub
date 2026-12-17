@@ -167,6 +167,8 @@ async function approveCandidate(c) {
     else if (dedupe.better(pool[idx], it) === it) {
       category.inheritManual(it, pool[idx])
       const oldMeta = pool[idx]._meta
+      // 与 mergeCollected 一致：替换已验证旧源时继承 health，避免审核通过后被误打回 pending
+      if (oldMeta && oldMeta.health && it._meta && !it._meta.health) it._meta.health = oldMeta.health
       if (!it.bookSourceComment && pool[idx].bookSourceComment) it.bookSourceComment = pool[idx].bookSourceComment
       if (oldMeta && oldMeta.originNote && it._meta && !it._meta.originNote) it._meta.originNote = oldMeta.originNote
       pool[idx] = it; updated++

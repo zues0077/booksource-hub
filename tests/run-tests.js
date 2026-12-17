@@ -491,6 +491,17 @@ t('publisher：按类型与受众产出分类订阅文件', () => {
     store.setDataDir(process.env.DATA_DIR || require('node:path').join(__dirname, '..', 'data'))
   }
 })
+t('sourceTags：成人源含 adult/成人/刘备 三标签，动态订阅与列表同口径', () => {
+  const adult = { _meta: { audience: 'adult', tags: [], facets: { grade: 'adult' } } }
+  const tags = publisher.sourceTags(adult)
+  assert.ok(tags.has('adult'), 'adult 标签必须存在（否则 /publish/tag/adult.json 可用但列表不展示）')
+  assert.ok(tags.has('成人'))
+  assert.ok(tags.has('刘备'))
+  const female = { _meta: { tags: ['腐向BL'], facets: { female: true, genre: ['腐向BL'] } } }
+  const ft = publisher.sourceTags(female)
+  assert.ok(ft.has('女频'))
+  assert.ok(ft.has('腐向BL'))
+})
 t('exportRules：静态替换规则 uncheckable 应发布，invalid 排除', () => {
   const rules = [
     { sourceUrl: 'r1', ruleName: '全角转半角', _meta: { ruleHealth: { status: 'uncheckable' } } },
