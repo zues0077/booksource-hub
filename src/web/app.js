@@ -605,9 +605,10 @@
           <button class="ghost" id="dtToggle">${e.disabled ? '启用' : '停用'}</button>
           ${kind === 'sources' ? `<button class="ghost" id="dtApprove">${e.approved ? '撤销放行' : '标记放行'}</button>` : ''}
           <button class="ghost" id="dtBan">${e.blacklisted ? '解除拉黑' : '单条拉黑'}</button>
+          ${kind === 'sources' ? `<button class="ghost danger" id="dtPermHost">永久拉黑该域名</button><button class="ghost danger" id="dtPermUrl">永久拉黑该网址</button>` : ''}
           <button class="ghost danger" id="dtDelete">删除</button>
         </div>
-        <div class="sub" style="margin-top:6px">停用/拉黑的条目不进主订阅与分类订阅；删除进回收站可恢复。</div>
+        <div class="sub" style="margin-top:6px">停用/单条拉黑只影响发布，源仍在池里会被重采；删除进回收站也会被重采复活。<b>永久拉黑</b>会拦住采集与探寻入库，用于彻底清除失效源。</div>
       </div>`
     $('dtClose').onclick = () => { $('detailOverlay').style.display = 'none' }
     const refresh = () => openDetail(kind, id)
@@ -627,7 +628,16 @@
       const r = await api.poolMark({ kind, id, patch: { blacklisted: !e.blacklisted } })
       toast(r.ok ? (e.blacklisted ? '已解除拉黑' : '已单条拉黑') : ('失败：' + r.error)); if (r.ok) refresh()
     }
-    $('dtDelete').onclick = () => govConfirm('确认删除「' + esc(name) + '」？会进回收站，可恢复。', async () => {
+    const permHandler = (scope) => govConfirm(scope === 'host'
+      ? '确认永久拉黑域名并移除？该域名下所有源将无法再通过采集/探寻入库（含回收站复活），可在黑名单管理里解除。'
+      : '确认永久拉黑该网址并移除？该网址将无法再通过采集/探寻入库，可在黑名单管理里解除。', async () => {
+        const r = await api.poolBlacklistRemove({ kind, id, scope })
+        toast(r.ok ? ('已永久拉黑并移除：' + r.rule) : ('失败：' + r.error))
+        $('detailOverlay').style.display = 'none'; loadTrash(); loadGovOverview()
+      })
+    if ($('dtPermHost')) $('dtPermHost').onclick = () => permHandler('host')
+    if ($('dtPermUrl')) $('dtPermUrl').onclick = () => permHandler('url')
+    $('dtDelete').onclick = () => govConfirm('确认删除「' + esc(name) + '」？会进回收站，可恢复；但注意下一轮重采可能把它抓回来，彻底清除请用「永久拉黑」。', async () => {
       const r = await api.poolDelete({ kind, id }); toast(r.ok ? '已删除，可在回收站恢复' : ('失败：' + r.error))
       $('detailOverlay').style.display = 'none'; loadTrash(); loadGovOverview()
     })

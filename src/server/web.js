@@ -552,6 +552,30 @@ const routes = {
       return poolAdmin.softDelete(body.kind || 'sources', body.id)
     })
   },
+  // 永久拉黑并移除：把该源的域名或精确 URL 加入全局黑名单（拦采集/探寻入库），再从池软删。
+  // 用于替代"软删"处理失效源——软删会被下一轮重采复活，黑名单不会。
+  'POST /api/pool/blacklist-and-remove': async (req) => {
+    const body = await readBody(req)
+    const kind = body.kind || 'sources'
+    if (!body.id) return { ok: false, error: '缺少 id' }
+    return withLock('write:all', async () => {
+      store.backupPool('before-blacklist-remove', cfg.collect.keepBackups)
+      const key = poolAdmin.keyOf(kind)
+      const item = poolAdmin.load(kind).find(s => String(s && s[key]) === String(body.id))
+      const url = item ? (item.bookSourceUrl || item.sourceUrl || item.pattern || body.id) : String(body.id)
+      const scope = body.scope === 'url' ? 'url' : 'host'
+      let rule
+      if (scope === 'host') {
+        const host = blacklist.hostOf(url)
+        if (!host) return { ok: false, error: '无法从 URL 解析域名' }
+        rule = blacklist.add('domain', host)
+      } else {
+        rule = blacklist.add('pattern', String(url)) // 精确 URL 作为 glob pattern
+      }
+      const del = poolAdmin.softDelete(kind, body.id)
+      return { ok: true, scope, rule: rule.value || url, deleted: !!del.ok, error: del.ok ? '' : del.error }
+    })
+  },
   'GET /api/pool/trash': async () => ({ ok: true, items: poolAdmin.listTrash() }),
   'POST /api/pool/restore': async (req) => {
     const body = await readBody(req)

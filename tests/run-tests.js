@@ -826,6 +826,21 @@ t('blacklist：加黑/移除 www 归一化对称', () => {
     store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))
   }
 })
+t('blacklist：精确 URL 拉黑只挡该 URL，同域名其它 URL 不受影响', () => {
+  const fs = require('node:fs'), p = require('node:path'), os = require('node:os')
+  const td = fs.mkdtempSync(p.join(os.tmpdir(), 'bsh-bl3-'))
+  const oldDir = process.env.DATA_DIR; process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+  try {
+    const bad = 'https://www.zhonghuadiancang.com/old-source.json'
+    blacklist.add('pattern', bad)
+    assert.ok(blacklist.isBlacklisted(bad), '精确 URL 应被拉黑')
+    assert.equal(blacklist.isBlacklisted('https://www.zhonghuadiancang.com/another.json'), false, '同域名其它 URL 不应被误伤')
+    assert.equal(blacklist.isBlacklisted('https://other.com/x'), false)
+  } finally {
+    if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+    store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))
+  }
+})
 t('category.normalizeManual：clear 由路由识别（normalize 不吞掉其它字段时保持治理字段）', () => {
   const m = category.normalizeManual({ clear: true, mediaType: 'comic' })
   assert.equal(m.mediaType, 'comic', '正常分类字段应保留')

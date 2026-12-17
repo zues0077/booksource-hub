@@ -49,6 +49,7 @@
     poolMark: (body) => call('/api/pool/mark', { method: 'POST', body }),
     poolUnmark: (body) => call('/api/pool/unmark', { method: 'POST', body }),
     poolDelete: (body) => call('/api/pool/delete', { method: 'POST', body }),
+  poolBlacklistRemove: (body) => call('/api/pool/blacklist-and-remove', { method: 'POST', body }),
     poolTrash: () => call('/api/pool/trash'),
     poolRestore: (trashId) => call('/api/pool/restore', { method: 'POST', body: { trashId } }),
     poolAdd: (body) => call('/api/pool/add', { method: 'POST', body }),
