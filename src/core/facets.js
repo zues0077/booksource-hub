@@ -50,14 +50,20 @@ const ALIAS = {
   'vip': ['access', 'vip'], '会员': ['access', 'vip']
 }
 
-/** 归一化站点键：去协议/www/端口/尾斜杠/大小写；多行 URL 取第一行 */
-function siteKey(source) {
+/** 取原始 host（保留 m./wap./mobile. 前缀），供手机端识别用；去协议/路径/查询/锚点/端口/大小写 */
+function hostRaw(source) {
   let u = String((source && (source.bookSourceUrl || source.sourceUrl)) || '')
   u = u.split(/[\r\n]/)[0].trim()
   const m = u.match(/^(?:https?:\/\/)?([^/?#]+)/i)
   if (!m) return ''
-  let host = m[1].toLowerCase()
-  host = host.replace(/:[0-9]+$/, '').replace(/^www\./, '')
+  return m[1].toLowerCase().replace(/:[0-9]+$/, '')
+}
+
+/** 归一化站点键：去协议/www/端口/尾斜杠/大小写，并把 m./wap./mobile. 移动版并到主域；多行 URL 取第一行 */
+function siteKey(source) {
+  let host = hostRaw(source)
+  if (!host) return ''
+  host = host.replace(/^www\./, '').replace(/^(?:m|wap|mobile)\./, '')
   return host
 }
 
@@ -108,8 +114,8 @@ function inferSurface(s, ev) {
   if (/\n/.test(u) || /融合|聚合|多线路|备用线路/.test(group + ' ' + ev)) add('fusion', 'high', 'url/group')
   // 客户端标识
   if (/\/app\/|\/api\/|\/v\d+\//.test(ev) || /客户端|接口|开放接口/.test(group + ' ' + ev)) add('app-api', 'medium', 'path/keyword')
-  // 手机端
-  if (/手机|wap|mobile|iphone|ipad|android|移动端/.test(group + ' ' + ev) || hostHint(siteKey(s)) === 'mobile') add('mobile', 'medium', 'ua/host/keyword')
+  // 手机端：host 用原始前缀（siteKey 已去 m.，这里必须看原始 host）
+  if (/手机|wap|mobile|iphone|ipad|android|移动端/.test(group + ' ' + ev) || hostHint(hostRaw(s)) === 'mobile') add('mobile', 'medium', 'ua/host/keyword')
   // 电脑端
   if (/电脑版|pc版|\bpc\b|桌面/.test(group + ' ' + ev)) add('desktop', 'medium', 'keyword')
   // 普通网页（弱，仅当没有任何其它信号）
@@ -308,7 +314,7 @@ function summary(sources) {
 }
 
 module.exports = {
-  inferFacets, siteKey, facetKey, groupBySite, summary, migrateTags, inferAppFamily,
+  inferFacets, siteKey, hostRaw, facetKey, groupBySite, summary, migrateTags, inferAppFamily,
   CONTENT_KIND, KIND_LABEL, VALID_KINDS, VALID_AUDS, VALID_ACCESS, VALID_PURPOSE, VALID_SURFACE,
   VALID_APP, APP_LABEL
 }

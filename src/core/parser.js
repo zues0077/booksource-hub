@@ -234,7 +234,7 @@ function inferProfile(src) {
   const add = v => { if (!out.includes(v)) out.push(v) }
   if (/漫画|漫畫|comic|🎨/.test(text)) add('comic')
   if (/听书|有声|audio|📻|🎧|tts/.test(text)) add('audio')
-  if (/手机|wap|mobile|📱|🌐/.test(text) || /^m\./.test(facets.siteKey(src))) add('mobile')
+  if (/手机|wap|mobile|📱|🌐/.test(text) || /^(?:m|wap|mobile)\./.test(facets.hostRaw(src))) add('mobile')
   if (/电脑版|pc版|\bpc\b|桌面|💻/.test(text)) add('desktop')
   if (/\/app\/|\/api\/|客户端|接口/.test(text)) add('app-api')
   if (/\n/.test(String(src.bookSourceUrl || '')) || /融合|聚合|多线路|备用线路/.test(text)) add('fusion')

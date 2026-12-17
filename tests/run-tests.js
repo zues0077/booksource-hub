@@ -741,15 +741,24 @@ t('facets：别名归并（漫画/成人/免费归面，长尾留 freeTags）', 
   assert.deepEqual(m.freeTags, ['冷门标签'], '无法归类的词才留自由标签')
 })
 
-t('facets：siteKey 归一 + 按站聚合同站多源', () => {
+t('facets：siteKey 归一 + 按站聚合同站多源 + 移动版并到主域', () => {
   const s1 = { bookSourceUrl: 'https://www.uaa.com/comic', bookSourceName: 'UAA漫画', bookSourceType: 2 }
   const s2 = { bookSourceUrl: 'https://www.uaa.com/audio', bookSourceName: 'UAA有声', bookSourceType: 1 }
   const s3 = { bookSourceUrl: 'https://other.com', bookSourceName: '别的', bookSourceType: 0, searchUrl: 'x' }
+  const sm = { bookSourceUrl: 'https://m.uaa.com/comic', bookSourceName: 'UAA移动', bookSourceType: 2 }
   assert.equal(facets.siteKey(s1), 'uaa.com')
-  const groups = facets.groupBySite([s1, s2, s3])
+  assert.equal(facets.siteKey(sm), 'uaa.com', 'm. 移动版应并到主域')
+  assert.equal(facets.hostRaw(sm), 'm.uaa.com', 'hostRaw 保留原始前缀供手机端识别')
+  const groups = facets.groupBySite([s1, s2, s3, sm])
   const uaa = groups.find(g => g.siteKey === 'uaa.com')
-  assert.equal(uaa.count, 2, '同站两条应聚成一组')
+  assert.equal(uaa.count, 3, 'www/m. 三条应聚成一组')
   assert.notEqual(uaa.items[0].facets.contentKind, uaa.items[1].facets.contentKind, '同站不同内容类型应区分')
+})
+
+t('facets：hostRaw 保留移动前缀使手机端识别不回退', () => {
+  const m = { bookSourceUrl: 'https://m.uaa.com/x', bookSourceType: 0, searchUrl: 'x' }
+  const f = facets.inferFacets(m)
+  assert.ok(f.surface.includes('mobile'), 'm. 前缀仍应判手机端')
 })
 
 t('parser：归一保留 bookSourceComment + URL 注释 + profile + facets', () => {
@@ -760,7 +769,7 @@ t('parser：归一保留 bookSourceComment + URL 注释 + profile + facets', () 
   assert.equal(s.bookSourceComment, '手机端漫画备用源', '原作者备注不再丢弃')
   assert.ok(s._meta.profile.includes('comic') && s._meta.profile.includes('mobile'), 'profile 识别漫画+手机端')
   assert.equal(s._meta.facets.contentKind, 'comic')
-  assert.equal(s._meta.facets.siteKey, 'm.uaa.com')
+  assert.equal(s._meta.facets.siteKey, 'uaa.com', 'm. 归一到主域，但 profile 仍靠 hostRaw 识别手机端')
 })
 
 t('dedupe.dedupeSources：同 URL 不同内容类型不误合并', () => {
@@ -815,7 +824,7 @@ t('facets：siteKey 可用于站点筛选', () => {
   assert.equal(facets.siteKey(a), 'uaa.com', 'www 归一到主域')
   assert.ok('uaa.com'.includes(facets.siteKey(a)), '站点筛选 includes 可命中')
   const m = { bookSourceUrl: 'https://m.uaa.com/audio' }
-  assert.ok(facets.siteKey(m).includes('uaa.com'), 'm 子域仍含主域名，可用主域搜到')
+  assert.equal(facets.siteKey(m), 'uaa.com', 'm 子域归一后等于主域，筛选/分组一致')
 })
 
 // 统一执行异步断言
