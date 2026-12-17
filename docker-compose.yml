@@ -6,6 +6,8 @@ services:
     image: booksource-hub:latest
     container_name: booksource-hub
     restart: unless-stopped
+    mem_limit: 256m               # nas246 内存紧张，限制容器上限防异常膨胀
+    memswap_limit: 512m
     ports:
       - "8736:8736"          # 8736 实测空闲（2026-12-17）
     volumes:

@@ -125,31 +125,33 @@ const routes = {
 
   'POST /api/check': async (req) => {
     const body = await readBody(req)
-    let sources = store.loadPool('sources')
-    // 可指定只测某条/前 N 条（便于低频试跑）
-    if (body.id) sources = sources.filter(s => s.bookSourceUrl === body.id)
-    if (body.limit) sources = sources.slice(0, Number(body.limit))
+    const all = store.loadPool('sources')
+    // 只在选中的子集上测活，但回写必须落到完整池子（避免 limit 切片覆盖整池）
+    let targets = all
+    if (body.id) targets = targets.filter(s => s.bookSourceUrl === body.id)
+    if (body.limit) targets = targets.slice(0, Number(body.limit))
     const kwPath = path.join(CONFIG_DIR, 'keywords.json')
     const kwConfig = fs.existsSync(kwPath) ? JSON.parse(fs.readFileSync(kwPath, 'utf-8')) : {}
     let checked = 0
     const summary = {}
-    await checker.checkAll(sources, cfg.check, kwConfig, (source, result, changed) => {
+    await checker.checkAll(targets, cfg.check, kwConfig, (source, result, changed) => {
       checked++
       summary[result.status] = (summary[result.status] || 0) + 1
     })
-    // checkAll 已改 sources 里的对象引用，统一落盘一次
-    store.savePool('sources', sources)
+    // targets 里的对象引用就是 all 里的同一批对象，checkAll 已原地改好，保存完整 all
+    store.savePool('sources', all)
     return { ok: true, checked, summary }
   },
 
   'POST /api/check/rss': async (req) => {
     const body = await readBody(req)
-    let pool = store.loadPool('subscriptions')
-    if (body.id) pool = pool.filter(s => s.sourceUrl === body.id)
-    if (body.limit) pool = pool.slice(0, Number(body.limit))
+    const all = store.loadPool('subscriptions')
+    let targets = all
+    if (body.id) targets = targets.filter(s => s.sourceUrl === body.id)
+    if (body.limit) targets = targets.slice(0, Number(body.limit))
     let checked = 0
     const summary = {}
-    for (const s of pool) {
+    for (const s of targets) {
       const r = await rssChecker.checkRssOne(s, cfg.check)
       checked++
       summary[r.status] = (summary[r.status] || 0) + 1
@@ -159,36 +161,41 @@ const routes = {
       if (!prev.ruleHash || prev.ruleHash === r.ruleHash) s._meta.rssHealth = r
       if (cfg.check.jitterMs) await new Promise(res => setTimeout(res, Math.floor(Math.random() * cfg.check.jitterMs)))
     }
-    store.savePool('subscriptions', pool)
+    store.savePool('subscriptions', all)
     return { ok: true, checked, summary }
   },
 
   'POST /api/check/rules': async (req) => {
     const body = await readBody(req)
-    let pool = store.loadPool('rules')
-    if (body.limit) pool = pool.slice(0, Number(body.limit))
+    const all = store.loadPool('rules')
+    let targets = all
+    if (body.limit) targets = targets.slice(0, Number(body.limit))
     // 样本可从请求体传（bookName/origin/title/content），无样本则仅语法校验
     const sample = body.sample || null
     let checked = 0
     const summary = {}
-    for (const r of pool) {
+    for (const r of targets) {
       const out = ruleChecker.checkRuleOne(r, sample)
       checked++
       summary[out.status] = (summary[out.status] || 0) + 1
       r._meta = r._meta || {}
       r._meta.ruleHealth = out
     }
-    store.savePool('rules', pool)
+    store.savePool('rules', all)
     return { ok: true, checked, summary }
   },
 
-  'POST /api/publish': async () => {
+  'POST /api/publish': async (req) => {
     const manifest = publisher.publishAll()
+    // 用请求 Host 动态生成订阅 URL：手机用哪个 IP/域名访问，就返回对应的地址
+    const rawHost = (req && req.headers && req.headers.host) || `127.0.0.1:${PORT}`
+    const host = rawHost.includes(':') && !rawHost.startsWith('[') ? rawHost : `${rawHost}:${PORT}`
+    const base = `http://${host}/publish`
     return { ok: true, manifest, urls: {
-      sources: `http://<HOST>:${PORT}/publish/sources.json`,
-      rss: `http://<HOST>:${PORT}/publish/rss.json`,
-      rules: `http://<HOST>:${PORT}/publish/rules.json`,
-      manifest: `http://<HOST>:${PORT}/publish/manifest.json`
+      sources: `${base}/sources.json`,
+      rss: `${base}/rss.json`,
+      rules: `${base}/rules.json`,
+      manifest: `${base}/manifest.json`
     } }
   },
 
