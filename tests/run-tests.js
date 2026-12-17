@@ -46,6 +46,11 @@ t('解析 JSONL', () => {
   const r = parser.parseSourceList('{"bookSourceUrl":"https://a.com"}\n{"bookSourceUrl":"https://b.com"}')
   assert.equal(r.items.length, 2)
 })
+t('sourceUrls 链接清单：解析出 urlList 且 items 为空（由 collector 提示，不静默吞）', () => {
+  const r = parser.parseSourceList('{"sourceUrls":["https://a.com/src.json","https://b.com/src.json"]}')
+  assert.equal(r.items.length, 0)
+  assert.deepEqual(r.urlList, ['https://a.com/src.json', 'https://b.com/src.json'])
+})
 t('归一去 ## 注释', () => {
   assert.equal(parser.normalizeSourceUrl('https://a.com/s?x=1##分组'), 'https://a.com/s?x=1')
 })

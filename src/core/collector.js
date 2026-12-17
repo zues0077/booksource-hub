@@ -176,6 +176,11 @@ async function collectOne(upstream, cfg, state, opts) {
 
   // 解析
   const parsed = parser.parseSourceList(text, upstream.kind || 'bookSource')
+  // {"sourceUrls":[...]} 链接清单：本版不逐个下载，但必须显式提示，不能静默得 0 条
+  const skippedUrls = Array.isArray(parsed.urlList) ? parsed.urlList.length : 0
+  if (skippedUrls) {
+    pushLog({ module: '采集', level: 'warn', msg: upstream.name + ' 返回的是链接清单(' + skippedUrls + ' 个 URL)，本版采集器只解析书源本体，未逐个下载；请在管理台确认是否需要二次下载支持' })
+  }
   let items = []
   if (upstream.kind === 'rssSource') {
     items = parsed.items.map(x => parser.normalizeRssSource(x, upstream.id)).filter(Boolean)
@@ -192,8 +197,8 @@ async function collectOne(upstream, cfg, state, opts) {
   state.lastRun = state.lastRun || {}
   state.lastRun[upstream.id] = Date.now()
 
-  pushLog({ module: '采集', level: 'info', msg: upstream.name + ' 采到 ' + parsed.items.length + ' 条，归一保留 ' + items.length + ' 条' })
-  return { ok: true, added: items.length, failed: parsed.errors.length, items, sha256: hash }
+  pushLog({ module: '采集', level: 'info', msg: upstream.name + ' 采到 ' + parsed.items.length + ' 条，归一保留 ' + items.length + ' 条' + (skippedUrls ? '；跳过链接清单 ' + skippedUrls + ' 个' : '') })
+  return { ok: true, added: items.length, failed: parsed.errors.length, items, sha256: hash, skippedUrls }
 }
 
 /** 采集全部启用上游（串行） */
@@ -213,7 +218,7 @@ async function collectAll(cfg, upstreams, state, opts) {
     }
     try {
       const r = await collectOne(up, cfg, state)
-      results.push({ upstreamId: up.id, name: up.name, ok: r.ok, added: r.added || 0, error: r.error || '' })
+      results.push({ upstreamId: up.id, name: up.name, ok: r.ok, added: r.added || 0, error: r.error || '', skippedUrls: r.skippedUrls || 0 })
       if (r.items && r.items.length) allItems.push(...r.items.map(x => Object.assign({ _kind: up.kind || 'bookSource' }, x)))
     } catch (e) {
       results.push({ upstreamId: up.id, name: up.name, ok: false, error: String(e.message).slice(0, 100) })

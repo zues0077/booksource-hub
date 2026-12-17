@@ -115,7 +115,8 @@ function parseSourceList(text, kind = 'bookSource') {
     for (const key of ['sources', 'bookSources', 'data', 'list', 'items', 'rules', 'replaceRules', 'rssSources']) {
       if (Array.isArray(data[key])) return { items: data[key], errors: [] }
     }
-    // {"sourceUrls":[...]} 清单对象：本阶段只记录，逐个下载留给 collector 后续
+    // {"sourceUrls":[...]} 是"链接清单"而非书源本体：urlList 交给 collector 提示/后续二次下载，
+    // 不在这里静默吞掉（collector 会打 warn 并在结果里标 skippedUrls）
     if (Array.isArray(data.sourceUrls)) return { items: [], errors: [], urlList: data.sourceUrls }
     return { items: [data], errors: [] } // 单对象
   }
