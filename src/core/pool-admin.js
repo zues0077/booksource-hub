@@ -23,12 +23,13 @@ function findIndex(kind, id) {
   return load(kind).findIndex(x => String(x[key]) === String(id))
 }
 
-/** 标注（治理字段 + 顶层 enabled 同步） */
-function mark(kind, id, patch) {
+/** 标注（治理字段 + 顶层 enabled 同步）。index 可选：指定则按数组下标定位（同 URL 多条时精确） */
+function mark(kind, id, patch, index) {
   if (!KINDS.includes(kind)) return { ok: false, error: '未知类型：' + kind }
   const arr = load(kind)
-  const key = keyOf(kind)
-  const idx = arr.findIndex(x => String(x[key]) === String(id))
+  const idx = Number.isInteger(index) && index >= 0 && index < arr.length
+    ? index
+    : arr.findIndex(x => String(x[keyOf(kind)]) === String(id))
   if (idx < 0) return { ok: false, error: '未找到：' + id }
   // disabled 是治理真相源：写入 _meta.manual.disabled，同时同步顶层启用字段兼容旧逻辑。
   // 书源/订阅顶层是 enabled，规则的顶层是 isEnabled，两者都要同步，避免语义打架。
@@ -66,13 +67,31 @@ function softDelete(kind, id) {
   const key = keyOf(kind)
   const idx = arr.findIndex(x => String(x[key]) === String(id))
   if (idx < 0) return { ok: false, error: '未找到：' + id }
+  return softDeleteIdx(kind, arr, idx)
+}
+
+/** 按数组下标软删除（同 URL 多条时精确定位到具体一条；调用方需按 index 倒序删避免漂移） */
+function softDeleteAt(kind, index) {
+  if (!KINDS.includes(kind)) return { ok: false, error: '未知类型：' + kind }
+  const arr = load(kind)
+  if (!Number.isInteger(index) || index < 0 || index >= arr.length) return { ok: false, error: '下标越界：' + index }
+  return softDeleteIdx(kind, arr, index)
+}
+
+function softDeleteIdx(kind, arr, idx) {
   const item = arr[idx]
+  const key = keyOf(kind)
+  const id = String(idOf(kind, item))
   const trash = store.readJson(store.dataPath('pool', 'trash.json'), [])
-  trash.push({ kind, id: String(id), item, deletedAt: Date.now() })
+  // 保证 deletedAt 严格递增：一次删多条时同毫秒不冲突（restore 按 deletedAt 定位）
+  let deletedAt = Date.now()
+  const last = trash[trash.length - 1]
+  if (last && deletedAt <= Number(last.deletedAt || 0)) deletedAt = Number(last.deletedAt) + 1
+  trash.push({ kind, id, item, deletedAt })
   store.atomicWriteJson(store.dataPath('pool', 'trash.json'), trash)
   arr.splice(idx, 1)
   save(kind, arr)
-  return { ok: true, deleted: { kind, id: String(id) }, trashCount: trash.length }
+  return { ok: true, deleted: { kind, id }, trashCount: trash.length }
 }
 
 /** 从回收站恢复 */
@@ -139,4 +158,4 @@ function edit(kind, id, fields) {
   return { ok: true, item: arr[idx] }
 }
 
-module.exports = { KINDS, keyOf, load, save, mark, unmark, softDelete, restore, listTrash, add, edit }
+module.exports = { KINDS, keyOf, load, save, mark, unmark, softDelete, softDeleteAt, restore, listTrash, add, edit }

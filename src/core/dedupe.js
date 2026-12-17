@@ -183,69 +183,77 @@ function domainVariants(sources) {
 function autoDedupe(sources) {
   const list = Array.isArray(sources) ? sources : []
   const groups = []
-  const claimed = new Set() // 已归组的 id（避免同一条被两轮重复归类）
+  const claimed = new Set() // 已归组的条目索引（用索引而非 URL：同 URL 多条要分别跟踪）
 
   // 轮 1：URL 精确（去尾注释后比较）—— 但内容类型不同的不算重复
   const byUrl = new Map()
-  list.forEach(s => {
+  list.forEach((s, i) => {
     const k = parser.normalizeSourceUrl(s.bookSourceUrl || '')
     if (!k) return
     if (!byUrl.has(k)) byUrl.set(k, [])
-    byUrl.get(k).push(s)
+    byUrl.get(k).push(i)
   })
-  for (const [key, items0] of byUrl) {
+  for (const [key, idxs0] of byUrl) {
     // 按内容类型拆开：同 URL 不同 contentKind 是不同源，绝不合并
     const byKind = new Map()
-    for (const s of items0) {
+    for (const i of idxs0) {
+      const s = list[i]
       const ck = facets.inferFacets(s).contentKind
       if (!byKind.has(ck)) byKind.set(ck, [])
-      byKind.get(ck).push(s)
+      byKind.get(ck).push(i)
     }
-    for (const items of byKind.values()) {
-      if (items.length < 2) continue
-      items.forEach(s => claimed.add(s.bookSourceUrl))
-      groups.push(makeGroup(key, 'url', items))
+    for (const idxs of byKind.values()) {
+      if (idxs.length < 2) continue
+      idxs.forEach(i => claimed.add(i))
+      groups.push(makeGroup(key, 'url', idxs, list))
     }
   }
 
-  // 轮 2：规则内容指纹完全一致（原严格指纹 + 增强归一化指纹，任一一致即安全合并）
-  // 顺序遍历：一条只进一个合并组，避免跨组重复删除
-  const byFp = new Map()
-  list.forEach(s => {
-    if (claimed.has(s.bookSourceUrl)) return
-    if (!s.bookSourceUrl) return
-    const fp = ruleContentFingerprint(s) || enhancedFingerprint(s)
-    if (!fp) return
-    if (!byFp.has(fp)) byFp.set(fp, [])
-    byFp.get(fp).push(s)
-  })
+  // 轮 2：两种指纹分别建组，任一一致即安全合并（严格指纹 或 增强归一化指纹）
+  // 顺序：先严格、后增强；用 claimed/used 按索引保证一条只进一组。
   const used = new Set()
-  for (const [key, items] of byFp) {
-    if (items.length < 2) continue
-    const fresh = items.filter(s => !used.has(s.bookSourceUrl))
-    if (fresh.length < 2) continue
-    fresh.forEach(s => { used.add(s.bookSourceUrl); claimed.add(s.bookSourceUrl) })
-    groups.push(makeGroup(key, 'fingerprint', fresh))
+  const fpPasses = [
+    fp => ruleContentFingerprint(fp),
+    fp => enhancedFingerprint(fp)
+  ]
+  for (const fpFn of fpPasses) {
+    const byFp = new Map()
+    list.forEach((s, i) => {
+      if (claimed.has(i) || used.has(i)) return
+      if (!s.bookSourceUrl) return
+      const fp = fpFn(s)
+      if (!fp) return
+      if (!byFp.has(fp)) byFp.set(fp, [])
+      byFp.get(fp).push(i)
+    })
+    for (const [key, idxs] of byFp) {
+      if (idxs.length < 2) continue
+      const fresh = idxs.filter(i => !used.has(i))
+      if (fresh.length < 2) continue
+      fresh.forEach(i => { used.add(i); claimed.add(i) })
+      groups.push(makeGroup(key, 'fingerprint', fresh, list))
+    }
   }
 
   // 轮 3（新增）：同域多源灰区——归一化后"接近但不一致"，只打标不删。
   // 只对通过安全合并后、仍同站且未归组的源做两两比对。
   const grayGroups = []
-  const grayClaimed = new Set()
+  const grayClaimed = new Set() // 用条目索引
   const bySite = new Map()
-  list.forEach(s => {
-    if (claimed.has(s.bookSourceUrl)) return
+  list.forEach((s, i) => {
+    if (claimed.has(i)) return
     const sk = facets.siteKey(s)
     if (!sk) return
     if (!bySite.has(sk)) bySite.set(sk, [])
-    bySite.get(sk).push(s)
+    bySite.get(sk).push(i)
   })
-  for (const [site, items] of bySite) {
-    if (items.length < 2) continue
-    for (let i = 0; i < items.length; i++) {
-      for (let j = i + 1; j < items.length; j++) {
-        const a = items[i], b = items[j]
-        if (grayClaimed.has(a.bookSourceUrl) || grayClaimed.has(b.bookSourceUrl)) continue
+  for (const [site, idxs] of bySite) {
+    if (idxs.length < 2) continue
+    for (let x = 0; x < idxs.length; x++) {
+      for (let y = x + 1; y < idxs.length; y++) {
+        const ia = idxs[x], ib = idxs[y]
+        if (grayClaimed.has(ia) || grayClaimed.has(ib)) continue
+        const a = list[ia], b = list[ib]
         const diff = diffFields(a, b)
         if (!diff.length) continue // 无差异：本应在轮2合并（可能被 used 挡掉），跳过
         const hasVeto = diff.some(f => VETO_DIFF.has(f))
@@ -254,7 +262,7 @@ function autoDedupe(sources) {
         if (!allBenign) continue // 混合差异，保守跳过
         // 内容形态不同也不进灰区（硬否决）
         if (facets.inferFacets(a).contentKind !== facets.inferFacets(b).contentKind) continue
-        grayClaimed.add(a.bookSourceUrl); grayClaimed.add(b.bookSourceUrl)
+        grayClaimed.add(ia); grayClaimed.add(ib)
         grayGroups.push({
           site,
           a: a.bookSourceUrl, b: b.bookSourceUrl,
@@ -265,16 +273,17 @@ function autoDedupe(sources) {
     }
   }
 
-  const keepIds = [], removeIds = [], mergeMeta = {}
+  const keepIds = [], removeIds = [], removeRefs = [], mergeMeta = {}
   for (const g of groups) {
     keepIds.push(g.keep)
-    for (const id of g.remove) {
+    g.remove.forEach((id, k) => {
       removeIds.push(id)
+      removeRefs.push({ url: id, index: g.removeIdx[k], keep: g.keep, type: g.type })
       mergeMeta[id] = { keep: g.keep, type: g.type, key: g.key }
-    }
+    })
   }
   return {
-    groups, keepIds, removeIds, mergeMeta, grayGroups,
+    groups, keepIds, removeIds, removeRefs, mergeMeta, grayGroups,
     summary: {
       groups: groups.length, removable: removeIds.length,
       byUrl: groups.filter(g => g.type === 'url').length,
@@ -294,11 +303,14 @@ function grayReason(diff) {
   return parts.join('；') || '来源写法略有差异'
 }
 
-/** 构造一个去重组：better 选保留，收集人工标注待合并 */
-function makeGroup(key, type, items) {
-  let keep = items[0]
-  for (const it of items.slice(1)) if (better(keep, it) === it) keep = it
-  const remove = items.filter(s => s !== keep).map(s => s.bookSourceUrl)
+/** 构造一个去重组：better 选保留，收集人工标注待合并。idxs 为原 list 下标，用于精确删除 */
+function makeGroup(key, type, idxs, list) {
+  const items = idxs.map(i => list[i])
+  let keepIdx = idxs[0]
+  for (const i of idxs.slice(1)) if (better(list[keepIdx], list[i]) === list[i]) keepIdx = i
+  const keep = list[keepIdx]
+  const removeIdx = idxs.filter(i => i !== keepIdx)
+  const remove = removeIdx.map(i => list[i].bookSourceUrl)
   // 收集被删项里有、保留项没有的人工标注（approved / 分类 / note / quality）
   const km = (keep._meta && keep._meta.manual) || {}
   const inherit = {}
@@ -320,8 +332,8 @@ function makeGroup(key, type, items) {
     if (q) inherit.quality = q
   }
   return {
-    key, type, keep: keep.bookSourceUrl, keepName: keep.bookSourceName || '', remove,
-    names: items.map(s => s.bookSourceName || s.bookSourceUrl), inherit,
+    key, type, keep: keep.bookSourceUrl, keepIdx, keepName: keep.bookSourceName || '',
+    remove, removeIdx, names: items.map(s => s.bookSourceName || s.bookSourceUrl), inherit,
     reason: type === 'url' ? 'URL 完全相同' : '规则内容指纹完全相同'
   }
 }

@@ -742,6 +742,31 @@ t('autoDedupe：better 保留 + 人工标注继承', () => {
   assert.ok(g.keep.includes('good.com'), '启用+注释多+时间新的应被保留')
   assert.deepEqual(g.inherit, { approved: true, note: '人工备注', tags: ['漫画'] }, '被删项的人工标注应继承到保留项')
 })
+t('autoDedupe：增强指纹生效（严格指纹不同、归一化后相同的两条应合并）', () => {
+  const base = { bookSourceGroup: '小说', ruleSearch: '[]', enabled: true }
+  // header 键顺序不同 → 严格指纹不同，但 normalizeField 会把 header JSON 排序 → 增强指纹相同
+  const a = Object.assign({ bookSourceUrl: 'http://enh-a.com', header: '{"A":"1","B":"2"}' }, base)
+  const b = Object.assign({ bookSourceUrl: 'http://enh-b.com', header: '{"B":"2","A":"1"}' }, base)
+  assert.notEqual(dedupe.enhancedFingerprint(a), '', '增强指纹应非空')
+  const r = dedupe.autoDedupe([a, b])
+  assert.ok(r.summary.byFingerprint >= 1, '归一化后相同的两条应被识别为同指纹组')
+  assert.equal(r.removeIds.length, 1, '应删 1 留 1')
+})
+t('autoDedupe：removeRefs 索引精确（同URL多条不误删保留项）', () => {
+  const src = (name, extra) => Object.assign({
+    bookSourceUrl: 'http://dup.com/s', bookSourceName: name, bookSourceGroup: '小说',
+    searchUrl: 'http://x', ruleSearch: '["same"]', enabled: true, lastUpdateTime: 1
+  }, extra || {})
+  // 同 URL 3 条：第 1 条启用（better 应保留 index 0），其余 2 条要删；倒序删除
+  const list = [src('keep', { enabled: true, lastUpdateTime: 99 }), src('d1', { enabled: false }), src('d2', { enabled: false })]
+  const r = dedupe.autoDedupe(list)
+  const g = r.groups[0]
+  assert.equal(g.keepIdx, 0, '启用且最新的 index 0 应被保留')
+  assert.deepEqual(g.removeIdx.slice().sort(), [1, 2], '应精确删除 index 1、2')
+  const refIdx = r.removeRefs.map(x => x.index).sort()
+  assert.deepEqual(refIdx, [1, 2], 'removeRefs 的索引不应包含保留项 0')
+  assert.ok(r.removeRefs.every(x => x.url === 'http://dup.com/s'), 'removeRefs 保留原始 URL 供兼容')
+})
 
 // ===== 分面分类 / 去重升级 / 采集说明 新增用例 =====
 t('facets：内容形态按 bookSourceType 映射（2=图片/漫画，非漫画文字）', () => {

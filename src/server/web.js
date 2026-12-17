@@ -651,25 +651,26 @@ const routes = {
     return withLock('write:all', async () => {
       const { report, pool } = reportFn()
       store.backupPool('before-auto-dedupe', cfg.collect.keepBackups)
-      const byId = new Map(pool.map(s => [s.bookSourceUrl, s]))
-      // 保留项先合并人工标注（把被删项里有、保留项没有的标注补进去）
+      // 合并人工标注：用 keepIdx 精确定位（同 URL 多条时不能用 URL 当键）
       for (const g of report.groups) {
-        const keep = byId.get(g.keep)
+        const keep = pool[g.keepIdx]
         if (!keep) continue
         const patch = Object.assign({}, g.inherit)
-        if (Object.keys(patch).length) poolAdmin.mark('sources', g.keep, patch)
+        if (Object.keys(patch).length) poolAdmin.mark('sources', keep.bookSourceUrl, patch, g.keepIdx)
       }
-      // 移除项软删除进回收站，记录本批次 trashId 供撤销
+      // 按数组下标软删除（精确删到具体一条，不会误删同 URL 的保留项）；倒序删避免下标漂移
       const restored = []
-      for (const id of report.removeIds) {
-        const r = poolAdmin.softDelete('sources', id)
-        if (r.ok) restored.push(id)
+      const refs = (report.removeRefs || []).slice().sort((a, b) => b.index - a.index)
+      for (const ref of refs) {
+        const r = poolAdmin.softDeleteAt('sources', ref.index)
+        if (r.ok) restored.push({ url: ref.url, index: ref.index })
       }
       const saved = {
         at: Date.now(), kind: 'auto-dedupe', summary: report.summary,
-        groups: report.groups.map(g => ({ key: g.key, type: g.type, keep: g.keep, keepName: g.keepName, remove: g.remove, reason: g.reason })),
+        groups: report.groups.map(g => ({ key: g.key, type: g.type, keep: g.keep, keepIdx: g.keepIdx, keepName: g.keepName, remove: g.remove, removeIdx: g.removeIdx, reason: g.reason })),
         grayGroups: report.grayGroups || [],
-        removeIds: restored, removedCount: restored.length
+        removeRefs: report.removeRefs || [],
+        removeIds: restored.map(x => x.url), removedCount: restored.length
       }
       store.atomicWriteJson(store.dataPath('pool', 'dedupe-report.json'), saved)
       log.pushLog({ module: '去重', level: 'info', msg: `自动去重完成：合并 ${report.summary.groups} 组，删除 ${restored.length} 条（进回收站，可撤销）；灰区 ${report.summary.grayGroups || 0} 组仅标记未删` })
