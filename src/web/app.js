@@ -547,8 +547,10 @@
   const CFG_FIELDS = [
     { g: '采集', items: [
       ['collect.intervalHours', '采集间隔(小时)', 'number'], ['collect.timeoutMs', '采集超时(ms)', 'number'],
-      ['collect.workers', '并发数', 'number'], ['collect.proxy', '代理地址', 'text'], ['collect.mirror', '镜像/加速通道(JSON)', 'json'],
-      ['collect.githubToken', 'GitHub Token(可选)', 'password']
+      ['collect.workers', '并发数', 'number'],
+      ['collect.proxy', '代理地址', 'text', { act: 'proxy', label: '测试代理', hint: '未检测（经代理探真实目标并对比直连）' }],
+      ['collect.mirror', '镜像/加速通道(JSON)', 'json', { act: 'mirror', label: '测速', ghost: true, hint: '未测速（对比直连与各通道，校验正文）' }],
+      ['collect.githubToken', 'GitHub Token(可选)', 'password', { act: 'token', label: '验证 Token', ghost: true, hint: '未验证' }]
     ]},
     { g: '探寻', items: [
       ['explore.maxTier', '探寻上限级别(0-3)', 'number'],
@@ -580,29 +582,27 @@
     const r = await api.getConfig()
     if (!r.ok) { $('cfgGrid').innerHTML = '<div class="card">配置加载失败：' + esc(r.error) + '</div>'; return }
     cfgCache = r.config
-    $('cfgGrid').innerHTML = CFG_FIELDS.map(group => `<div class="card"><h3>${group.g}</h3>${group.items.map(([path, label, type]) => {
+    $('cfgGrid').innerHTML = CFG_FIELDS.map(group => `<div class="card"><h3>${group.g}</h3>${group.items.map(([path, label, type, meta]) => {
       let v = getPath(cfgCache, path)
       let input
       if (type === 'bool') input = `<select data-path="${path}"><option value="true" ${v ? 'selected' : ''}>开</option><option value="false" ${!v ? 'selected' : ''}>关</option></select>`
       else if (type === 'json') input = `<textarea data-path="${path}" rows="2">${esc(JSON.stringify(v || []))}</textarea>`
       else input = `<input data-path="${path}" type="${type === 'password' ? 'text' : (type === 'number' ? 'number' : 'text')}" value="${esc(v == null ? '' : v)}">`
-      return `<div class="field"><label>${label}</label>${input}</div>`
+      // 就地测试：设置项自带动作时，按钮 + 结果区紧跟输入框
+      const act = meta && meta.act ? `<div class="field-act"><button type="button" class="${meta.ghost ? 'ghost' : ''}" data-act="${meta.act}">${meta.label}</button><span class="act-result" id="act-${meta.act}">${esc(meta.hint || '')}</span></div>` : ''
+      return `<div class="field"><label>${label}</label>${input}${act}</div>`
     }).join('')}</div>`).join('')
-    // 网络检测卡片：代理检测 / Token 验证（B/A 共用）
-    $('cfgGrid').innerHTML += `<div class="card"><h3>网络检测</h3>
-      <div class="field"><label>代理检测</label><button id="btnTestProxy">测试代理</button></div>
-      <div id="proxyTestResult" style="font-size:12px;line-height:1.7;color:var(--muted,#888)">未检测</div>
-      <div class="field" style="margin-top:10px"><label>GitHub Token 验证</label><button id="btnTestToken">验证 Token</button></div>
-      <div id="tokenTestResult" style="font-size:12px;line-height:1.7;color:var(--muted,#888)">未验证</div>
-      <div class="field" style="margin-top:10px"><label>备份清理</label>
-        <button id="btnPreviewClean" class="ghost">预览</button> <button id="btnDoClean" class="ghost">清理旧备份</button></div>
-      <div id="cleanResult" style="font-size:12px;line-height:1.7;color:var(--muted,#888)">仅保留最近 5 份 + 每天最后一份</div>
-      <div class="field" style="margin-top:10px"><label>加速通道测速</label><button id="btnTestMirror" class="ghost">测速</button></div>
-      <div id="mirrorTestResult" style="font-size:12px;line-height:1.7;color:var(--muted,#888)">未测速（对比直连与各通道，校验正文）</div>
+    // 数据维护：备份清理（与网络检测无关，独立成组）
+    $('cfgGrid').innerHTML += `<div class="card"><h3>数据维护</h3>
+      <div class="field"><label>备份清理</label>
+        <div class="field-act"><button type="button" class="ghost" id="btnPreviewClean">预览</button><button type="button" class="ghost" id="btnDoClean">清理旧备份</button></div>
+        <span class="act-result" id="cleanResult">仅保留最近 5 份 + 每天最后一份</span></div>
     </div>`
-    $('btnTestProxy').onclick = async () => {
+    const act = (name) => $('cfgGrid').querySelector(`[data-act="${name}"]`)
+    const actBox = (name) => $('act-' + name)
+    act('proxy').onclick = async () => {
       const proxy = $('cfgGrid').querySelector('[data-path="collect.proxy"]').value.trim()
-      const box = $('proxyTestResult'); box.textContent = '检测中…'
+      const box = actBox('proxy'); box.textContent = '检测中…'
       const r = await api.testProxy({ proxy })
       if (!r.ok) { box.textContent = '检测失败：' + r.error; return }
       const x = r.result
@@ -611,14 +611,23 @@
         `<br>直连对照：${x.directOk ? '可用' : '不可用'}（${x.directMs}ms）` +
         (x.error ? `<br><span style="color:#c66">${esc(x.error)}</span>` : '')
     }
-    $('btnTestToken').onclick = async () => {
-      const box = $('tokenTestResult'); box.textContent = '验证中…'
+    act('token').onclick = async () => {
+      const box = actBox('token'); box.textContent = '验证中…'
       const r = await api.testToken({})
       if (!r.ok) { box.textContent = '验证失败：' + r.error; return }
       const x = r.result
       box.innerHTML = x.ok
         ? `Token <b>有效</b>　限额 ${x.limit || '-'}/h　剩余 ${x.remaining != null ? x.remaining : '-'}`
         : `<span style="color:#c66">${esc(x.error || '无效')}</span>`
+    }
+    act('mirror').onclick = async () => {
+      const box = actBox('mirror'); box.textContent = '测速中…'
+      let mirror
+      try { mirror = JSON.parse($('cfgGrid').querySelector('[data-path="collect.mirror"]').value) } catch (e) { box.textContent = '镜像配置不是合法 JSON'; return }
+      const r = await api.testMirror({ mirror })
+      if (!r.ok) { box.textContent = '测速失败：' + r.error; return }
+      box.innerHTML = r.results.map(x => `${esc(x.label)}：<b>${x.ok ? '可用' : '不可用'}</b>　${x.ms}ms　${x.items || 0} 条` + (x.error ? '（' + esc(x.error) + '）' : '')).join('<br>')
+        + (r.fastest ? `<br>最快：<b>${esc(r.fastest)}</b>` : '')
     }
     const doClean = async (dryRun) => {
       const box = $('cleanResult'); box.textContent = dryRun ? '预览中…' : '清理中…'
@@ -633,15 +642,6 @@
     }
     $('btnPreviewClean').onclick = () => doClean(true)
     $('btnDoClean').onclick = () => doClean(false)
-    $('btnTestMirror').onclick = async () => {
-      const box = $('mirrorTestResult'); box.textContent = '测速中…'
-      let mirror
-      try { mirror = JSON.parse($('cfgGrid').querySelector('[data-path="collect.mirror"]').value) } catch (e) { box.textContent = '镜像配置不是合法 JSON'; return }
-      const r = await api.testMirror({ mirror })
-      if (!r.ok) { box.textContent = '测速失败：' + r.error; return }
-      box.innerHTML = r.results.map(x => `${esc(x.label)}：<b>${x.ok ? '可用' : '不可用'}</b>　${x.ms}ms　${x.items || 0} 条` + (x.error ? '（' + esc(x.error) + '）' : '')).join('<br>')
-        + (r.fastest ? `<br>最快：<b>${esc(r.fastest)}</b>` : '')
-    }
   }
   $('saveCfg').onclick = async () => {
     const patch = {}

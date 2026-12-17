@@ -83,6 +83,10 @@ tr:hover td { background: var(--bg); }
 .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
 .field label { color: var(--muted); font-size: 12px; }
 .field input, .field select { width: 100%; }
+/* 设置项就地测试：按钮 + 结果紧跟输入框 */
+.field-act { display: flex; align-items: flex-start; gap: 8px; margin-top: 2px; }
+.field-act button { flex: 0 0 auto; padding: 5px 12px; font-size: 12px; }
+.act-result { color: var(--muted); font-size: 12px; line-height: 1.7; padding-top: 4px; word-break: break-all; }
 .card h3 { margin: 0 0 14px; font-size: 15px; }
 
 /* 日志 */
