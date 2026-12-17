@@ -2,7 +2,10 @@
 /**
  * 有效分类：读 _meta.manual（人工纠错值）覆盖自动分类值。
  * 展示 / 筛选 / 发布 / 订阅统一走这里，保证人工分类在全链路一致生效。
+ * facets（分面分类）从 _meta.facets 读取；若无则按现有字段惰性推断，保证旧数据也有分面。
  */
+
+const facets = require('./facets')
 
 /** 取一条源的有效分类；manual 里出现的字段覆盖自动值 */
 function effectiveCategory(source) {
@@ -13,14 +16,24 @@ function effectiveCategory(source) {
     audience: (s._meta && s._meta.audience) || 'general'
   }
   const manual = (s._meta && s._meta.manual) || null
-  if (!manual) return auto
+  if (!manual) {
+    auto.facets = sourceFacets(s)
+    return auto
+  }
   const out = Object.assign({}, auto)
   if (manual.mediaType) out.mediaType = manual.mediaType
   if (Array.isArray(manual.tags)) out.tags = manual.tags.slice()
   else if (typeof manual.tags === 'string') out.tags = manual.tags.split(/[,，、\s]+/).filter(Boolean)
   if (manual.audience) out.audience = manual.audience
   out.manual = true
+  out.facets = sourceFacets(s)
   return out
+}
+
+/** 取分面：优先用已落库的 _meta.facets，否则惰性推断（不写回，保持只读） */
+function sourceFacets(source) {
+  const f = source && source._meta && source._meta.facets
+  return f || facets.inferFacets(source)
 }
 
 /**
@@ -46,6 +59,20 @@ function normalizeManual(input) {
   if (m.audience && VALID_AUD.includes(m.audience)) out.audience = m.audience
   if (Array.isArray(m.tags)) out.tags = m.tags.map(t => String(t).trim()).filter(Boolean).slice(0, 20)
   else if (typeof m.tags === 'string') out.tags = m.tags.split(/[,，、\s]+/).map(t => t.trim()).filter(Boolean).slice(0, 20)
+  // 人工分面覆盖（受控取值，避免自由字符串污染正交面）
+  if (m.facets && typeof m.facets === 'object') {
+    const ff = m.facets
+    const f = {}
+    const VF = facets.VALID_KINDS, VA = facets.VALID_AUDS, VAc = facets.VALID_ACCESS,
+      VS = facets.VALID_SURFACE, VP = facets.VALID_PURPOSE
+    const pick = (v, valid) => Array.isArray(v) ? v.map(x => String(x).trim()).filter(x => valid.includes(x)).slice(0, 8) : []
+    if (VF.includes(ff.contentKind)) f.contentKind = ff.contentKind
+    if (VA.includes(ff.audience)) f.audience = ff.audience
+    const acc = pick(ff.access, VAc); if (acc.length) f.access = acc
+    const sur = pick(ff.surface, VS); if (sur.length) f.surface = sur
+    const pur = pick(ff.purpose, VP); if (pur.length) f.purpose = pur
+    if (Object.keys(f).length) out.facets = f
+  }
   return out
 }
 

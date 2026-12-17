@@ -25,6 +25,7 @@ const governance = require('../core/governance')
 const poolAdmin = require('../core/pool-admin')
 const blacklist = require('../core/blacklist')
 const discovery = require('../core/discovery')
+const facets = require('../core/facets')
 const { withLock } = require('../core/lock')
 
 const PORT = Number(process.env.PORT || 8736)
@@ -164,6 +165,9 @@ async function approveCandidate(c) {
     if (idx === undefined) { pool.push(it); byUrl.set(it.bookSourceUrl, pool.length - 1); added++ }
     else if (dedupe.better(pool[idx], it) === it) {
       category.inheritManual(it, pool[idx])
+      const oldMeta = pool[idx]._meta
+      if (!it.bookSourceComment && pool[idx].bookSourceComment) it.bookSourceComment = pool[idx].bookSourceComment
+      if (oldMeta && oldMeta.originNote && it._meta && !it._meta.originNote) it._meta.originNote = oldMeta.originNote
       pool[idx] = it; updated++
     }
   }
@@ -613,10 +617,11 @@ const routes = {
       const saved = {
         at: Date.now(), kind: 'auto-dedupe', summary: report.summary,
         groups: report.groups.map(g => ({ key: g.key, type: g.type, keep: g.keep, keepName: g.keepName, remove: g.remove, reason: g.reason })),
+        grayGroups: report.grayGroups || [],
         removeIds: restored, removedCount: restored.length
       }
       store.atomicWriteJson(store.dataPath('pool', 'dedupe-report.json'), saved)
-      log.pushLog({ module: '去重', level: 'info', msg: `自动去重完成：合并 ${report.summary.groups} 组，删除 ${restored.length} 条（进回收站，可撤销）` })
+      log.pushLog({ module: '去重', level: 'info', msg: `自动去重完成：合并 ${report.summary.groups} 组，删除 ${restored.length} 条（进回收站，可撤销）；灰区 ${report.summary.grayGroups || 0} 组仅标记未删` })
       return { ok: true, dryRun: false, report: saved }
     })
   },
@@ -624,6 +629,69 @@ const routes = {
   'GET /api/dedupe/report': async () => {
     const r = store.readJson(store.dataPath('pool', 'dedupe-report.json'), null)
     return { ok: true, report: r }
+  },
+
+  // 灰区打标：把去重灰区组的两条源互相标记 suspectedVariant（只标记不删，可撤销）
+  'POST /api/dedupe/mark-gray': async (req) => {
+    const body = await readBody(req)
+    const pairs = Array.isArray(body.pairs) ? body.pairs : []
+    if (!pairs.length) return { ok: false, error: '缺少 pairs' }
+    return withLock('write:all', async () => {
+      const pool = store.loadPool('sources')
+      const byUrl = new Map(pool.map(s => [s.bookSourceUrl, s]))
+      let marked = 0
+      for (const p of pairs) {
+        const a = byUrl.get(String(p.a || '')), b = byUrl.get(String(p.b || ''))
+        if (!a || !b) continue
+        const reason = String(p.reason || '').slice(0, 200)
+        for (const [src, peer] of [[a, b], [b, a]]) {
+          src._meta = src._meta || {}
+          src._meta.manual = src._meta.manual || {}
+          src._meta.manual.suspectedVariant = { peer: peer.bookSourceUrl, reason, at: Date.now() }
+          src._meta.manual.markedAt = Date.now()
+          marked++
+        }
+      }
+      if (marked) store.savePool('sources', pool)
+      return { ok: true, marked, total: pool.length }
+    })
+  },
+
+  // 清除灰区标记（撤销/人工裁决后）
+  'POST /api/dedupe/clear-gray': async (req) => {
+    const body = await readBody(req)
+    const urls = Array.isArray(body.urls) ? body.urls.map(String) : []
+    if (!urls.length) return { ok: false, error: '缺少 urls' }
+    return withLock('write:all', async () => {
+      const pool = store.loadPool('sources')
+      const set = new Set(urls)
+      let cleared = 0
+      for (const s of pool) {
+        const m = s._meta && s._meta.manual
+        if (m && set.has(s.bookSourceUrl) && m.suspectedVariant) { delete m.suspectedVariant; cleared++ }
+      }
+      if (cleared) store.savePool('sources', pool)
+      return { ok: true, cleared }
+    })
+  },
+
+  // 分面分类：按站点聚合的同源多源浏览 + 各面统计
+  'GET /api/facets': async (req, url) => {
+    const pool = store.loadPool('sources')
+    const kind = (url.searchParams.get('kind') || '').toLowerCase()
+    const surface = (url.searchParams.get('surface') || '').toLowerCase()
+    const site = (url.searchParams.get('site') || '').toLowerCase()
+    let list = pool
+    if (kind) list = list.filter(s => facets.inferFacets(s).contentKind === kind)
+    if (surface) list = list.filter(s => facets.inferFacets(s).surface.includes(surface))
+    if (site) list = list.filter(s => facets.siteKey(s).includes(site))
+    const groups = facets.groupBySite(list)
+    return { ok: true, total: list.length, siteCount: groups.length, groups }
+  },
+
+  'GET /api/facets/summary': async () => {
+    const pool = store.loadPool('sources')
+    return { ok: true, summary: facets.summary(pool) }
   },
 
   'POST /api/dedupe/undo': async () => {
@@ -994,6 +1062,9 @@ function mergeCollected(items) {
         if (oldMeta && oldMeta.health && item._meta && !item._meta.health) item._meta.health = oldMeta.health
         // 继承人工分类，重采不冲掉用户改过的类别
         category.inheritManual(item, pool[idx])
+        // 保留原说明：新源没带 comment/originNote 时沿用旧值，避免同站多源用途说明丢失
+        if (!item.bookSourceComment && pool[idx].bookSourceComment) item.bookSourceComment = pool[idx].bookSourceComment
+        if (oldMeta && oldMeta.originNote && item._meta && !item._meta.originNote) item._meta.originNote = oldMeta.originNote
         pool[idx] = item
         updatedSources++
       }

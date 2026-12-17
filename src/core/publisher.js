@@ -24,6 +24,7 @@ const path = require('node:path')
 const store = require('./store')
 const category = require('./category')
 const governance = require('./governance')
+const facets = require('./facets')
 const { pushLog } = require('./log')
 
 const BASE_TIME = Date.UTC(2026, 0, 1) // 保留：供 fingerprintTimestamp 兼容旧测试
@@ -180,6 +181,27 @@ function publishAll() {
     }
   }
 
+  // 站点订阅：同站≥2源的站点各生成一份，方便按站订阅/比对；最多 50 个避免文件爆炸。
+  // 复用已发布数组（allSources，已剔除 _meta 且分好 lastUpdateTime），按 siteKey 归组。
+  const siteBuckets = new Map()
+  for (const s of allSources) {
+    const sk = facets.siteKey(s)
+    if (!sk) continue
+    if (!siteBuckets.has(sk)) siteBuckets.set(sk, [])
+    siteBuckets.get(sk).push(s)
+  }
+  const siteDirs = Array.from(siteBuckets.entries())
+    .filter(([, arr]) => arr.length >= 2)
+    .sort((a, b) => b[1].length - a[1].length)
+    .slice(0, 50)
+  const siteFiles = {}
+  for (const [sk, arr] of siteDirs) {
+    const safe = sk.replace(/[^a-z0-9._-]/gi, '_')
+    const fn = `sources-site-${safe}.json`
+    files[fn] = arr
+    siteFiles[fn] = sk
+  }
+
   // 清理账本里已不在池中的条目（软删除/移除的源），避免无限增长
   const liveKeys = new Set([
     ...allSources.map(s => 'src:' + s.bookSourceUrl),
@@ -206,6 +228,9 @@ function publishAll() {
   }
   for (const a of AUDS) if (files[`sources-${a}.json`]) {
     subscribe[`sources-${a}.json`] = { label: AUD_LABEL[a] + '书源', kind: 'sources', mediaType: '', audience: a, url: `sources-${a}.json` }
+  }
+  for (const [fn, sk] of Object.entries(siteFiles)) {
+    subscribe[fn] = { label: sk + ' 站源', kind: 'sources', siteKey: sk, url: fn }
   }
   const excluded = {
     sources: sourcePool.filter(governance.isExcludedFromPublish).length,

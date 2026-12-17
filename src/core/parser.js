@@ -5,6 +5,7 @@
  */
 
 const crypto = require('node:crypto')
+const facets = require('./facets')
 
 /**
  * 书源类型（对齐 legado 官方 BookSourceType.kt：0文本/1音频/2图片(漫画)/3文件/4视频）。
@@ -134,6 +135,15 @@ function normalizeSourceUrl(url) {
   return s.replace(/\/+$/, '')
 }
 
+/** 提取 URL 尾部的注释（##组名 / #模块），供 originNote 保留；不改动 normalizeSourceUrl 行为 */
+function extractUrlNote(url) {
+  const s = String(url || '')
+  const i = s.indexOf('#')
+  if (i <= 0) return ''
+  const tail = s.slice(i + 1).trim()
+  return tail && tail !== '漫画版' && tail !== '听书版' ? tail : ''
+}
+
 /** 计算规则指纹：剔除排序/开关字段后的内容 sha256（checkContent 语义） */
 function ruleFingerprint(src) {
   const clean = Object.assign({}, src)
@@ -172,6 +182,8 @@ function normalizeBookSource(raw, upstreamId = '') {
     loginCheckJs: raw.loginCheckJs || '',
     lastUpdateTime: Number(raw.lastUpdateTime || 0)
   }
+  // 原作者备注：采集环节不再丢弃（过去白名单遗漏，导致同站多源无说明）
+  if (raw.bookSourceComment) out.bookSourceComment = String(raw.bookSourceComment).slice(0, 500)
   // 只收结构合法的源；类型放开到 0~4（文本/音频/图片/文件/视频），不再只收文本
   if (!(out.bookSourceType in MEDIA_TYPE)) return null
   if (!out.searchUrl && !out.exploreUrl) return null
@@ -197,6 +209,33 @@ function normalizeBookSource(raw, upstreamId = '') {
     rawFormat: 'legado-json',
     health: { status: 'pending', checkedAt: 0, latencyMs: 0, detail: '', revision: ruleFingerprint(raw) }
   }
+  // URL 尾部注释保留（##组名等），供同站多源说明
+  const originNote = extractUrlNote(raw.bookSourceUrl || raw.url || '')
+  if (originNote) out._meta.originNote = originNote
+  // 自动用途提示 profile（端/形态）：从 name/group/comment/emoji/URL 提取，人工 _meta.manual 优先
+  out._meta.profile = inferProfile(out)
+  // 分面分类落库：一次算好，展示/筛选/发布直接读，避免每次推断
+  out._meta.facets = facets.inferFacets(out)
+  return out
+}
+
+/**
+ * 自动用途提示：返回 ['comic','audio','mobile','desktop','app-api','fusion','backup'] 子集。
+ * 只是提示，人工可改；每条同站多源据此显示"这是漫画版/手机版…"。
+ */
+function inferProfile(src) {
+  const text = [src.bookSourceName, src.bookSourceGroup, src.bookSourceComment,
+    src.bookSourceUrl, src.searchUrl, src._meta && src._meta.originNote]
+    .filter(Boolean).join(' ').toLowerCase()
+  const out = []
+  const add = v => { if (!out.includes(v)) out.push(v) }
+  if (/漫画|漫畫|comic|🎨/.test(text)) add('comic')
+  if (/听书|有声|audio|📻|🎧|tts/.test(text)) add('audio')
+  if (/手机|wap|mobile|📱|🌐/.test(text) || /^m\./.test(facets.siteKey(src))) add('mobile')
+  if (/电脑版|pc版|\bpc\b|桌面|💻/.test(text)) add('desktop')
+  if (/\/app\/|\/api\/|客户端|接口/.test(text)) add('app-api')
+  if (/\n/.test(String(src.bookSourceUrl || '')) || /融合|聚合|多线路|备用线路/.test(text)) add('fusion')
+  if (/备用|backup/.test(text)) add('backup')
   return out
 }
 
@@ -250,7 +289,7 @@ function normalizeReplaceRule(raw) {
 }
 
 module.exports = {
-  parseSourceList, normalizeSourceUrl, ruleFingerprint,
+  parseSourceList, normalizeSourceUrl, extractUrlNote, ruleFingerprint,
   normalizeBookSource, normalizeRssSource, normalizeReplaceRule,
-  classifySource, classifyGroups, MEDIA_TYPE, MEDIA_LABEL, LIUBEI_GROUP, withLiubeiGroup
+  classifySource, classifyGroups, inferProfile, MEDIA_TYPE, MEDIA_LABEL, LIUBEI_GROUP, withLiubeiGroup
 }

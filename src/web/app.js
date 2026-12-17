@@ -37,7 +37,7 @@
   $('themeBtn').textContent = savedTheme === 'dark' ? '☀️ 切换主题' : '🌙 切换主题'
 
   // ---------- 导航（hash 路由） ----------
-  const VIEWS = ['overview', 'sources', 'subscriptions', 'rules', 'upstreams', 'discover', 'governance', 'publish', 'settings', 'logs']
+  const VIEWS = ['overview', 'sources', 'facets', 'subscriptions', 'rules', 'upstreams', 'discover', 'governance', 'publish', 'settings', 'logs']
   function switchView(v) {
     if (!VIEWS.includes(v)) v = 'overview'
     document.querySelectorAll('.nav-item').forEach(n => n.classList.toggle('active', n.dataset.view === v))
@@ -46,6 +46,7 @@
     // 进入页面时加载数据
     if (v === 'overview') loadOverview()
     if (v === 'sources') loadSources()
+    if (v === 'facets') loadFacets()
     if (v === 'subscriptions') loadSubs()
     if (v === 'rules') loadRules()
     if (v === 'upstreams') loadUpstreamsView()
@@ -184,6 +185,39 @@
     $('srcPrev').onclick = () => { src.srcOffset = Math.max(0, src.srcOffset - srcState.limit); loadSources() }
     $('srcNext').onclick = () => { src.srcOffset += srcState.limit; loadSources() }
   }
+
+  // ---- 按作用浏览（分面）----
+  const FC_KIND = { text: '文本', comic: '漫画/图片', audio: '有声', video: '视频', file: '文件', unknown: '未知' }
+  const FC_SURFACE = { web: '网页', desktop: '电脑', mobile: '手机', 'app-api': 'APP接口', fusion: '融合源' }
+  function facetBadges(f) {
+    const b = []
+    b.push(`<span class="badge ${MEDIA_BADGE[f.contentKind] || 'gray'}">${esc(FC_KIND[f.contentKind] || f.contentKind)}</span>`)
+    if (f.audience && f.audience !== 'general') b.push(`<span class="badge brand">${esc(AUD_LABEL[f.audience] || f.audience)}</span>`)
+    for (const v of (f.surface || [])) b.push(`<span class="badge gray">${esc(FC_SURFACE[v] || v)}</span>`)
+    for (const v of (f.access || [])) b.push(`<span class="badge gray">${esc(v)}</span>`)
+    return b.join(' ')
+  }
+  async function loadFacets() {
+    const box = $('fcBody')
+    if (!box) return
+    box.innerHTML = '加载中…'
+    const params = []
+    if ($('fcKind') && $('fcKind').value) params.push('kind=' + encodeURIComponent($('fcKind').value))
+    if ($('fcSurface') && $('fcSurface').value) params.push('surface=' + encodeURIComponent($('fcSurface').value))
+    if ($('fcSite') && $('fcSite').value.trim()) params.push('site=' + encodeURIComponent($('fcSite').value.trim()))
+    const r = await api.facets(params.join('&'))
+    if (!r.ok) { box.innerHTML = '<div class="gov-empty">加载失败：' + esc(r.error) + '</div>'; return }
+    $('fcStat').textContent = `共 ${r.total} 条 / ${r.siteCount} 个站点`
+    const groups = r.groups || []
+    if (!groups.length) { box.innerHTML = '<div class="gov-empty">没有匹配的书源</div>'; return }
+    box.innerHTML = groups.slice(0, 80).map(g => `<div class="facet-site">
+      <div class="facet-site-head"><b>${esc(g.siteKey)}</b> <span class="gov-pill gray">${g.count} 条</span></div>
+      ${g.items.map(it => `<div class="facet-row"><div class="facet-row-name">${esc(it.name || it.url)}</div>
+        <div class="facet-row-badges">${facetBadges(it.facets)}</div>
+        <div class="facet-row-url sub">${esc(it.url)}</div></div>`).join('')}
+    </div>`).join('') + (groups.length > 80 ? `<div class="sub">…还有 ${groups.length - 80} 个站点</div>` : '')
+  }
+  if ($('fcApply')) $('fcApply').onclick = loadFacets
 
   // ---- 治理操作按钮（三类通用）----
   function govButtons(kind, id, isDisabled) {
@@ -563,18 +597,30 @@
     const rep = await api.dedupeReport()
     if (!prev.ok) { $('dedupeBody').innerHTML = '<div class="gov-empty">' + esc(prev.error || '加载失败') + '</div>'; return }
     const s = prev.report.summary || {}
-    $('dedupeCount').textContent = `可自动合并 ${s.groups || 0} 组 / 清理 ${s.removable || 0} 条（URL ${s.byUrl || 0} 组 · 规则指纹 ${s.byFingerprint || 0} 组）`
+    const grayN = s.grayGroups || 0
+    $('dedupeCount').textContent = `可安全合并 ${s.groups || 0} 组 / 清理 ${s.removable || 0} 条（URL ${s.byUrl || 0} · 规则 ${s.byFingerprint || 0}）；灰区 ${grayN} 组仅打标不删`
     let html = ''
     const last = rep.report
     if (last && last.at) {
       html += `<div class="gov-report-head">上次自动去重：${new Date(last.at).toLocaleString()} · 合并 ${(last.summary || {}).groups || 0} 组 / 删除 ${last.removedCount || 0} 条（进回收站）</div>`
     }
-    if (!s.groups) html += '<div class="gov-empty">没有完全重复的书源 ✓</div>'
+    if (!s.groups && !grayN) html += '<div class="gov-empty">没有重复或灰区书源 ✓</div>'
     else {
-      const sample = prev.report.groups.slice(0, 12)
-      html += sample.map(g => `<div class="gov-dedupe-group"><div class="gov-dedupe-head"><b>${esc(g.keepName || g.keep)}</b> <span class="gov-pill gray">${esc(g.reason)}</span> · ${g.remove.length} 条可合并</div>
-        <div class="gov-row-sub">保留：${esc(g.keep)} · 移除 ${g.remove.length} 条</div></div>`).join('')
-      if (prev.report.groups.length > sample.length) html += `<div class="sub">…还有 ${prev.report.groups.length - sample.length} 组，去重后见完整报告</div>`
+      const sample = (prev.report.groups || []).slice(0, 8)
+      if (sample.length) {
+        html += '<div class="gov-sec-title">可安全合并（完全一致）</div>'
+        html += sample.map(g => `<div class="gov-dedupe-group"><div class="gov-dedupe-head"><b>${esc(g.keepName || g.keep)}</b> <span class="gov-pill gray">${esc(g.reason)}</span> · ${g.remove.length} 条可合并</div>
+          <div class="gov-row-sub">保留：${esc(g.keep)} · 移除 ${g.remove.length} 条</div></div>`).join('')
+        if ((prev.report.groups || []).length > sample.length) html += `<div class="sub">…还有 ${(prev.report.groups || []).length - sample.length} 组</div>`
+      }
+      const grays = (prev.report.grayGroups || []).slice(0, 8)
+      if (grays.length) {
+        html += '<div class="gov-sec-title">灰区（可能有用，默认保留不删）</div>'
+        html += grays.map(g => `<div class="gov-dedupe-group gray"><div class="gov-dedupe-head"><b>${esc(g.aName || g.a)}</b> ↔ <b>${esc(g.bName || g.b)}</b></div>
+          <div class="gov-row-sub">${esc(g.reason)} · ${esc(g.site)}</div></div>`).join('')
+        if ((prev.report.grayGroups || []).length > grays.length) html += `<div class="sub">…还有 ${(prev.report.grayGroups || []).length - grays.length} 组灰区</div>`
+        html += `<div class="sub" style="margin-top:8px">灰区不会自动删除。点「预览」可逐组打标保留，方便以后区分手机版/漫画版等。</div>`
+      }
     }
     $('dedupeBody').innerHTML = html
   }
@@ -584,9 +630,23 @@
     const r = await api.dedupeAuto({ dryRun: true })
     if (!r.ok) { box.innerHTML = '<div class="gov-empty">失败：' + esc(r.error) + '</div>'; return }
     const gs = r.report.groups || []
-    box.innerHTML = `<div class="gov-report-head">预览：可合并 ${gs.length} 组、清理 ${(r.report.summary || {}).removable || 0} 条（未做任何改动）</div>` +
-      (gs.length ? gs.map(g => `<div class="gov-dedupe-group"><div class="gov-dedupe-head"><b>${esc(g.keepName || g.keep)}</b> <span class="gov-pill gray">${esc(g.reason)}</span></div>
-        <div class="gov-row-sub">保留 ${esc(g.keep)} → 移除：${g.remove.map(esc).join('、')}</div></div>`).join('') : '<div class="gov-empty">没有可合并的重复源</div>')
+    const grays = r.report.grayGroups || []
+    let html = `<div class="gov-report-head">预览：可安全合并 ${gs.length} 组、清理 ${(r.report.summary || {}).removable || 0} 条；灰区 ${grays.length} 组（未做任何改动）</div>`
+    html += gs.length ? gs.map(g => `<div class="gov-dedupe-group"><div class="gov-dedupe-head"><b>${esc(g.keepName || g.keep)}</b> <span class="gov-pill gray">${esc(g.reason)}</span></div>
+      <div class="gov-row-sub">保留 ${esc(g.keep)} → 移除：${g.remove.map(esc).join('、')}</div></div>`).join('') : '<div class="gov-empty">没有可安全合并的重复源</div>'
+    if (grays.length) {
+      html += '<div class="gov-sec-title">灰区：默认保留两条，可打标以便区分用途</div>'
+      html += grays.map((g, i) => `<div class="gov-dedupe-group gray"><div class="gov-dedupe-head"><b>${esc(g.aName || g.a)}</b> ↔ <b>${esc(g.bName || g.b)}</b></div>
+        <div class="gov-row-sub">${esc(g.reason)}</div>
+        <button class="ghost" data-gray="${i}">打标保留</button></div>`).join('')
+    }
+    box.innerHTML = html
+    box.querySelectorAll('[data-gray]').forEach(b => b.onclick = async () => {
+      const g = grays[Number(b.dataset.gray)]
+      const rr = await api.dedupeMarkGray([{ a: g.a, b: g.b, reason: g.reason }])
+      toast(rr.ok ? `已打标 ${rr.marked} 条（只标记不删）` : ('失败：' + rr.error))
+      b.disabled = true; b.textContent = '已打标'
+    })
   }
   $('dedupeAuto').onclick = async () => {
     const r0 = await api.dedupeAuto({ dryRun: true })

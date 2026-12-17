@@ -1,7 +1,8 @@
 'use strict'
 /**
  * 治理标注：与分类共用 _meta.manual 对象（分类字段由 category.js 管，本模块管治理字段）。
- * 治理字段：disabled 停用 / blacklisted 拉黑 / quality 优质 / note 备注 / approved 已放行 / resolved 去重已裁决。
+ * 治理字段：disabled 停用 / blacklisted 拉黑 / quality 优质 / note 备注 / approved 已放行 / resolved 去重已裁决
+ *            / suspectedVariant 去重灰区标记（仅标记不删除，保留两条供比对）。
  * 全部是人工数据，重采时由 category.inheritManual 整块继承，永不被采集冲掉。
  *
  * 注意：条目顶层 enabled 是原始字段（parser 写入）；治理的 disabled 是人工覆盖，
@@ -20,6 +21,8 @@ function governance(source) {
     note: typeof m.note === 'string' ? m.note : '',
     approved: !!m.approved,
     resolved: !!m.resolved,
+    suspectedVariant: m.suspectedVariant && typeof m.suspectedVariant === 'object'
+      ? m.suspectedVariant : null,
     markedAt: m.markedAt || 0
   }
 }
@@ -43,6 +46,15 @@ function normalizeGovernance(input) {
   if (typeof b.note === 'string') out.note = String(b.note).slice(0, 500)
   if (typeof b.approved === 'boolean') out.approved = b.approved
   if (typeof b.resolved === 'boolean') out.resolved = b.resolved
+  // 去重灰区：{ peer, reason, at }；peer 为对端 URL，reason 为差异原因
+  if (b.suspectedVariant && typeof b.suspectedVariant === 'object') {
+    const sv = b.suspectedVariant
+    out.suspectedVariant = {
+      peer: String(sv.peer || ''),
+      reason: String(sv.reason || '').slice(0, 200),
+      at: Number(sv.at) || Date.now()
+    }
+  }
   if (Object.keys(out).length) out.markedAt = Date.now()
   return out
 }

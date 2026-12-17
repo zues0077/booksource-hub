@@ -6,6 +6,7 @@
 
 const parser = require('./parser')
 const governance = require('./governance')
+const facets = require('./facets')
 const crypto = require('node:crypto')
 
 /**
@@ -23,6 +24,73 @@ function ruleContentFingerprint(s) {
   const parts = keys.map(k => JSON.stringify(k) + ':' + JSON.stringify(obj[k]))
   return crypto.createHash('sha256').update(parts.join('|')).digest('hex')
 }
+
+/** 判空：'' / {} / [] / null / undefined 都视为空规则 */
+function isEmptyRule(v) {
+  if (v === undefined || v === null || v === '') return true
+  if (Array.isArray(v)) return v.length === 0
+  if (typeof v === 'object') return Object.keys(v).length === 0
+  return false
+}
+
+/** 单个规则字段归一化（用于"归一化后是否一致"与灰区差异归因） */
+function normalizeField(key, v) {
+  if (isEmptyRule(v)) return '__EMPTY__'
+  if (typeof v !== 'string') v = JSON.stringify(v)
+  let s = String(v).trim()
+  // header / cookie：JSON 键排序、去空白；UA 值保留（真实端差异要能区分）
+  if ((key === 'header' || key === 'cookie') && /^\{|\[/.test(s)) {
+    try {
+      const o = JSON.parse(s)
+      const sort = x => Array.isArray(x) ? x.map(sort)
+        : (x && typeof x === 'object') ? Object.keys(x).sort().reduce((a, k) => (a[k] = sort(x[k]), a), {}) : x
+      return 'JSON:' + JSON.stringify(sort(o))
+    } catch (e) { /* 非 JSON，按字符串比 */ }
+  }
+  // URL 入口：相对 vs 绝对归一（协议/www/开头斜杠抹平，路径保留）
+  if (key === 'searchUrl' || key === 'exploreUrl') {
+    const head = s.split(',')[0] // 只比入口模板，忽略后面的 option JSON
+    return head.replace(/^https?:\/\//i, '').replace(/^www\./i, '').replace(/^\//, '')
+      + (s.includes(',') ? ',' + s.slice(s.indexOf(',') + 1).trim() : '')
+  }
+  // JS 混淆变量名归一（_0x2844 / _0x59bd 视为同一逻辑）
+  if (/^(jsLib|javaScript|ruleContent|ruleSearch|ruleBookInfo|ruleToc|ruleExplore)$/.test(key)) {
+    s = s.replace(/_0x[0-9a-fA-F]{2,}/g, '_0xVAR_')
+  }
+  return s
+}
+
+/** 增强指纹：归一化后完全一致 → 可安全合并 */
+function enhancedFingerprint(s) {
+  const RULE_KEYS = ['bookSourceType', 'searchUrl', 'exploreUrl', 'ruleSearch', 'ruleBookInfo',
+    'ruleToc', 'ruleContent', 'ruleExplore', 'header', 'cookie', 'userAgent', 'javaScript', 'jsLib']
+  const parts = []
+  let anyContent = false
+  for (const k of RULE_KEYS) {
+    if (s[k] === undefined) continue
+    const norm = normalizeField(k, s[k])
+    if (norm !== '__EMPTY__') anyContent = true
+    parts.push(k + '=' + norm)
+  }
+  if (!anyContent) return '' // 全空规则不参与合并（避免空壳源互吞）
+  return crypto.createHash('sha256').update(parts.join('\n')).digest('hex')
+}
+
+/** 两条源的差异字段列表（已归一化） */
+function diffFields(a, b) {
+  const RULE_KEYS = ['bookSourceType', 'searchUrl', 'exploreUrl', 'ruleSearch', 'ruleBookInfo',
+    'ruleToc', 'ruleContent', 'ruleExplore', 'header', 'cookie', 'userAgent', 'javaScript', 'jsLib']
+  const diff = []
+  for (const k of RULE_KEYS) {
+    if (normalizeField(k, a[k]) !== normalizeField(k, b[k])) diff.push(k)
+  }
+  return diff
+}
+
+/** 良性差异字段：仅这些字段不同 → 灰区（可能是有意保留的端/入口/环境差异） */
+const BENIGN_DIFF = new Set(['header', 'cookie', 'userAgent', 'searchUrl', 'exploreUrl'])
+/** 硬否决字段：任一不同 → 明确不同源，不进灰区 */
+const VETO_DIFF = new Set(['bookSourceType', 'ruleSearch', 'ruleBookInfo', 'ruleToc', 'ruleContent', 'javaScript', 'jsLib', 'ruleExplore'])
 
 function normalizeHost(url) {
   try { return new URL(url).hostname.toLowerCase().replace(/^www\./, '') }
@@ -60,13 +128,15 @@ function better(a, b) {
  * @returns {{kept:Array, duplicates:Array}}
  */
 function dedupeSources(list, existing = []) {
+  // 去重 key = 归一化URL + 内容类型：同 URL 但小说/漫画/听书是不同源，不能互相吞掉
+  const keyOf = s => parser.normalizeSourceUrl(s.bookSourceUrl || '') + '\u0000' + facets.inferFacets(s).contentKind
   const byUrl = new Map()
-  for (const s of existing) byUrl.set(s.bookSourceUrl, s)
+  for (const s of existing) byUrl.set(keyOf(s), s)
   const duplicates = []
   const keptMap = new Map()
 
   for (const s of list) {
-    const key = s.bookSourceUrl
+    const key = keyOf(s)
     // L1 主键
     if (keptMap.has(key)) {
       const keep = better(keptMap.get(key), s)
@@ -115,7 +185,7 @@ function autoDedupe(sources) {
   const groups = []
   const claimed = new Set() // 已归组的 id（避免同一条被两轮重复归类）
 
-  // 轮 1：URL 精确（去尾注释后比较）
+  // 轮 1：URL 精确（去尾注释后比较）—— 但内容类型不同的不算重复
   const byUrl = new Map()
   list.forEach(s => {
     const k = parser.normalizeSourceUrl(s.bookSourceUrl || '')
@@ -123,26 +193,76 @@ function autoDedupe(sources) {
     if (!byUrl.has(k)) byUrl.set(k, [])
     byUrl.get(k).push(s)
   })
-  for (const [key, items] of byUrl) {
-    if (items.length < 2) continue
-    items.forEach(s => claimed.add(s.bookSourceUrl))
-    groups.push(makeGroup(key, 'url', items))
+  for (const [key, items0] of byUrl) {
+    // 按内容类型拆开：同 URL 不同 contentKind 是不同源，绝不合并
+    const byKind = new Map()
+    for (const s of items0) {
+      const ck = facets.inferFacets(s).contentKind
+      if (!byKind.has(ck)) byKind.set(ck, [])
+      byKind.get(ck).push(s)
+    }
+    for (const items of byKind.values()) {
+      if (items.length < 2) continue
+      items.forEach(s => claimed.add(s.bookSourceUrl))
+      groups.push(makeGroup(key, 'url', items))
+    }
   }
 
-  // 轮 2：规则内容指纹完全一致（剔除 URL/名称/时间等身份字段，只比规则内容）
+  // 轮 2：规则内容指纹完全一致（原严格指纹 + 增强归一化指纹，任一一致即安全合并）
+  // 顺序遍历：一条只进一个合并组，避免跨组重复删除
   const byFp = new Map()
   list.forEach(s => {
     if (claimed.has(s.bookSourceUrl)) return
     if (!s.bookSourceUrl) return
-    const fp = ruleContentFingerprint(s)
+    const fp = ruleContentFingerprint(s) || enhancedFingerprint(s)
     if (!fp) return
     if (!byFp.has(fp)) byFp.set(fp, [])
     byFp.get(fp).push(s)
   })
+  const used = new Set()
   for (const [key, items] of byFp) {
     if (items.length < 2) continue
-    items.forEach(s => claimed.add(s.bookSourceUrl))
-    groups.push(makeGroup(key, 'fingerprint', items))
+    const fresh = items.filter(s => !used.has(s.bookSourceUrl))
+    if (fresh.length < 2) continue
+    fresh.forEach(s => { used.add(s.bookSourceUrl); claimed.add(s.bookSourceUrl) })
+    groups.push(makeGroup(key, 'fingerprint', fresh))
+  }
+
+  // 轮 3（新增）：同域多源灰区——归一化后"接近但不一致"，只打标不删。
+  // 只对通过安全合并后、仍同站且未归组的源做两两比对。
+  const grayGroups = []
+  const grayClaimed = new Set()
+  const bySite = new Map()
+  list.forEach(s => {
+    if (claimed.has(s.bookSourceUrl)) return
+    const sk = facets.siteKey(s)
+    if (!sk) return
+    if (!bySite.has(sk)) bySite.set(sk, [])
+    bySite.get(sk).push(s)
+  })
+  for (const [site, items] of bySite) {
+    if (items.length < 2) continue
+    for (let i = 0; i < items.length; i++) {
+      for (let j = i + 1; j < items.length; j++) {
+        const a = items[i], b = items[j]
+        if (grayClaimed.has(a.bookSourceUrl) || grayClaimed.has(b.bookSourceUrl)) continue
+        const diff = diffFields(a, b)
+        if (!diff.length) continue // 无差异：本应在轮2合并（可能被 used 挡掉），跳过
+        const hasVeto = diff.some(f => VETO_DIFF.has(f))
+        const allBenign = diff.every(f => BENIGN_DIFF.has(f) || isEmptyRule(a[f]) || isEmptyRule(b[f]))
+        if (hasVeto) continue // 核心规则实质不同 → 明确不同源，保留
+        if (!allBenign) continue // 混合差异，保守跳过
+        // 内容形态不同也不进灰区（硬否决）
+        if (facets.inferFacets(a).contentKind !== facets.inferFacets(b).contentKind) continue
+        grayClaimed.add(a.bookSourceUrl); grayClaimed.add(b.bookSourceUrl)
+        grayGroups.push({
+          site,
+          a: a.bookSourceUrl, b: b.bookSourceUrl,
+          aName: a.bookSourceName || '', bName: b.bookSourceName || '',
+          diff, reason: grayReason(diff)
+        })
+      }
+    }
   }
 
   const keepIds = [], removeIds = [], mergeMeta = {}
@@ -154,9 +274,24 @@ function autoDedupe(sources) {
     }
   }
   return {
-    groups, keepIds, removeIds, mergeMeta,
-    summary: { groups: groups.length, removable: removeIds.length, byUrl: groups.filter(g => g.type === 'url').length, byFingerprint: groups.filter(g => g.type === 'fingerprint').length }
+    groups, keepIds, removeIds, mergeMeta, grayGroups,
+    summary: {
+      groups: groups.length, removable: removeIds.length,
+      byUrl: groups.filter(g => g.type === 'url').length,
+      byFingerprint: groups.filter(g => g.type === 'fingerprint').length,
+      grayGroups: grayGroups.length
+    }
   }
+}
+
+/** 灰区差异原因（大白话） */
+function grayReason(diff) {
+  const parts = []
+  if (diff.some(f => f === 'header' || f === 'cookie' || f === 'userAgent')) parts.push('仅请求头/UA不同（可能是手机/电脑端）')
+  if (diff.some(f => f === 'searchUrl' || f === 'exploreUrl')) parts.push('入口地址写法不同（相对/绝对）')
+  const ruleDiffs = diff.filter(f => /^rule/.test(f) && (f === 'ruleSearch' || f === 'ruleBookInfo' || f === 'ruleToc' || f === 'ruleContent'))
+  if (ruleDiffs.length) parts.push('空规则写法不同（"" vs {}）')
+  return parts.join('；') || '来源写法略有差异'
 }
 
 /** 构造一个去重组：better 选保留，收集人工标注待合并 */
@@ -191,4 +326,4 @@ function makeGroup(key, type, items) {
   }
 }
 
-module.exports = { dedupeSources, domainVariants, better, normalizeHost, autoDedupe }
+module.exports = { dedupeSources, domainVariants, better, normalizeHost, autoDedupe, enhancedFingerprint, diffFields }

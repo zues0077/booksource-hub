@@ -21,6 +21,7 @@ const discoveryScore = require('../src/core/discovery/score')
 const governance = require('../src/core/governance')
 const poolAdmin = require('../src/core/pool-admin')
 const blacklist = require('../src/core/blacklist')
+const facets = require('../src/core/facets')
 const { withLock } = require('../src/core/lock')
 
 let pass = 0, fail = 0
@@ -684,6 +685,79 @@ t('autoDedupe：better 保留 + 人工标注继承', () => {
   const g = r.groups[0]
   assert.ok(g.keep.includes('good.com'), '启用+注释多+时间新的应被保留')
   assert.deepEqual(g.inherit, { approved: true, note: '人工备注', tags: ['漫画'] }, '被删项的人工标注应继承到保留项')
+})
+
+// ===== 分面分类 / 去重升级 / 采集说明 新增用例 =====
+t('facets：内容形态按 bookSourceType 映射（2=图片/漫画，非漫画文字）', () => {
+  const mk = (t, extra) => Object.assign({ bookSourceUrl: 'https://x.com/s', bookSourceType: t, searchUrl: 'http://s' }, extra || {})
+  assert.equal(facets.inferFacets(mk(0)).contentKind, 'text')
+  assert.equal(facets.inferFacets(mk(1)).contentKind, 'audio')
+  assert.equal(facets.inferFacets(mk(2)).contentKind, 'comic')
+  assert.equal(facets.inferFacets(mk(4)).contentKind, 'video')
+  assert.equal(facets.inferFacets(mk(3)).contentKind, 'file')
+  assert.equal(facets.inferFacets(mk(2)).confidence.contentKind, 'high')
+})
+
+t('facets：别名归并（漫画/成人/免费归面，长尾留 freeTags）', () => {
+  const m = facets.migrateTags(['漫画', '成人', '免费', '冷门标签'])
+  assert.equal(m.contentKind, 'comic')
+  assert.equal(m.audience, 'liubei')
+  assert.ok(m.access.includes('free'))
+  assert.deepEqual(m.freeTags, ['冷门标签'], '无法归类的词才留自由标签')
+})
+
+t('facets：siteKey 归一 + 按站聚合同站多源', () => {
+  const s1 = { bookSourceUrl: 'https://www.uaa.com/comic', bookSourceName: 'UAA漫画', bookSourceType: 2 }
+  const s2 = { bookSourceUrl: 'https://www.uaa.com/audio', bookSourceName: 'UAA有声', bookSourceType: 1 }
+  const s3 = { bookSourceUrl: 'https://other.com', bookSourceName: '别的', bookSourceType: 0, searchUrl: 'x' }
+  assert.equal(facets.siteKey(s1), 'uaa.com')
+  const groups = facets.groupBySite([s1, s2, s3])
+  const uaa = groups.find(g => g.siteKey === 'uaa.com')
+  assert.equal(uaa.count, 2, '同站两条应聚成一组')
+  assert.notEqual(uaa.items[0].facets.contentKind, uaa.items[1].facets.contentKind, '同站不同内容类型应区分')
+})
+
+t('parser：归一保留 bookSourceComment + URL 注释 + profile + facets', () => {
+  const raw = { bookSourceUrl: 'https://m.uaa.com/comic##备用线路', bookSourceName: '🎨UAA漫画',
+    bookSourceGroup: '漫画', bookSourceType: 2, bookSourceComment: '手机端漫画备用源',
+    searchUrl: 'https://api.uaa.com/app/comic/search?q={{key}}' }
+  const s = parser.normalizeBookSource(raw, 'test')
+  assert.equal(s.bookSourceComment, '手机端漫画备用源', '原作者备注不再丢弃')
+  assert.ok(s._meta.profile.includes('comic') && s._meta.profile.includes('mobile'), 'profile 识别漫画+手机端')
+  assert.equal(s._meta.facets.contentKind, 'comic')
+  assert.equal(s._meta.facets.siteKey, 'm.uaa.com')
+})
+
+t('dedupe.dedupeSources：同 URL 不同内容类型不误合并', () => {
+  const novel = { bookSourceUrl: 'http://ts3.txs12.com/s', bookSourceName: '小说', bookSourceType: 0, searchUrl: 'x' }
+  const video = { bookSourceUrl: 'http://ts3.txs12.com/s', bookSourceName: '短剧', bookSourceType: 4, searchUrl: 'x' }
+  const r = dedupe.dedupeSources([novel, video], [])
+  assert.equal(r.kept.length, 2, '同 URL 但小说/短剧应都保留')
+})
+
+t('autoDedupe：灰区仅标记不删（header 差异/空规则写法）', () => {
+  const base = (url, extra) => Object.assign({
+    bookSourceUrl: url, bookSourceName: url, bookSourceGroup: '漫画', bookSourceType: 2,
+    searchUrl: '/search?q={{key}}', ruleSearch: '{}', ruleToc: '', ruleContent: '{}',
+    enabled: true, lastUpdateTime: 1
+  }, extra || {})
+  // 同站两条：核心规则一致，仅 header 不同 → 灰区（不是安全合并，因为 header 值不同）
+  const a = base('https://site.com/a', { header: '{"User-Agent":"Mozilla/5.0 Android Mobile"}' })
+  const b = base('https://site.com/b', { header: '{"User-Agent":"Mozilla/5.0 iPhone"}' })
+  const r = dedupe.autoDedupe([a, b])
+  assert.equal(r.removeIds.length, 0, '灰区不得删除')
+  assert.ok(r.grayGroups.length >= 1, '应识别为灰区组')
+  assert.ok(r.grayGroups[0].reason.length > 0, '灰区应有大白话原因')
+})
+
+t('governance：suspectedVariant 灰区标记读写', () => {
+  const src = { bookSourceUrl: 'https://a.com', _meta: {} }
+  const patch = governance.normalizeGovernance({ suspectedVariant: { peer: 'https://b.com', reason: '仅UA不同' } })
+  assert.equal(patch.suspectedVariant.peer, 'https://b.com')
+  governance.applyGovernance(src, patch)
+  assert.equal(governance.governance(src).suspectedVariant.reason, '仅UA不同')
+  governance.clearGovernance(src, 'suspectedVariant')
+  assert.equal(governance.governance(src).suspectedVariant, null, '清除后应恢复 null')
 })
 
 // 统一执行异步断言
