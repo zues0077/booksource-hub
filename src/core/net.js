@@ -6,6 +6,11 @@
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36'
 
+// 全局 HTTP 代理（http://host:port 或 socks 不支持）。由 web.js 从配置/环境变量注入。
+let HTTP_PROXY_URL = ''
+function setProxy(url) { HTTP_PROXY_URL = String(url || '').trim() }
+function getProxy() { return HTTP_PROXY_URL }
+
 // 每个 host 的最小请求间隔（ms），由书源 concurrentRate 换算；默认不限速
 const rateLimits = new Map()      // host -> minIntervalMs
 const lastRequest = new Map()     // host -> timestamp
@@ -41,8 +46,109 @@ async function rateLimitAcquire(host) {
   lastRequest.set(h, Date.now())
 }
 
-/** 带超时的 fetch（AbortController），支持自定义 headers / method / body */
+/**
+ * 走 HTTP 代理的 GET/POST（零依赖，Node 内置 http/https/tls）。
+ * 对 https 目标用 CONNECT 建隧道；对 http 目标用绝对 URL 发给代理。
+ * 返回标准 Response-like：{ ok, status, headers:{get}, json(), arrayBuffer(), text() }。
+ */
+function proxyFetch(url, opts, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const http = require('node:http')
+    const https = require('node:https')
+    const tls = require('node:tls')
+    let proxy
+    try { proxy = new URL(HTTP_PROXY_URL) } catch (e) { return reject(new Error('代理地址非法')) }
+    const target = new URL(url)
+    const isHttps = target.protocol === 'https:'
+    const port = Number(target.port) || (isHttps ? 443 : 80)
+    const method = opts.method || 'GET'
+    const headers = Object.assign({}, opts.headers || {})
+
+    const finish = (socket) => {
+      const transport = isHttps ? tls.connect({ socket, servername: target.hostname }) : socket
+      const reqOpts = {
+        method,
+        path: (target.pathname || '/') + (target.search || ''),
+        headers: Object.assign({ Host: target.host }, headers)
+      }
+      if (isHttps) reqOpts.host = target.hostname
+      const requester = isHttps ? https : http
+      const req = requester.request(Object.assign(reqOpts, isHttps ? { createConnection: () => transport } : { socket, agent: false }), res => {
+        const chunks = []
+        res.on('data', c => chunks.push(c))
+        res.on('end', () => {
+          const body = Buffer.concat(chunks)
+          const resHeaders = {
+            get: name => {
+              const v = res.headers[String(name).toLowerCase()]
+              return v == null ? null : (Array.isArray(v) ? v.join(', ') : String(v))
+            }
+          }
+          resolve({
+            ok: res.statusCode >= 200 && res.statusCode < 300,
+            status: res.statusCode,
+            headers: resHeaders,
+            json: async () => JSON.parse(body.toString('utf-8')),
+            arrayBuffer: async () => body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength),
+            text: async () => body.toString('utf-8')
+          })
+        })
+      })
+      req.on('error', reject)
+      if (opts.body) req.write(opts.body)
+      req.end()
+    }
+
+    if (isHttps) {
+      // https 目标：先 CONNECT 建隧道
+      const cReq = http.request({
+        host: proxy.hostname, port: Number(proxy.port) || 80,
+        method: 'CONNECT', path: target.host + ':' + port,
+        headers: { Host: target.host + ':' + port }
+      })
+      cReq.on('connect', (res, s) => {
+        if (res.statusCode !== 200) return reject(new Error('代理 CONNECT 失败: ' + res.statusCode))
+        finish(s)
+      })
+      cReq.on('error', reject)
+      cReq.end()
+    } else {
+      // 明文目标：请求发给代理，path 用完整 URL
+      const req = http.request({
+        host: proxy.hostname, port: Number(proxy.port) || 80,
+        method, path: url,
+        headers: Object.assign({ Host: target.host }, headers)
+      }, res => {
+        const chunks = []
+        res.on('data', c => chunks.push(c))
+        res.on('end', () => {
+          const body = Buffer.concat(chunks)
+          resolve({
+            ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode,
+            headers: { get: n => { const v = res.headers[String(n).toLowerCase()]; return v == null ? null : (Array.isArray(v) ? v.join(', ') : String(v)) } },
+            json: async () => JSON.parse(body.toString('utf-8')),
+            arrayBuffer: async () => body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength),
+            text: async () => body.toString('utf-8')
+          })
+        })
+      })
+      req.on('error', reject)
+      if (opts.body) req.write(opts.body)
+      req.end()
+    }
+    const timer = setTimeout(() => reject(new Error('代理请求超时')), timeoutMs)
+    if (timer.unref) timer.unref()
+  })
+}
+
+/** 带超时的 fetch（AbortController），支持自定义 headers / method / body；配置代理时走隧道 */
 async function fetchWithTimeout(url, opts = {}, timeoutMs = 15000) {
+  if (HTTP_PROXY_URL) {
+    try { return await proxyFetch(url, opts, timeoutMs) }
+    catch (e) {
+      // 代理失败时回退直连（保证内网/直连可达目标仍可用）
+    }
+  }
   const ac = new AbortController()
   const t = setTimeout(() => { try { ac.abort() } catch (e) {} }, timeoutMs)
   try {
@@ -122,5 +228,6 @@ function isPrivateIp(ip) {
 
 module.exports = {
   UA, sleep, normalizeHost, setRateLimit, rateLimitAcquire,
-  fetchWithTimeout, readText, dohLookup, resolveHostIps, isPrivateIp
+  fetchWithTimeout, readText, dohLookup, resolveHostIps, isPrivateIp,
+  setProxy, getProxy
 }

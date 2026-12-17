@@ -119,13 +119,39 @@
     if (src.q) params.q = src.q
     if (src.srcType) params.type = src.srcType
     if (src.srcAudience) params.audience = src.srcAudience
+    if (src.srcTag) params.tag = src.srcTag
     if (src.status) params.status = src.status
     return api.pool(params).then(r => {
       if (!r.ok) { toast('书源加载失败：' + r.error); return }
       renderSourceTable(r)
+      renderSourceTabs()
     })
   }
   const srcState = { limit: 50 }
+  function renderSourceTabs() {
+    api.stats().then(st => {
+      if (!st.ok) return
+      const types = [['', '全部'], ...Object.keys(MEDIA).map(k => [k, MEDIA[k]])]
+      $('srcTypeTabs').innerHTML = types.map(([k, l]) => {
+        const n = k ? ((st.byMedia || {})[k] || 0) : st.sources
+        return `<span class="tab ${src.srcType === k ? 'active' : ''}" data-type="${k}">${l} ${n}</span>`
+      }).join('')
+      $('srcTypeTabs').querySelectorAll('.tab').forEach(el => el.onclick = () => {
+        src.srcType = el.dataset.type; src.srcOffset = 0; loadSources()
+      })
+      const tags = [['', '全部分类'], ['adult', '成人'], ['female', '女频']]
+      const noise = /^[\d\s\-._年月]+$/
+      Object.entries(st.byTag || {}).filter(([k]) => !noise.test(k) && k.length <= 12)
+        .sort((a, b) => b[1] - a[1]).slice(0, 10).forEach(([k, v]) => tags.push([k, `${k}(${v})`]))
+      $('srcTagTabs').innerHTML = tags.map(([k, l]) => `<span class="tab ${src.srcAudience === k ? 'active' : ''}" data-a="${k}">${l}</span>`).join('')
+      $('srcTagTabs').querySelectorAll('.tab').forEach(el => el.onclick = () => {
+        const a = el.dataset.a
+        if (a === 'adult' || a === 'female') { src.srcAudience = (src.srcAudience === a ? '' : a); src.srcTag = '' }
+        else { src.srcTag = (src.srcTag === a ? '' : a); src.srcAudience = '' }
+        src.srcOffset = 0; loadSources()
+      })
+    })
+  }
   function renderSourceTable(r) {
     const rows = (r.items || []).map(s => {
       const mt = (s._meta || {})

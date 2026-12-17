@@ -46,11 +46,10 @@ function loadConfig() {
   if (process.env.LEGADO_PASSWORD) cfg.push.legado.password = process.env.LEGADO_PASSWORD
   if (process.env.ADMIN_PASSWORD) cfg.auth.password = process.env.ADMIN_PASSWORD
   if (process.env.LEGADO_BASE_URL) cfg.push.legado.baseUrl = process.env.LEGADO_BASE_URL
-  // 配置里的 proxy → net（采集走代理）
-  if (cfg.collect.proxy) {
-    // fetch 原生不读 HTTP_PROXY；这里记录，collector 可按需注入 dispatcher（P5 完善）
-    cfg._proxy = cfg.collect.proxy
-  }
+  // 配置里的 proxy → net（采集/测活统一走代理；环境变量 HTTP_PROXY 优先级最高）
+  const proxyUrl = process.env.HTTP_PROXY || cfg.collect.proxy || ''
+  cfg._proxy = proxyUrl
+  net.setProxy(proxyUrl)
   return cfg
 }
 
