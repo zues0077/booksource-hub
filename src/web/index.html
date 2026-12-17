@@ -16,6 +16,7 @@
     <div class="nav-item" data-view="rules">🧹 规则</div>
     <div class="nav-item" data-view="upstreams">🔌 上游</div>
     <div class="nav-item" data-view="discover">🔍 探寻</div>
+    <div class="nav-item" data-view="governance">🛡️ 治理</div>
     <div class="nav-item" data-view="publish">🚀 发布</div>
     <div class="nav-item" data-view="settings">⚙️ 设置</div>
     <div class="nav-item" data-view="logs">📝 日志</div>
@@ -72,7 +73,7 @@
           <button id="subCheck" class="ghost">测活当前页</button>
           <span class="sub" id="subCount"></span>
         </div>
-        <table><thead><tr><th>名称</th><th>URL</th><th>分组</th><th>状态</th></tr></thead><tbody id="subBody"></tbody></table>
+        <table><thead><tr><th>名称</th><th>URL</th><th>分组</th><th>状态</th><th>操作</th></tr></thead><tbody id="subBody"></tbody></table>
         <div class="pager" id="subPager"></div>
       </div>
     </section>
@@ -86,7 +87,7 @@
           <button id="ruleCheck" class="ghost">检测当前页</button>
           <span class="sub" id="ruleCount"></span>
         </div>
-        <table><thead><tr><th>名称</th><th>分组</th><th>正则</th><th>作用域</th><th>状态</th></tr></thead><tbody id="ruleBody"></tbody></table>
+        <table><thead><tr><th>名称</th><th>分组</th><th>正则</th><th>作用域</th><th>状态</th><th>操作</th></tr></thead><tbody id="ruleBody"></tbody></table>
         <div class="pager" id="rulePager"></div>
       </div>
     </section>
@@ -118,6 +119,32 @@
         <h3>候选池</h3>
         <div class="toolbar"><span class="sub" id="candCount"></span><button id="candRefresh" class="ghost">刷新</button></div>
         <table><thead><tr><th>来源</th><th>评分</th><th>目标</th><th>证据</th><th>操作</th></tr></thead><tbody id="candBody"></tbody></table>
+      </div>
+    </section>
+
+    <!-- 治理 -->
+    <section class="view" id="view-governance">
+      <div class="page-head"><div><h1>治理</h1><div class="sub">回收站 / 黑名单 / 去重裁决 / 批量审核放行</div></div></div>
+      <div class="card">
+        <h3>批量审核放行</h3>
+        <div class="toolbar"><span class="sub">对待验证(pending)的源抽样测活，通过的标为已放行并优先发布</span>
+          <button id="govApprove">批量测活放行</button></div>
+        <div id="govApproveResult" style="font-size:12px;line-height:1.7"></div>
+      </div>
+      <div class="card">
+        <h3>重复源裁决</h3>
+        <div class="toolbar"><span class="sub" id="dedupeCount"></span><button id="dedupeRefresh" class="ghost">刷新</button></div>
+        <div id="dedupeBody" style="font-size:12px;line-height:1.8"></div>
+      </div>
+      <div class="card">
+        <h3>黑名单</h3>
+        <div class="toolbar"><input id="blValue" placeholder="域名(example.com) 或 URL 模式(*/spam/*、/正则/)"><select id="blKind"><option value="domain">域名</option><option value="pattern">模式</option></select><button id="blAdd">加黑</button></div>
+        <div id="blList" style="font-size:12px;line-height:1.8;margin-top:8px"></div>
+      </div>
+      <div class="card">
+        <h3>回收站</h3>
+        <div class="toolbar"><span class="sub" id="trashCount"></span><button id="trashRefresh" class="ghost">刷新</button></div>
+        <div id="trashList" style="font-size:12px;line-height:1.8"></div>
       </div>
     </section>
 

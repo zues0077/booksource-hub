@@ -18,6 +18,9 @@ const classifier = require('../src/core/classifier')
 const store = require('../src/core/store')
 const discovery = require('../src/core/discovery')
 const discoveryScore = require('../src/core/discovery/score')
+const governance = require('../src/core/governance')
+const poolAdmin = require('../src/core/pool-admin')
+const blacklist = require('../src/core/blacklist')
 const { withLock } = require('../src/core/lock')
 
 let pass = 0, fail = 0
@@ -470,6 +473,84 @@ ta('discovery.runById：返回值带候选详情供前端显示评分', async ()
     assert.ok(Array.isArray(r.candidates) && r.candidates.length === 1, '应返回 candidates 数组')
     assert.equal(r.candidates[0].score, 88)
     assert.equal(r.candidates[0].evidence, '测试证据')
+  } finally {
+    if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+    store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))
+  }
+})
+
+t('governance：停用/拉黑判定与规范化，不碰分类字段', () => {
+  const s = { bookSourceUrl: 'http://a.com', enabled: true, _meta: { manual: { mediaType: 'comic', tags: ['漫画'] } } }
+  assert.equal(governance.isExcludedFromPublish(s), false)
+  governance.applyGovernance(s, { disabled: true, note: '测试' })
+  assert.equal(governance.isExcludedFromPublish(s), true, '停用应排除发布')
+  assert.equal(s._meta.manual.mediaType, 'comic', '分类字段不能被治理覆盖')
+  assert.equal(governance.governance(s).note, '测试')
+  const s2 = { bookSourceUrl: 'http://b.com', enabled: true }
+  governance.applyGovernance(s2, { blacklisted: true })
+  assert.equal(governance.isExcludedFromPublish(s2), true, '拉黑应排除发布')
+  const s3 = { enabled: false }
+  assert.equal(governance.isExcludedFromPublish(s3), true, '顶层 enabled:false 应排除')
+})
+t('blacklist：域名/glob/正则匹配', () => {
+  const fs = require('node:fs'), p = require('node:path'), os = require('node:os')
+  const td = fs.mkdtempSync(p.join(os.tmpdir(), 'bsh-bl-'))
+  const oldDir = process.env.DATA_DIR; process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+  try {
+    blacklist.add('domain', 'www.SPAM.com')
+    blacklist.add('pattern', '*://bad/*')
+    assert.ok(blacklist.isBlacklisted('https://spam.com/x.json'), '域名命中（去 www/大小写）')
+    assert.ok(blacklist.isBlacklisted('https://bad/evil.json'), 'glob 命中')
+    assert.equal(blacklist.isBlacklisted('https://good.com/x.json'), false)
+    const rem = blacklist.remove('domain', 'spam.com'); assert.ok(rem.removed)
+    assert.equal(blacklist.isBlacklisted('https://spam.com/x.json'), false)
+  } finally {
+    if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+    store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))
+  }
+})
+t('pool-admin：软删进回收站 + 恢复 + 手工新增', () => {
+  const fs = require('node:fs'), p = require('node:path'), os = require('node:os')
+  const td = fs.mkdtempSync(p.join(os.tmpdir(), 'bsh-pa-'))
+  const oldDir = process.env.DATA_DIR; process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+  try {
+    poolAdmin.save('sources', [{ bookSourceUrl: 'http://del.com', bookSourceName: '待删', enabled: true }])
+    const d = poolAdmin.softDelete('sources', 'http://del.com')
+    assert.ok(d.ok && d.trashCount === 1)
+    assert.equal(poolAdmin.load('sources').length, 0)
+    const tr = poolAdmin.listTrash(); assert.equal(tr.length, 1)
+    const rs = poolAdmin.restore(tr[0].trashId)
+    assert.ok(rs.ok && rs.restored && poolAdmin.load('sources').length === 1)
+    const ad = poolAdmin.add('sources', { bookSourceUrl: 'http://new.com', bookSourceName: '新增', exploreUrl: 'http://new.com/list' })
+    assert.ok(ad.ok, '手工新增应成功：' + (ad.error || ''))
+    assert.equal(poolAdmin.load('sources').length, 2)
+  } finally {
+    if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+    store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))
+  }
+})
+t('publisher：停用/拉黑源被排除，approved 源排在前面', () => {
+  const fs = require('node:fs'), p = require('node:path'), os = require('node:os')
+  const td = fs.mkdtempSync(p.join(os.tmpdir(), 'bsh-pub-'))
+  const oldDir = process.env.DATA_DIR; process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+  try {
+    const mk = (url, name, extra) => Object.assign({
+      bookSourceUrl: url, bookSourceName: name, bookSourceGroup: '小说', weight: 10,
+      searchUrl: '', ruleSearch: '[]', lastUpdateTime: 1,
+      _meta: { health: { status: 'ok' } }
+    }, extra || {})
+    store.savePool('sources', [
+      mk('http://normal.com', '普通', { weight: 100 }),
+      mk('http://approved.com', '放行', { weight: 1, _meta: { health: { status: 'ok' }, manual: { approved: true } } }),
+      mk('http://disabled.com', '停用', { _meta: { health: { status: 'ok' }, manual: { disabled: true } } }),
+      mk('http://banned.com', '拉黑', { _meta: { health: { status: 'ok' }, manual: { blacklisted: true } } })
+    ])
+    const r = publisher.publishAll()
+    assert.equal(r.files['sources.json'].count, 2, '只应发布普通 + 放行两条')
+    const m = JSON.parse(fs.readFileSync(store.dataPath('publish', 'manifest.json'), 'utf8'))
+    assert.equal(m.excluded.sources, 2, 'manifest 应记录排除 2 条')
+    const arr = JSON.parse(fs.readFileSync(store.dataPath('publish', 'sources.json'), 'utf8'))
+    assert.equal(arr[0].bookSourceUrl, 'http://approved.com', 'approved 应排在普通前面（即使 weight 更低）')
   } finally {
     if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
     store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))

@@ -1,0 +1,138 @@
+'use strict'
+/**
+ * 池子单条管理：三类对象（书源/订阅/规则）通用的定位、标注、软删除、恢复、新增、编辑。
+ * 主键：sources→bookSourceUrl，subscriptions→sourceUrl，rules→pattern。
+ * 全部通过 store.loadPool/savePool 整池读写，由 web 层 withLock('write:all') 串行保护。
+ */
+
+const store = require('./store')
+const parser = require('./parser')
+const governance = require('./governance')
+
+const KEYS = { sources: 'bookSourceUrl', subscriptions: 'sourceUrl', rules: 'pattern' }
+const KINDS = Object.keys(KEYS)
+
+function keyOf(kind) { return KEYS[kind] }
+function idOf(kind, item) { return item && item[keyOf(kind)] }
+
+function load(kind) { return store.loadPool(kind) }
+function save(kind, arr) { store.savePool(kind, arr) }
+
+function findIndex(kind, id) {
+  const key = keyOf(kind)
+  return load(kind).findIndex(x => String(x[key]) === String(id))
+}
+
+/** 标注（治理字段 + 顶层 enabled 同步） */
+function mark(kind, id, patch) {
+  if (!KINDS.includes(kind)) return { ok: false, error: '未知类型：' + kind }
+  const arr = load(kind)
+  const key = keyOf(kind)
+  const idx = arr.findIndex(x => String(x[key]) === String(id))
+  if (idx < 0) return { ok: false, error: '未找到：' + id }
+  // disabled 同时反映到顶层 enabled，兼容只看 enabled 的旧逻辑（发布已改用 governance）
+  if (typeof patch.disabled === 'boolean') {
+    arr[idx].enabled = !patch.disabled
+    patch = Object.assign({}, patch)
+    delete patch.disabled
+  }
+  arr[idx]._meta = arr[idx]._meta || {}
+  governance.applyGovernance(arr[idx], patch)
+  save(kind, arr)
+  return { ok: true, item: arr[idx] }
+}
+
+/** 清除治理标注（不改分类字段） */
+function unmark(kind, id, fields) {
+  if (!KINDS.includes(kind)) return { ok: false, error: '未知类型：' + kind }
+  const arr = load(kind)
+  const key = keyOf(kind)
+  const idx = arr.findIndex(x => String(x[key]) === String(id))
+  if (idx < 0) return { ok: false, error: '未找到：' + id }
+  governance.clearGovernance(arr[idx], fields)
+  if (Array.isArray(fields) && fields.includes('disabled')) arr[idx].enabled = true
+  save(kind, arr)
+  return { ok: true, item: arr[idx] }
+}
+
+/** 软删除：移入 data/pool/trash.json 留档 */
+function softDelete(kind, id) {
+  if (!KINDS.includes(kind)) return { ok: false, error: '未知类型：' + kind }
+  const arr = load(kind)
+  const key = keyOf(kind)
+  const idx = arr.findIndex(x => String(x[key]) === String(id))
+  if (idx < 0) return { ok: false, error: '未找到：' + id }
+  const item = arr[idx]
+  const trash = store.readJson(store.dataPath('pool', 'trash.json'), [])
+  trash.push({ kind, id: String(id), item, deletedAt: Date.now() })
+  store.atomicWriteJson(store.dataPath('pool', 'trash.json'), trash)
+  arr.splice(idx, 1)
+  save(kind, arr)
+  return { ok: true, deleted: { kind, id: String(id) }, trashCount: trash.length }
+}
+
+/** 从回收站恢复 */
+function restore(trashId) {
+  const trash = store.readJson(store.dataPath('pool', 'trash.json'), [])
+  const idx = trash.findIndex(t => String(t.deletedAt) === String(trashId))
+  if (idx < 0) return { ok: false, error: '回收站条目不存在：' + trashId }
+  const rec = trash[idx]
+  if (!KINDS.includes(rec.kind)) return { ok: false, error: '未知类型：' + rec.kind }
+  const arr = load(rec.kind)
+  const key = keyOf(rec.kind)
+  const id = idOf(rec.kind, rec.item)
+  if (arr.some(x => String(x[key]) === String(id))) {
+    // 已存在同名条目，避免重复
+    trash.splice(idx, 1); store.atomicWriteJson(store.dataPath('pool', 'trash.json'), trash)
+    return { ok: true, restored: false, reason: '池中已存在，未重复恢复' }
+  }
+  arr.push(rec.item)
+  save(rec.kind, arr)
+  trash.splice(idx, 1)
+  store.atomicWriteJson(store.dataPath('pool', 'trash.json'), trash)
+  return { ok: true, restored: true, item: rec.item }
+}
+
+function listTrash() {
+  const trash = store.readJson(store.dataPath('pool', 'trash.json'), [])
+  return trash.map(t => ({ trashId: t.deletedAt, kind: t.kind, id: t.id, name: t.item.bookSourceName || t.item.sourceName || t.item.name || t.id, deletedAt: t.deletedAt })).reverse()
+}
+
+/** 手工新增（走 parser 归一；已存在则拒绝） */
+function add(kind, raw) {
+  if (!KINDS.includes(kind)) return { ok: false, error: '未知类型：' + kind }
+  let item
+  if (kind === 'sources') item = parser.normalizeBookSource(raw, 'manual')
+  else if (kind === 'subscriptions') item = parser.normalizeRssSource(raw, 'manual')
+  else item = parser.normalizeReplaceRule(raw)
+  if (!item) return { ok: false, error: '数据不合法或缺少必填字段' }
+  const arr = load(kind)
+  const key = keyOf(kind)
+  const id = idOf(kind, item)
+  if (arr.some(x => String(x[key]) === String(id))) return { ok: false, error: '已存在：' + id }
+  if (kind === 'rules' && !item._meta) item._meta = { source: 'manual', fetchedAt: Date.now() }
+  item._meta = item._meta || {}
+  item._meta.origin = 'manual'
+  arr.push(item)
+  save(kind, arr)
+  return { ok: true, item }
+}
+
+/** 编辑单条字段（白名单：不允许改主键和 _meta） */
+function edit(kind, id, fields) {
+  if (!KINDS.includes(kind)) return { ok: false, error: '未知类型：' + kind }
+  const arr = load(kind)
+  const key = keyOf(kind)
+  const idx = arr.findIndex(x => String(x[key]) === String(id))
+  if (idx < 0) return { ok: false, error: '未找到：' + id }
+  const editable = {}
+  for (const [k, v] of Object.entries(fields || {})) {
+    if (k === key || k === '_meta') continue
+    editable[k] = v
+  }
+  Object.assign(arr[idx], editable)
+  save(kind, arr)
+  return { ok: true, item: arr[idx] }
+}
+
+module.exports = { KINDS, keyOf, load, save, mark, unmark, softDelete, restore, listTrash, add, edit }

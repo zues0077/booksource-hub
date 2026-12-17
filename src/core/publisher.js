@@ -23,6 +23,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const store = require('./store')
 const category = require('./category')
+const governance = require('./governance')
 const { pushLog } = require('./log')
 
 const BASE_TIME = Date.UTC(2026, 0, 1) // 保留：供 fingerprintTimestamp 兼容旧测试
@@ -83,18 +84,25 @@ function exportSources(pool, ledger, dirty) {
   const ownDirty = dirty || new Set()
   const out = pool
     .filter(s => {
+      if (governance.isExcludedFromPublish(s)) return false // 停用/拉黑/顶层 enabled:false 不发布
       const st = (s._meta && s._meta.health && s._meta.health.status) || 'ok'
       return st === 'ok' || st === 'weak'
+    })
+    .sort((a, b) => {
+      // 审核放行(approved)优先，其次按 weight
+      const aa = !!(a._meta && a._meta.manual && a._meta.manual.approved) ? 1 : 0
+      const bb = !!(b._meta && b._meta.manual && b._meta.manual.approved) ? 1 : 0
+      if (aa !== bb) return bb - aa
+      return (b.weight || 0) - (a.weight || 0)
     })
     .map(s => {
       const o = {}
       for (const k of Object.keys(s)) if (k !== '_meta') o[k] = s[k]
-      o.enabled = s.enabled !== false
+      o.enabled = true // 能走到这里的都是启用的；停用的已被 filter 排除
       const content = { url: s.bookSourceUrl, rules: s.ruleSearch, toc: s.ruleToc, content: s.ruleContent, info: s.ruleBookInfo, header: s.header, group: s.bookSourceGroup, name: s.bookSourceName }
       o.lastUpdateTime = allocateUpdateTime('src:' + s.bookSourceUrl, content, s.lastUpdateTime, ownLedger, ownDirty)
       return o
     })
-    .sort((a, b) => (b.weight || 0) - (a.weight || 0))
   if (!ledger) attachPendingLedger(out, ownLedger, ownDirty)
   return out
 }
@@ -107,6 +115,7 @@ function exportRss(pool, ledger, dirty) {
   const ownDirty = dirty || new Set()
   const out = pool
     .filter(s => {
+      if (governance.isExcludedFromPublish(s)) return false
       const st = (s._meta && s._meta.rssHealth && s._meta.rssHealth.status) || 'ok'
       return st === 'ok' || st === 'weak'
     })
@@ -124,6 +133,7 @@ function exportRss(pool, ledger, dirty) {
 function exportRules(pool) {
   return pool
     .filter(r => {
+      if (governance.isExcludedFromPublish(r)) return false
       const st = (r._meta && r._meta.ruleHealth && r._meta.ruleHealth.status) || 'ok'
       return st === 'ok' || st === 'weak'
     })
@@ -197,13 +207,19 @@ function publishAll() {
   for (const a of AUDS) if (files[`sources-${a}.json`]) {
     subscribe[`sources-${a}.json`] = { label: AUD_LABEL[a] + '书源', kind: 'sources', mediaType: '', audience: a, url: `sources-${a}.json` }
   }
+  const excluded = {
+    sources: sourcePool.filter(governance.isExcludedFromPublish).length,
+    subscriptions: store.loadPool('subscriptions').filter(governance.isExcludedFromPublish).length,
+    rules: store.loadPool('rules').filter(governance.isExcludedFromPublish).length
+  }
   const manifest = {
     schema_version: 2,
     release_id: generatedAt.replace(/[:.]/g, '-'),
     generated_at: generatedAt,
     subscribe_note: '手机 Legado APP 网络导入/规则订阅这些 URL；内容更新后 lastUpdateTime 递增触发自动拉取。按类别订阅请选对应 URL。',
     files: fileMeta,
-    subscribe: subscribe
+    subscribe: subscribe,
+    excluded: excluded
   }
   store.atomicWriteJson(path.join(pubDir, 'manifest.json'), manifest)
   pushLog({ module: '发布', level: 'info', msg: `发布完成：书源 ${fileMeta['sources.json'].count} / 订阅 ${fileMeta['rss.json'].count} / 规则 ${fileMeta['rules.json'].count} / 分类订阅 ${Object.keys(subscribe).length - 3} 个` })

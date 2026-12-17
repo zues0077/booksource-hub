@@ -36,7 +36,7 @@
   $('themeBtn').textContent = savedTheme === 'dark' ? '☀️ 切换主题' : '🌙 切换主题'
 
   // ---------- 导航（hash 路由） ----------
-  const VIEWS = ['overview', 'sources', 'subscriptions', 'rules', 'upstreams', 'discover', 'publish', 'settings', 'logs']
+  const VIEWS = ['overview', 'sources', 'subscriptions', 'rules', 'upstreams', 'discover', 'governance', 'publish', 'settings', 'logs']
   function switchView(v) {
     if (!VIEWS.includes(v)) v = 'overview'
     document.querySelectorAll('.nav-item').forEach(n => n.classList.toggle('active', n.dataset.view === v))
@@ -49,6 +49,7 @@
     if (v === 'rules') loadRules()
     if (v === 'upstreams') loadUpstreamsView()
     if (v === 'discover') { loadCandidates(); loadProviders() }
+    if (v === 'governance') loadGovernance()
     if (v === 'settings') loadConfig()
     if (v === 'logs') loadLogs()
   }
@@ -166,10 +167,11 @@
         <td><span class="badge ${MEDIA_BADGE[media] || 'gray'}">${MEDIA[media] || media}</span> ${manual}</td>
         <td>${tags || '<span class="sub">-</span>'}</td>
         <td>${statusBadge(st)}</td><td class="sub">${lat ? lat + 'ms' : '-'}</td><td class="sub">${esc((s._meta && s._meta.source) || '')}</td>
-        <td><button class="ghost" data-src-cat="${esc(s.bookSourceUrl || '')}">改分类</button></td></tr>`
+        <td><button class="ghost" data-src-cat="${esc(s.bookSourceUrl || '')}">改分类</button> ${govButtons('sources', s.bookSourceUrl || '', !!(s.enabled === false || (s._meta && s._meta.manual && s._meta.manual.disabled)))}</td></tr>`
     }).join('')
     $('srcBody').innerHTML = rows || '<tr><td colspan="7" class="empty">暂无数据（可先在总览点「立即采集」）</td></tr>'
     $('srcBody').querySelectorAll('[data-src-cat]').forEach(el => el.onclick = () => editSourceCategory(el.dataset.srcCat, r.items))
+    bindGovButtons($('srcBody'), r.items, loadSources)
     $('srcCount').textContent = `共 ${r.total} 条，当前 ${(r.items || []).length} 条`
     const totalPages = Math.ceil(r.total / srcState.limit) || 1
     const cur = Math.floor(src.srcOffset / srcState.limit) + 1
@@ -178,6 +180,43 @@
       <button class="ghost" id="srcNext" ${(src.srcOffset + srcState.limit) >= r.total ? 'disabled' : ''}>下一页</button>`
     $('srcPrev').onclick = () => { src.srcOffset = Math.max(0, src.srcOffset - srcState.limit); loadSources() }
     $('srcNext').onclick = () => { src.srcOffset += srcState.limit; loadSources() }
+  }
+
+  // ---- 治理操作按钮（三类通用）----
+  function govButtons(kind, id, isDisabled) {
+    const label = isDisabled ? '启用' : '停用'
+    return `<button class="ghost" data-gov-toggle="${kind}|${esc(id)}">${label}</button>` +
+      ` <button class="ghost" data-gov-note="${kind}|${esc(id)}">备注</button>` +
+      ` <button class="ghost" data-gov-ban="${kind}|${esc(id)}">拉黑</button>` +
+      ` <button class="ghost" data-gov-del="${kind}|${esc(id)}">删除</button>`
+  }
+  function bindGovButtons(container, items, refresh) {
+    const parse = v => { const i = v.indexOf('|'); return { kind: v.slice(0, i), id: v.slice(i + 1) } }
+    const find = (kind, id) => (items || []).find(x => String((x.bookSourceUrl || x.sourceUrl || x.pattern)) === String(id)) || {}
+    const sync = async (r) => { if (!r.ok) toast('失败：' + r.error); else { toast('已更新'); refresh && refresh() } }
+    container.querySelectorAll('[data-gov-toggle]').forEach(el => el.onclick = async () => {
+      const { kind, id } = parse(el.dataset.govToggle)
+      const off = !(find(kind, id)._meta && find(kind, id)._meta.manual && find(kind, id)._meta.manual.disabled)
+      await sync(await api.poolMark({ kind, id, patch: { disabled: off } }))
+    })
+    container.querySelectorAll('[data-gov-note]').forEach(el => el.onclick = () => {
+      const { kind, id } = parse(el.dataset.govNote)
+      const cur = find(kind, id); const m = cur._meta && cur._meta.manual
+      const note = prompt('备注（留空清除）：', (m && m.note) || '')
+      if (note == null) return
+      api.poolMark({ kind, id, patch: { note: note.slice(0, 500) } }).then(sync)
+    })
+    container.querySelectorAll('[data-gov-ban]').forEach(el => el.onclick = async () => {
+      const { kind, id } = parse(el.dataset.govBan)
+      const cur = find(kind, id); const m = cur._meta && cur._meta.manual
+      const banned = !!(m && m.blacklisted)
+      await sync(await api.poolMark({ kind, id, patch: { blacklisted: !banned } }))
+    })
+    container.querySelectorAll('[data-gov-del]').forEach(el => el.onclick = async () => {
+      const { kind, id } = parse(el.dataset.govDel)
+      if (!confirm('删除这条？会进回收站，可恢复。')) return
+      await sync(await api.poolDelete({ kind, id }))
+    })
   }
 
   // 改分类弹窗：手动覆盖 + 纠错建议（建议需人工确认才应用）
@@ -249,9 +288,11 @@
       const rows = (r.items || []).map(s => {
         const h = (s._meta || {}).rssHealth || {}
         return `<tr><td>${esc(s.sourceName || '')}</td><td><div class="url">${esc(s.sourceUrl || '')}</div></td>
-          <td><span class="badge gray">${esc(s.sourceGroup || '-')}</span></td><td>${statusBadge(h.status || 'pending')}</td></tr>`
+          <td><span class="badge gray">${esc(s.sourceGroup || '-')}</span></td><td>${statusBadge(h.status || 'pending')}</td>
+          <td>${govButtons('subscriptions', s.sourceUrl || '', s.enabled === false || !!(s._meta && s._meta.manual && s._meta.manual.disabled))}</td></tr>`
       }).join('')
-      $('subBody').innerHTML = rows || '<tr><td colspan="4" class="empty">暂无订阅源</td></tr>'
+      $('subBody').innerHTML = rows || '<tr><td colspan="5" class="empty">暂无订阅源</td></tr>'
+      bindGovButtons($('subBody'), r.items, loadSubs)
       $('subCount').textContent = `共 ${r.total} 条`
       const pages = Math.ceil(r.total / subState.limit) || 1
       $('subPager').innerHTML = `<button class="ghost" id="subPrev" ${sub.offset <= 0 ? 'disabled' : ''}>上一页</button>
@@ -283,9 +324,11 @@
         const scope = [x.scopeTitle && '标题', x.scopeContent && '正文'].filter(Boolean).join('/') || '-'
         return `<tr><td>${esc(x.name || '(未命名)')}</td><td><span class="badge gray">${esc(x.group || '-')}</span></td>
           <td>${x.isRegex ? '<span class="badge brand">正则</span>' : '<span class="badge gray">文本</span>'}</td>
-          <td class="sub">${scope}</td><td>${statusBadge(h.status || 'pending')}</td></tr>`
+          <td class="sub">${scope}</td><td>${statusBadge(h.status || 'pending')}</td>
+          <td>${govButtons('rules', x.pattern || '', x.isEnabled === false || !!(x._meta && x._meta.manual && x._meta.manual.disabled))}</td></tr>`
       }).join('')
-      $('ruleBody').innerHTML = rows || '<tr><td colspan="5" class="empty">暂无规则</td></tr>'
+      $('ruleBody').innerHTML = rows || '<tr><td colspan="6" class="empty">暂无规则</td></tr>'
+      bindGovButtons($('ruleBody'), r.items, loadRules)
       $('ruleCount').textContent = `共 ${r.total} 条`
       const pages = Math.ceil(r.total / ruleState.limit) || 1
       $('rulePager').innerHTML = `<button class="ghost" id="rulePrev" ${rule.offset <= 0 ? 'disabled' : ''}>上一页</button>
@@ -302,6 +345,62 @@
     const r = await api.checkRules({})
     toast(r.ok ? `完成：${JSON.stringify(r.summary || {})}` : ('失败：' + r.error))
     e.target.disabled = false; loadRules()
+  }
+
+  // ===== 治理（黑名单 / 回收站 / 去重裁决 / 批量审核）=====
+  async function loadGovernance() { await Promise.all([loadBlacklist(), loadTrash(), loadDedupe()]) }
+  async function loadBlacklist() {
+    const r = await api.blacklist()
+    if (!r.ok) return
+    const dom = (r.domains || []).map(x => `<span class="badge">${esc(x)} <a href="#" data-bl-rm="domain|${esc(x)}">×</a></span>`).join(' ')
+    const pat = (r.patterns || []).map(x => `<span class="badge gray">${esc(x)} <a href="#" data-bl-rm="pattern|${esc(x)}">×</a></span>`).join(' ')
+    $('blList').innerHTML = `<div>域名：${dom || '<span class="sub">无</span>'}</div><div style="margin-top:6px">模式：${pat || '<span class="sub">无</span>'}</div>`
+    $('blList').querySelectorAll('[data-bl-rm]').forEach(a => a.onclick = async e => {
+      e.preventDefault(); const i = a.dataset.blRm.indexOf('|')
+      await api.blacklistRemove(a.dataset.blRm.slice(0, i), a.dataset.blRm.slice(i + 1)); loadBlacklist()
+    })
+  }
+  $('blAdd').onclick = async () => {
+    const v = $('blValue').value.trim(); if (!v) { toast('请输入域名或模式'); return }
+    const r = await api.blacklistAdd($('blKind').value, v)
+    toast(r.ok ? '已加黑（下次采集生效）' : ('失败：' + r.error)); $('blValue').value = ''; loadBlacklist()
+  }
+  async function loadTrash() {
+    const r = await api.poolTrash()
+    const items = r.items || []
+    $('trashCount').textContent = `共 ${items.length} 条`
+    $('trashList').innerHTML = items.length ? items.map(t => `<div style="margin:3px 0"><span class="badge gray">${esc(t.kind)}</span> ${esc(t.name)} <button class="ghost" data-tr="${t.trashId}">恢复</button></div>`).join('') : '<span class="sub">回收站为空</span>'
+    $('trashList').querySelectorAll('[data-tr]').forEach(b => b.onclick = async () => {
+      const rr = await api.poolRestore(b.dataset.tr); toast(rr.ok ? '已恢复' : ('失败：' + rr.error)); loadTrash()
+    })
+  }
+  $('trashRefresh').onclick = loadTrash
+  async function loadDedupe() {
+    const r = await api.dedupeReview()
+    if (!r.ok) { $('dedupeBody').innerHTML = '<span class="sub">' + esc(r.error || '暂无') + '</span>'; return }
+    const groups = r.groups || []
+    $('dedupeCount').textContent = `同域多源 ${groups.length} 组`
+    $('dedupeBody').innerHTML = groups.length ? groups.map((g, i) => `<div style="margin:8px 0;padding:8px;border:1px solid var(--border,#ddd);border-radius:6px">
+      <b>${esc(g.host)}</b> · ${g.items.length} 条　建议保留：<code>${esc(g.suggested && g.suggested.name || '')}</code>
+      ${g.items.map(it => `<div style="margin:3px 0"><label><input type="radio" name="dup-${i}" value="${esc(it.id)}" ${g.suggested && g.suggested.id === it.id ? 'checked' : ''}> ${esc(it.name || it.id)}</label></div>`).join('')}
+      <button class="ghost" data-dres="${i}">保留所选·删其余</button></div>`).join('') : '<span class="sub">未发现重复组</span>'
+    $('dedupeBody').querySelectorAll('[data-dres]').forEach(b => b.onclick = async () => {
+      const i = Number(b.dataset.dres), g = groups[i]
+      const sel = $('dedupeBody').querySelector(`input[name="dup-${i}"]:checked`)
+      if (!sel) { toast('请先选一条'); return }
+      const rr = await api.dedupeResolve({ host: g.host, keep: sel.value, remove: g.items.filter(x => x.id !== sel.value).map(x => x.id) })
+      toast(rr.ok ? '已裁决' : ('失败：' + rr.error)); loadDedupe()
+    })
+  }
+  $('dedupeRefresh').onclick = loadDedupe
+  $('govApprove').onclick = async e => {
+    e.target.disabled = true
+    const box = $('govApproveResult'); box.textContent = '批量测活中，可能要几分钟…'
+    const r = await api.approveBatch({ limit: 50 })
+    e.target.disabled = false
+    if (!r.ok) { box.textContent = '失败：' + r.error; return }
+    box.innerHTML = `测活 ${r.checked || 0} 条，通过放行 ${r.approved || 0} 条，失败 ${r.failed || 0} 条`
+    toast('批量审核完成')
   }
 
   // ===== 发布 =====

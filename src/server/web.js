@@ -21,6 +21,9 @@ const scheduler = require('../core/scheduler')
 const parser = require('../core/parser')
 const category = require('../core/category')
 const classifier = require('../core/classifier')
+const governance = require('../core/governance')
+const poolAdmin = require('../core/pool-admin')
+const blacklist = require('../core/blacklist')
 const discovery = require('../core/discovery')
 const { withLock } = require('../core/lock')
 
@@ -385,10 +388,141 @@ const routes = {
       const idx = pool.findIndex(s => s.bookSourceUrl === id)
       if (idx < 0) return { ok: false, error: '未找到书源：' + id }
       pool[idx]._meta = pool[idx]._meta || {}
-      if (body.clear) delete pool[idx]._meta.manual
-      else pool[idx]._meta.manual = manual
+      if (body.clear) {
+        // 只清分类字段，保留治理标注（二者共用 _meta.manual）
+        const m = pool[idx]._meta.manual || {}
+        for (const f of ['mediaType', 'tags', 'audience']) delete m[f]
+        if (!Object.keys(m).length) delete pool[idx]._meta.manual
+        else pool[idx]._meta.manual = m
+      } else {
+        pool[idx]._meta.manual = Object.assign({}, pool[idx]._meta.manual, manual)
+      }
       store.savePool('sources', pool)
       return { ok: true, category: category.effectiveCategory(pool[idx]) }
+    })
+  },
+
+  // ---- 统一单条管理（三类通用）----
+  'POST /api/pool/mark': async (req) => {
+    const body = await readBody(req)
+    if (!body.id) return { ok: false, error: '缺少 id' }
+    return withLock('write:all', async () => {
+      store.backupPool('before-mark', cfg.collect.keepBackups)
+      const r = poolAdmin.mark(body.kind || 'sources', body.id, body.patch || body)
+      return r
+    })
+  },
+  'POST /api/pool/unmark': async (req) => {
+    const body = await readBody(req)
+    return withLock('write:all', async () => {
+      return poolAdmin.unmark(body.kind || 'sources', body.id, body.fields || ['disabled', 'blacklisted', 'quality', 'note'])
+    })
+  },
+  'POST /api/pool/delete': async (req) => {
+    const body = await readBody(req)
+    return withLock('write:all', async () => {
+      store.backupPool('before-delete', cfg.collect.keepBackups)
+      return poolAdmin.softDelete(body.kind || 'sources', body.id)
+    })
+  },
+  'GET /api/pool/trash': async () => ({ ok: true, items: poolAdmin.listTrash() }),
+  'POST /api/pool/restore': async (req) => {
+    const body = await readBody(req)
+    return withLock('write:all', async () => poolAdmin.restore(body.trashId))
+  },
+  'POST /api/pool/add': async (req) => {
+    const body = await readBody(req)
+    return withLock('write:all', async () => {
+      store.backupPool('before-add', cfg.collect.keepBackups)
+      return poolAdmin.add(body.kind || 'sources', body.item || body)
+    })
+  },
+  'POST /api/pool/edit': async (req) => {
+    const body = await readBody(req)
+    return withLock('write:all', async () => {
+      return poolAdmin.edit(body.kind || 'sources', body.id, body.fields || {})
+    })
+  },
+
+  // ---- 黑名单管理 ----
+  'GET /api/blacklist': async () => ({ ok: true, ...blacklist.load() }),
+  'POST /api/blacklist/add': async (req) => {
+    const body = await readBody(req)
+    return withLock('write:all', async () => blacklist.add(body.kind || 'domain', body.value))
+  },
+  'POST /api/blacklist/remove': async (req) => {
+    const body = await readBody(req)
+    return withLock('write:all', async () => blacklist.remove(body.kind || 'domain', body.value))
+  },
+  'POST /api/blacklist/test': async (req) => {
+    const body = await readBody(req)
+    const m = blacklist.match(body.url || '')
+    return { ok: true, blocked: !!m, rule: m }
+  },
+
+  // ---- 审核放行：对 pending 源串行抽样测活，通过者标 approved 并优先发布 ----
+  'POST /api/pool/approve-batch': async (req) => {
+    const body = await readBody(req)
+    const limit = Math.min(200, Math.max(1, Number(body.limit) || 50))
+    if (!cfg.check || cfg.check.enabled === false) return { ok: false, error: '测活未启用' }
+    return withLock('write:all', async () => {
+      const pool = store.loadPool('sources')
+      const targets = pool.filter(s => {
+        const st = (s._meta && s._meta.health && s._meta.health.status) || 'pending'
+        const m = (s._meta && s._meta.manual) || {}
+        return st === 'pending' && !m.approved && !m.disabled && !m.blacklisted && s.enabled !== false
+      }).slice(0, limit)
+      let checked = 0, approved = 0, failed = 0
+      for (const s of targets) {
+        try {
+          const r = await checker.checkOne(s, cfg.check, null)
+          checked++
+          s._meta = s._meta || {}
+          s._meta.health = r
+          if (checker.VERIFIED.has(r.status)) {
+            s._meta.manual = s._meta.manual || {}
+            s._meta.manual.approved = true
+            s._meta.manual.markedAt = Date.now()
+            approved++
+          } else failed++
+        } catch (e) { checked++; failed++ }
+      }
+      if (targets.length) store.savePool('sources', pool)
+      return { ok: true, checked, approved, failed, remaining: pool.filter(s => ((s._meta && s._meta.health && s._meta.health.status) || 'pending') === 'pending').length }
+    })
+  },
+
+  // ---- 去重人工裁决：同域/同 URL 分组 + 指定保留 ----
+  'GET /api/dedupe/review': async () => {
+    const pool = store.loadPool('sources')
+    const groups = dedupe.domainVariants(pool).map(g => {
+      const items = g.urls.map(u => {
+        const s = pool.find(x => x.bookSourceUrl === u)
+        return { id: u, name: (s && s.bookSourceName) || u, url: u }
+      })
+      // 建议保留：按 dedupe.better 逐轮选出最优
+      let suggested = items[0]
+      for (const it of items.slice(1)) {
+        const a = pool.find(x => x.bookSourceUrl === suggested.id)
+        const b = pool.find(x => x.bookSourceUrl === it.id)
+        if (b && dedupe.better(a, b) === b) suggested = it
+      }
+      return { host: g.host, items, suggested }
+    })
+    return { ok: true, groups }
+  },
+  'POST /api/dedupe/resolve': async (req) => {
+    const body = await readBody(req)
+    const keep = String(body.keep || ''), remove = Array.isArray(body.remove) ? body.remove.map(String) : []
+    if (!keep || !remove.length) return { ok: false, error: '缺少 keep / remove' }
+    if (remove.includes(keep)) return { ok: false, error: '保留项不能同时出现在删除列表' }
+    return withLock('write:all', async () => {
+      store.backupPool('before-dedupe', cfg.collect.keepBackups)
+      // 删除项软删除进回收站
+      for (const id of remove) poolAdmin.softDelete('sources', id)
+      // 保留项标记 resolved
+      poolAdmin.mark('sources', keep, { resolved: true, note: '去重保留（已裁决）' })
+      return { ok: true, kept: keep, removed: remove.length }
     })
   },
 
@@ -707,7 +841,11 @@ function mergeCollected(items) {
   const pool = store.loadPool('sources')
   let addedSources = 0, updatedSources = 0
   const subItems = [], ruleItems = [], sourceItems = []
+  let blockedByBlacklist = 0
   for (const it of items || []) {
+    // 黑名单拦截：命中的候选直接丢弃，不进任何池
+    const u = (it && (it.bookSourceUrl || it.sourceUrl)) || ''
+    if (u && blacklist.isBlacklisted(u)) { blockedByBlacklist++; continue }
     if (it._kind === 'rssSource') { subItems.push(it); continue }
     if (it._kind === 'replaceRule') { ruleItems.push(it); continue }
     sourceItems.push(it)
@@ -755,7 +893,7 @@ function mergeCollected(items) {
     for (const r of ruleItems) { const k = r.name + '|' + r.pattern; if (!seen.has(k)) { cur.push(r); seen.add(k) } }
     store.savePool('rules', cur)
   }
-  return { addedSources, updatedSources, addedSubscriptions: subItems.length, addedRules: ruleItems.length }
+  return { addedSources, updatedSources, addedSubscriptions: subItems.length, addedRules: ruleItems.length, blockedByBlacklist }
 }
 
 // ---------- 服务器 ----------
