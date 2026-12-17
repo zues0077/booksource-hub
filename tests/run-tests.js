@@ -413,6 +413,27 @@ t('normalizeManual：非法值被过滤', () => {
   assert.equal(m.mediaType, undefined); assert.equal(m.audience, undefined)
   assert.deepEqual(m.tags, ['A', 'B'])
 })
+t('unwrapManual：顶层直传 / body.manual / 双重包裹都能拆到真实 manual', () => {
+  const direct = { mediaType: 'comic', tags: ['A'] }
+  assert.deepEqual(category.unwrapManual(direct).manual, direct)
+  assert.deepEqual(category.unwrapManual({ manual: direct }).manual, direct)
+  assert.deepEqual(category.unwrapManual({ manual: { manual: direct } }).manual, direct)
+})
+t('unwrapManual：clear 在顶层/一层/双层都能识别', () => {
+  assert.equal(category.unwrapManual({ clear: true }).clear, true)
+  assert.equal(category.unwrapManual({ manual: { clear: true } }).clear, true)
+  assert.equal(category.unwrapManual({ manual: { manual: { clear: true } } }).clear, true)
+  assert.equal(category.unwrapManual({ manual: { mediaType: 'comic' } }).clear, false)
+})
+t('契约：双重包裹的 manual 经 unwrap+normalize 后字段不丢失', () => {
+  const body = { manual: { manual: { mediaType: 'comic', tags: '成人,BL', facets: { grade: 'adult', female: true, genre: ['腐向BL'] } } } }
+  const m = category.normalizeManual(category.unwrapManual(body).manual)
+  assert.equal(m.mediaType, 'comic')
+  assert.deepEqual(m.tags, ['成人', 'BL'])
+  assert.equal(m.facets.grade, 'adult')
+  assert.equal(m.facets.female, true)
+  assert.deepEqual(m.facets.genre, ['腐向BL'])
+})
 ta('classifier.suggestCategory：规则版可判定漫画/成人', async () => {
   const r = await classifier.suggestCategory({ bookSourceName: '漫画源', bookSourceUrl: 'http://m.com', bookSourceGroup: '漫画' })
   assert.equal(r.mediaType, 'comic')

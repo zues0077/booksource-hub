@@ -94,4 +94,19 @@ function normalizeManual(input) {
   return out
 }
 
-module.exports = { effectiveCategory, inheritManual, normalizeManual }
+/**
+ * 从 /api/pool/category 的 body 中拆出真实 manual 与 clear 意图。
+ * 兼容三种历史调用形状：顶层直传、body.manual、body.manual.manual（双重包裹）。
+ * 返回 { clear:boolean, manual:object }，manual 为最内层对象。
+ */
+function unwrapManual(body) {
+  const b = body || {}
+  let m = b.manual || b
+  while (m && m.manual && typeof m.manual === 'object' && !Array.isArray(m.manual)) {
+    m = m.manual
+  }
+  const clear = !!b.clear || !!(m && m.clear)
+  return { clear, manual: m }
+}
+
+module.exports = { effectiveCategory, inheritManual, normalizeManual, unwrapManual }

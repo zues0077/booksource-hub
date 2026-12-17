@@ -374,8 +374,13 @@
         ` <button id="catApply" class="ghost">采用</button>（来源：${esc(sg._source || 'rule')}）`
       wrap.querySelector('#catApply').onclick = () => {
         if (sg.mediaType) wrap.querySelector('[data-cf="mediaType"]').value = sg.mediaType
-        if (sg.audience) wrap.querySelector('[data-cf="audience"]').value = sg.audience
+        // 建议里的 audience 映射到「内容分类」下拉（adult→成人，female→女频，其余→普通）
+        const cat = (sg.audience === 'adult' || sg.audience === 'liubei') ? 'adult' : (sg.audience === 'female' ? 'female' : 'normal')
+        wrap.querySelector('[data-cf="cat"]').value = cat
         if (sg.tags) wrap.querySelector('[data-cf="tags"]').value = sg.tags.join(',')
+        if (Array.isArray(sg.genre) && sg.genre.length) {
+          wrap.querySelectorAll('[data-cf-genre]').forEach(el => { el.checked = sg.genre.includes(el.dataset.cfGenre) })
+        }
       }
     }
   }
@@ -570,8 +575,9 @@
         <div class="sub" style="margin-top:4px">分类：${esc(e.mediaType || 'text')} / ${esc(e.audience || 'general')}${e.tags && e.tags.length ? ' · ' + esc(e.tags.join(',')) : ''}</div>
       </div>
       ${kind === 'sources' ? `<div class="drawer-section"><h4>人工分类</h4>
-        <div class="field"><label>类型</label><select id="dtMedia">${['text','audio','comic','video','file'].map(v => `<option value="${v}" ${e.mediaType === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
-        <div class="field"><label>受众</label><select id="dtAud">${['general','female','adult','liubei'].map(v => `<option value="${v}" ${e.audience === v ? 'selected' : ''}>${({ general: '普通', female: '女频', adult: '成人', liubei: '刘备' })[v]}</option>`).join('')}</select></div>
+        <div class="field"><label>内容形态</label><select id="dtMedia">${['text','audio','comic','video','file'].map(v => `<option value="${v}" ${((e.facets && e.facets.contentKind) || e.mediaType || 'text') === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
+        <div class="field"><label>内容分类</label><select id="dtCat">${[['normal','普通'],['adult','成人'],['female','女频']].map(([k,l]) => `<option value="${k}" ${((e.grade === 'adult' || (e.facets && e.facets.grade === 'adult')) ? 'adult' : (e.female || (e.facets && e.facets.female)) ? 'female' : 'normal') === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+        <div class="field"><label>题材(可多选)</label><div>${['腐向BL','百合GL','同志Gay','言情BG'].map(g => `<label style="margin-right:10px"><input type="checkbox" data-dt-genre="${g}" ${(((e.facets && e.facets.genre) || e.genre || []).includes(g)) ? 'checked' : ''}> ${g}</label>`).join('')}</div></div>
         <div class="field"><label>标签（逗号分隔）</label><input id="dtTags" value="${esc((e.tags || []).join(','))}"></div>
         <div class="drawer-actions"><button class="ghost" id="dtSaveCat">保存分类</button><button class="ghost" id="dtClearCat">恢复自动分类</button><button class="ghost" id="dtSuggest">AI 建议</button></div>
         <div id="dtCatResult" class="gov-feedback"></div>
@@ -613,13 +619,27 @@
       $('detailOverlay').style.display = 'none'; loadTrash(); loadGovOverview()
     })
     if (kind === 'sources') {
+      // 与「改分类」弹窗同口径：收集新分面 manual，直接传给 setCategory（bridge 会包一层 body.manual）
+      const collectDetail = () => {
+        const cat = $('dtCat').value
+        const genre = Array.from(document.querySelectorAll('[data-dt-genre]:checked')).map(el => el.dataset.dtGenre)
+        return {
+          mediaType: $('dtMedia').value,
+          tags: $('dtTags').value,
+          facets: {
+            contentKind: $('dtMedia').value,
+            grade: cat === 'adult' ? 'adult' : 'general',
+            female: cat === 'female' || genre.length > 0,
+            genre
+          }
+        }
+      }
       $('dtSaveCat').onclick = async () => {
-        const manual = { mediaType: $('dtMedia').value, audience: $('dtAud').value, tags: $('dtTags').value }
-        const r = await api.setCategory(id, { manual })
+        const r = await api.setCategory(id, collectDetail())
         const b = $('dtCatResult'); b.textContent = r.ok ? '已保存人工分类' : ('失败：' + r.error); if (r.ok) refresh()
       }
       $('dtClearCat').onclick = async () => {
-        const r = await api.setCategory(id, { manual: { clear: true } })
+        const r = await api.setCategory(id, { clear: true })
         const b = $('dtCatResult'); b.textContent = r.ok ? '已恢复自动分类' : ('失败：' + r.error); if (r.ok) refresh()
       }
       $('dtSuggest').onclick = async () => {
@@ -629,7 +649,13 @@
         const s = r.suggestion || {}
         b.innerHTML = `建议：${esc(s.mediaType || '-')} / ${esc(s.audience || '-')} / ${esc((s.tags || []).join(','))} <button class="ghost" id="dtApplySug">采用</button>`
         $('dtApplySug').onclick = async () => {
-          const rr = await api.setCategory(id, { manual: { mediaType: s.mediaType, audience: s.audience, tags: s.tags } })
+          const cat = (s.audience === 'adult' || s.audience === 'liubei') ? 'adult' : (s.audience === 'female' ? 'female' : 'normal')
+          const manual = {
+            mediaType: s.mediaType,
+            tags: s.tags,
+            facets: { contentKind: s.mediaType, grade: cat === 'adult' ? 'adult' : 'general', female: cat === 'female' }
+          }
+          const rr = await api.setCategory(id, manual)
           toast(rr.ok ? '已采用建议' : ('失败：' + rr.error)); if (rr.ok) refresh()
         }
       }

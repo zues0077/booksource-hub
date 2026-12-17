@@ -478,9 +478,10 @@ const routes = {
     const body = await readBody(req)
     const id = String(body.id || '').trim()
     if (!id) return { ok: false, error: '缺少 id（bookSourceUrl）' }
-    // clear 可能在顶层，也可能在 manual 里（web-bridge 把 {manual:{clear:true}} 包进 body.manual）
-    const wantClear = !!body.clear || !!(body.manual && body.manual.clear)
-    const manual = category.normalizeManual(body.manual || body)
+    // clear 可能在顶层、manual 里，或历史调用方多包了一层；统一拆到最内层真实 manual
+    const unwrapped = category.unwrapManual(body)
+    const wantClear = unwrapped.clear
+    const manual = category.normalizeManual(unwrapped.manual)
     return withLock('write:all', async () => {
       const pool = store.loadPool('sources')
       const idx = pool.findIndex(s => s.bookSourceUrl === id)
