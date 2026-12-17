@@ -506,7 +506,7 @@
       <div class="gov-track">
         <div class="gov-step"><span class="n">${r.pending || 0}</span><span class="l">待审核</span></div><span class="arrow">→</span>
         <div class="gov-step"><span class="n">${r.approved || 0}</span><span class="l">已放行</span></div><span class="arrow">→</span>
-        <div class="gov-step"><span class="n">${r.published || 0}</span><span class="l">已发布</span></div>
+        <div class="gov-step"><span class="n">${r.published || 0}</span><span class="l">已发布${r.publishedUnknown ? ' <span class="gov-pill fail" title="读取发布计数失败，显示值不可信">未知</span>' : ''}</span></div>
       </div>
       <div class="gov-bypass">
         <span class="gov-pill gray">停用 ${r.disabled || 0}</span>
@@ -961,6 +961,8 @@
       ['collect.workers', '并发数', 'number'],
       ['collect.proxy', '代理地址', 'text', { act: 'proxy', label: '测试代理', hint: '未检测（经代理探真实目标并对比直连）' }],
       ['collect.mirror', '镜像/加速通道(JSON)', 'json', { act: 'mirror', label: '测速', ghost: true, hint: '未测速（对比直连与各通道，校验正文）' }],
+      ['collect.ssrfGuard', '采集SSRF防护(拦截内网目标)', 'bool'],
+      ['collect.ssrfAllowHosts', '内网放行白名单(JSON数组)', 'json'],
       ['collect.githubToken', 'GitHub Token(可选)', 'password', { act: 'token', label: '验证 Token', ghost: true, hint: '未验证' }]
     ]},
     { g: '探寻', items: [

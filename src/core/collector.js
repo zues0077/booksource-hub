@@ -93,6 +93,28 @@ function applyMirror(url, mirror) {
 }
 
 /**
+ * SSRF 可选校验：默认关闭；开启后拦截私网/回环/链路本地，命中白名单则放行。
+ * 返回 null=放行，字符串=拒绝原因。校验对象用 mirror 改写后的实际请求 URL，防止加速通道绕过。
+ */
+async function assertSafeRequestUrl(rawUrl, reqUrl, cfg) {
+  if (!(cfg && cfg.ssrfGuard)) return null // 默认关闭，完全不改变现有采集行为
+  const target = String(reqUrl || rawUrl || '')
+  let host
+  try { host = new URL(target).hostname } catch (e) { return '目标 URL 非法，无法校验' }
+  if (!host) return '目标 URL 无主机名'
+  const norm = x => String(x || '').trim().toLowerCase().replace(/\.$/, '')
+  const allow = (Array.isArray(cfg.ssrfAllowHosts) ? cfg.ssrfAllowHosts : []).map(norm)
+  const h = norm(host)
+  if (allow.includes(h)) return null
+  const resolved = await net.resolveHostIps(host)
+  const bad = (resolved.ips || []).find(ip => net.isPrivateIp(ip) && !allow.includes(norm(ip)))
+  if (!resolved.ok || bad) {
+    return '目标解析到私网/回环(' + (bad || 'DNS 解析失败') + ')，已拒绝；如属合法内网上游请配置 collect.ssrfAllowHosts'
+  }
+  return null
+}
+
+/**
  * 采集单个上游
  * @returns {Promise<{ok, added, updated, failed, items, error, sha256}>}
  */
@@ -129,6 +151,11 @@ async function collectOne(upstream, cfg, state, opts) {
       // 加速通道只改实际请求 URL；去重/限流/cursor 仍用原始 url
       const reqUrl = applyMirror(url, cfg.mirror)
       if (reqUrl !== url) pushLog({ module: '采集', level: 'info', msg: upstream.name + ' 走加速通道: ' + reqUrl.slice(0, 80) })
+      const blockReason = await assertSafeRequestUrl(url, reqUrl, cfg)
+      if (blockReason) {
+        pushLog({ module: '采集', level: 'warn', msg: upstream.name + ' SSRF 拦截：' + blockReason + '（' + reqUrl.slice(0, 80) + '）' })
+        return { ok: false, error: 'SSRF 拦截: ' + blockReason, items: [] }
+      }
       res = await net.fetchWithTimeout(reqUrl, { headers: condHeaders, redirect: 'follow' }, timeoutMs)
     } catch (e) {
       return { ok: false, error: '网络失败: ' + String(e.message).slice(0, 80), items: [] }
@@ -227,4 +254,4 @@ async function collectAll(cfg, upstreams, state, opts) {
   return { results, items: allItems }
 }
 
-module.exports = { collectOne, collectAll, sha256, fetchGiteeContent, decodeGiteeContent, giteeApiUrl, applyMirror }
+module.exports = { collectOne, collectAll, sha256, fetchGiteeContent, decodeGiteeContent, giteeApiUrl, applyMirror, assertSafeRequestUrl }

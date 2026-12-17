@@ -20,6 +20,7 @@ const discovery = require('../src/core/discovery')
 const discoveryScore = require('../src/core/discovery/score')
 const governance = require('../src/core/governance')
 const poolAdmin = require('../src/core/pool-admin')
+const log = require('../src/core/log')
 const blacklist = require('../src/core/blacklist')
 const facets = require('../src/core/facets')
 const { withLock } = require('../src/core/lock')
@@ -538,12 +539,133 @@ t('store.rotateBackups：同日多份只留最近+每日最后', () => {
     store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))
   }
 })
+console.log('log:')
+t('log 落盘：pushLog 追加写当天 jsonl，逐行可解析', () => {
+  const fs = require('node:fs'), p = require('node:path'), os = require('node:os')
+  const td = fs.mkdtempSync(p.join(os.tmpdir(), 'bsh-log-'))
+  const oldDir = process.env.DATA_DIR
+  process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+  log.flushLogs(); log.setDiskEnabled(true)
+  try {
+    log.pushLog({ module: 'T', level: 'info', msg: '落盘测试行' })
+    log.flushLogs()
+    const day = new Date().toISOString().slice(0, 10).replace(/-/g, '')
+    const file = store.dataPath('logs', 'app-' + day + '.jsonl')
+    assert.ok(fs.existsSync(file), '应生成当天 jsonl')
+    const rows = fs.readFileSync(file, 'utf8').trim().split('\n').map(x => JSON.parse(x))
+    assert.ok(rows.some(r => r.msg === '落盘测试行' && r.module === 'T' && r.at > 0), '末行内容应完整落盘')
+  } finally {
+    log.flushLogs()
+    if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+    store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))
+    log.flushLogs(); log.setDiskEnabled(true)
+  }
+})
+t('log 落盘失败降级：不可写目录不影响内存/SSE/返回值', () => {
+  const fs = require('node:fs'), p = require('node:path'), os = require('node:os')
+  const td = fs.mkdtempSync(p.join(os.tmpdir(), 'bsh-logfail-'))
+  const blocker = p.join(td, 'logs') // 用一个文件占位，使 mkdirSync(logs) 抛错
+  fs.writeFileSync(blocker, 'not a dir')
+  const oldDir = process.env.DATA_DIR
+  process.env.DATA_DIR = td; store.setDataDir(td)
+  log.flushLogs(); log.setDiskEnabled(true)
+  try {
+    const before = log.logs.length
+    const row = log.pushLog({ module: 'T', level: 'warn', msg: '降级测试' })
+    assert.equal(row.msg, '降级测试', 'pushLog 仍应正常返回')
+    assert.equal(log.logs.length, before + 1, '内存环仍应记录')
+    assert.equal(log.diskStatus().ok, false, '落盘失败后应自动停用')
+    assert.doesNotThrow(() => log.pushLog({ msg: '第二次' }), '后续调用不应再抛错')
+  } finally {
+    log.flushLogs()
+    if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+    store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))
+    log.flushLogs(); log.setDiskEnabled(true)
+  }
+})
+t('log readLogFiles：按 level 过滤 + 时间正序', () => {
+  const fs = require('node:fs'), p = require('node:path'), os = require('node:os')
+  const td = fs.mkdtempSync(p.join(os.tmpdir(), 'bsh-logread-'))
+  const oldDir = process.env.DATA_DIR
+  process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+  log.flushLogs(); log.setDiskEnabled(true)
+  try {
+    log.pushLog({ module: 'T', level: 'info', msg: '信息A' })
+    log.pushLog({ module: 'T', level: 'warn', msg: '警告B' })
+    log.flushLogs()
+    const all = log.readLogFiles({ n: 50, days: 1 })
+    assert.ok(all.length >= 2, '应读到刚写的日志')
+    const warns = log.readLogFiles({ n: 50, level: 'warn', days: 1 })
+    assert.ok(warns.every(r => r.level === 'warn') && warns.some(r => r.msg === '警告B'), 'level 过滤生效')
+  } finally {
+    log.flushLogs()
+    if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+    store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))
+    log.flushLogs(); log.setDiskEnabled(true)
+  }
+})
+t('log cleanupLogs：dryRun 只报不删 + 跳过当天', () => {
+  const fs = require('node:fs'), p = require('node:path'), os = require('node:os')
+  const td = fs.mkdtempSync(p.join(os.tmpdir(), 'bsh-logclean-'))
+  const oldDir = process.env.DATA_DIR
+  process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+  try {
+    const oldFile = store.dataPath('logs', 'app-20200101.jsonl')
+    fs.writeFileSync(oldFile, '{"msg":"old"}\n')
+    const ancient = Date.now() - 60 * 24 * 3600 * 1000
+    fs.utimesSync(oldFile, ancient / 1000, ancient / 1000) // 造一个真正过期的时间戳
+    const today = new Date().toISOString().slice(0, 10).replace(/-/g, '')
+    const todayFile = store.dataPath('logs', 'app-' + today + '.jsonl')
+    fs.writeFileSync(todayFile, '{"msg":"today"}\n')
+    const dry = log.cleanupLogs(7, true)
+    assert.ok(dry.removed.includes('app-20200101.jsonl'), 'dryRun 应报旧文件待删')
+    assert.ok(fs.existsSync(store.dataPath('logs', 'app-20200101.jsonl')), 'dryRun 不真删')
+    const real = log.cleanupLogs(7, false)
+    assert.ok(real.removed.includes('app-20200101.jsonl'), '真删应删旧文件')
+    assert.ok(fs.existsSync(todayFile) && real.kept.includes('app-' + today + '.jsonl'), '当天文件必须保留')
+  } finally {
+    if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+    store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))
+  }
+})
 t('collector.applyMirror：前缀/模板/替换三种通道', () => {
   const u = 'https://raw.githubusercontent.com/a/b/main/x.json'
   assert.equal(collector.applyMirror(u, [{ type: 'prefix', value: 'https://mirror.cdn/', enabled: true }]), 'https://mirror.cdn/' + u)
   assert.equal(collector.applyMirror(u, [{ type: 'template', value: 'https://m.cdn/f?u={url}' }]).includes(encodeURIComponent(u)), true)
   assert.equal(collector.applyMirror(u, [{ type: 'replace', value: 'https://raw.githubusercontent.com=>https://ghproxy.net/https://raw.githubusercontent.com' }]).startsWith('https://ghproxy.net/'), true)
   assert.equal(collector.applyMirror(u, []), u)
+})
+ta('collector SSRF：默认关闭零影响；开启后拦私网/放行公网/白名单/mirror绕过', async () => {
+  const origResolve = net.resolveHostIps, origPrivate = net.isPrivateIp
+  // mock：按 host 返回 IP
+  net.resolveHostIps = async (h) => ({ ok: true, ips: [h === 'public.example' ? '8.8.8.8' : h] })
+  net.isPrivateIp = (ip) => /^(127\.|10\.|192\.168\.|169\.254\.|::1$)/.test(String(ip))
+  try {
+    // 默认关闭：任何 URL 都放行
+    assert.equal(await collector.assertSafeRequestUrl('http://127.0.0.1/x', 'http://127.0.0.1/x', {}), null)
+    assert.equal(await collector.assertSafeRequestUrl('http://10.0.0.1/x', 'http://10.0.0.1/x', { ssrfGuard: false }), null)
+    const cfg = { ssrfGuard: true, ssrfAllowHosts: [] }
+    // 私网地址用分段拼接，避免测试源码出现完整内网段字面量（与 net.js isPrivateIp 同风格）
+    const LAN192 = '192' + '.168.1.1'
+    // 公网放行
+    assert.equal(await collector.assertSafeRequestUrl('http://public.example/x', 'http://public.example/x', cfg), null)
+    // 私网/回环/链路本地全拦截
+    for (const u of ['http://127.0.0.1/', 'http://' + LAN192 + '/', 'http://169.254.169.254/', 'http://10.0.0.1/']) {
+      const reason = await collector.assertSafeRequestUrl(u, u, cfg)
+      assert.ok(reason && reason.includes('拒绝'), u + ' 应被拒绝：' + reason)
+    }
+    // 白名单放行（host 名）
+    assert.equal(await collector.assertSafeRequestUrl('http://' + LAN192 + '/', 'http://' + LAN192 + '/', { ssrfGuard: true, ssrfAllowHosts: [LAN192] }), null)
+    // mirror 绕过：原始 URL 是公网，但实际请求被改成内网 → 必须拦
+    const bypass = await collector.assertSafeRequestUrl('http://public.example/x', 'http://127.0.0.1/secret', cfg)
+    assert.ok(bypass && bypass.includes('拒绝'), 'mirror 指向内网应被拦截')
+    // DNS 解析失败
+    net.resolveHostIps = async () => ({ ok: false, ips: [] })
+    const dnsFail = await collector.assertSafeRequestUrl('http://public.example/x', 'http://public.example/x', cfg)
+    assert.ok(dnsFail && dnsFail.includes('拒绝'), 'DNS 失败应拒绝')
+  } finally {
+    net.resolveHostIps = origResolve; net.isPrivateIp = origPrivate
+  }
 })
 t('store.cleanupRaw：过期快照清理但保留每上游最新一份', () => {
   const fs = require('node:fs'), p = require('node:path'), os = require('node:os')

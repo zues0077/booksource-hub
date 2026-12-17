@@ -231,10 +231,30 @@ const routes = {
       if (['dead', 'invalid'].includes(h.status) && (h.checkedAt || h.at || 0) && now - (h.checkedAt || h.at) < 24 * 3600 * 1000) failedRecent++
     }
     let published = 0
-    try { const mf = store.readJson(store.dataPath('publish', 'manifest.json'), {}); published = (mf.files && mf.files['sources.json'] && mf.files['sources.json'].count) || 0 } catch (e) {}
+    let publishedUnknown = false
+    let readErr = ''
+    try {
+      const mfPath = store.dataPath('publish', 'manifest.json')
+      const hasFile = fs.existsSync(mfPath)
+      const mf = hasFile ? store.readJson(mfPath, null) : null
+      const count = mf && mf.files && mf.files['sources.json'] && mf.files['sources.json'].count
+      if (hasFile && (typeof count !== 'number' || !Number.isFinite(count))) {
+        publishedUnknown = true
+        readErr = 'manifest 缺少有效 sources.json.count'
+      } else if (typeof count === 'number') {
+        published = count
+      }
+      // 文件不存在视为"尚未发布"，不算错误、不告警
+    } catch (e) {
+      publishedUnknown = true
+      readErr = String((e && e.message) || e).slice(0, 80)
+    }
+    if (publishedUnknown) {
+      log.pushLog({ module: '治理', level: 'warn', msg: '治理总览读取已发布计数失败（' + readErr + '），"已发布"显示为 0 但真实数量未知' })
+    }
     return {
       ok: true,
-      pending, approved, published, disabled, blacklisted,
+      pending, approved, published, publishedUnknown, disabled, blacklisted,
       trashed: Array.isArray(trash) ? trash.length : 0,
       dedupeGroups: dedupe.domainVariants(sources).length,
       failedRecent,
@@ -333,6 +353,7 @@ const routes = {
         keepBackups: Number(body.keepBackups) || cfg.collect.keepBackups || 5,
         rawMaxAgeDays: Number(body.rawMaxAgeDays) || cfg.collect.rawMaxAgeDays || 30
       })
+      report.logs = log.cleanupLogs(Number(body.logMaxAgeDays) || 7, !!body.dryRun)
       return { ok: true, dryRun: !!body.dryRun, report }
     })
   },
@@ -1007,9 +1028,15 @@ const routes = {
     return { ok: true, msg: '配置已保存并重载' }
   },
 
-  'GET /api/logs': async (req, url) => ({
-    ok: true, items: log.listLogs(Number(url.searchParams.get('n') || 200), url.searchParams.get('level') || '')
-  })
+  'GET /api/logs': async (req, url) => {
+    const n = Number(url.searchParams.get('n') || 200)
+    const level = url.searchParams.get('level') || ''
+    // disk=1 读磁盘历史（按天 jsonl）；默认仍读内存环形缓冲，兼容现有前端
+    if (url.searchParams.get('disk') === '1') {
+      return { ok: true, source: 'disk', disk: log.diskStatus(), items: log.readLogFiles({ n, level, days: Number(url.searchParams.get('days') || 1) }) }
+    }
+    return { ok: true, source: 'memory', disk: log.diskStatus(), items: log.listLogs(n, level) }
+  }
 }
 
 /** 读取上游：config 默认（只读基线） + data/upstreams.json 覆盖层（按 id 合并，data 优先） */
