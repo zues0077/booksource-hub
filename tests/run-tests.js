@@ -57,6 +57,34 @@ t('订阅源不误当书源', () => {
 t('书源必须有 searchUrl 或 exploreUrl', () => {
   assert.equal(parser.normalizeBookSource({ bookSourceUrl: 'https://a.com' }), null)
 })
+t('采集归一：成人源自动进刘备（audience=liubei + group 含🚬刘备 + 保留原组）', () => {
+  const s = parser.normalizeBookSource({
+    bookSourceUrl: 'https://adult.example.com', bookSourceName: '福利站',
+    bookSourceGroup: '🔞 福利,🎨漫画', searchUrl: 'https://adult.example.com/s?q={{key}}'
+  })
+  assert.ok(s)
+  assert.equal(s._meta.audience, 'liubei')
+  assert.ok(s.bookSourceGroup.split(',').includes('🚬刘备'))
+  assert.ok(s.bookSourceGroup.includes('福利'))
+  assert.ok(s.bookSourceGroup.includes('漫画'))
+  assert.ok(s._meta.tags.includes('成人'))
+  assert.ok(s._meta.tags.includes('刘备'))
+})
+t('采集归一：group 已含刘备不重复追加', () => {
+  const s = parser.normalizeBookSource({
+    bookSourceUrl: 'https://a.example.com', bookSourceName: 'X',
+    bookSourceGroup: '🚬刘备,成人', searchUrl: 'https://a.example.com/s?q={{key}}'
+  })
+  assert.equal((s.bookSourceGroup.match(/刘备/g) || []).length, 1)
+})
+t('采集归一：name/url 命中成人关键词但 group 为空也归刘备', () => {
+  const s = parser.normalizeBookSource({
+    bookSourceUrl: 'https://r18.example.com', bookSourceName: 'R18 源',
+    bookSourceGroup: '未分组', searchUrl: 'https://r18.example.com/s?q={{key}}'
+  })
+  assert.equal(s._meta.audience, 'liubei')
+  assert.ok(s.bookSourceGroup.includes('🚬刘备'))
+})
 
 console.log('dedupe:')
 t('主键去重', () => {
@@ -331,21 +359,24 @@ t('有声源归一（type=1）', () => {
 t('非法类型拒绝', () => {
   assert.equal(parser.normalizeBookSource({ bookSourceUrl: 'https://x.com', bookSourceType: 9, searchUrl: '/s' }), null)
 })
-t('分组去 emoji + 归一化标签', () => {
+t('分组去 emoji + 归一化标签（成人并入刘备）', () => {
   const c = parser.classifyGroups('🎨漫画, 漫画书源, 🔞成人书源')
   assert.ok(c.tags.includes('漫画'))
   assert.ok(c.tags.includes('成人'))
-  assert.equal(c.audience, 'adult')
+  assert.ok(c.tags.includes('刘备'))
+  assert.equal(c.audience, 'liubei')
 })
 t('女频受众识别', () => {
   const c = parser.classifyGroups('🍊女频,优质')
   assert.equal(c.audience, 'female')
   assert.ok(c.tags.includes('女频'))
 })
-t('classifySource 返回完整分类', () => {
+t('classifySource 返回完整分类（成人→liubei+刘备）', () => {
   const c = parser.classifySource({ bookSourceType: 2, bookSourceGroup: '成人书源' })
   assert.equal(c.mediaType, 'comic')
-  assert.equal(c.audience, 'adult')
+  assert.equal(c.audience, 'liubei')
+  assert.ok(c.tags.includes('刘备'))
+  assert.ok(c.bookSourceGroup.includes('🚬刘备'))
   assert.equal(c.targetApp, 'legado3')
   assert.equal(c.rawFormat, 'legado-json')
 })
@@ -364,6 +395,16 @@ t('inheritManual：重采继承人工分类', () => {
   assert.equal(fresh._meta.manual.mediaType, 'comic')
   assert.equal(fresh._meta.mediaType, 'text')
 })
+t('normalizeManual：合法 liubei 受众被接受', () => {
+  const m = category.normalizeManual({ audience: 'liubei', mediaType: 'comic', tags: ['刘备'] })
+  assert.equal(m.audience, 'liubei')
+  assert.equal(m.mediaType, 'comic')
+  assert.deepEqual(m.tags, ['刘备'])
+})
+t('effectiveCategory：manual.audience=liubei 覆盖自动 adult', () => {
+  const s = { _meta: { audience: 'adult', manual: { audience: 'liubei' } } }
+  assert.equal(category.effectiveCategory(s).audience, 'liubei')
+})
 t('normalizeManual：非法值被过滤', () => {
   const m = category.normalizeManual({ mediaType: 'hack', audience: 'xxx', tags: ['A', '', 'B'] })
   assert.equal(m.mediaType, undefined); assert.equal(m.audience, undefined)
@@ -373,7 +414,8 @@ ta('classifier.suggestCategory：规则版可判定漫画/成人', async () => {
   const r = await classifier.suggestCategory({ bookSourceName: '漫画源', bookSourceUrl: 'http://m.com', bookSourceGroup: '漫画' })
   assert.equal(r.mediaType, 'comic')
   const a = await classifier.suggestCategory({ bookSourceName: '成人内容', bookSourceUrl: 'http://a.com', bookSourceGroup: '成人' })
-  assert.equal(a.audience, 'adult')
+  assert.equal(a.audience, 'liubei')
+  assert.ok(a.tags.includes('刘备'))
 })
 
 console.log('梯队1 · 采集器框架:')
@@ -402,13 +444,16 @@ t('publisher：按类型与受众产出分类订阅文件', () => {
   try {
     const mk = (url, type, aud) => ({ bookSourceUrl: url, bookSourceName: 'x', bookSourceGroup: 'g', bookSourceType: type, searchUrl: 's',
       _meta: { health: { status: 'ok' }, mediaType: ({ 0: 'text', 2: 'comic' })[type] || 'text', audience: aud || 'general', tags: [] } })
-    store.savePool('sources', [mk('http://a.com', 0, 'general'), mk('http://b.com', 2, 'general'), mk('http://c.com', 0, 'adult')])
+    store.savePool('sources', [mk('http://a.com', 0, 'general'), mk('http://b.com', 2, 'general'), mk('http://c.com', 0, 'adult'), mk('http://liubei.com', 0, 'liubei')])
     store.savePool('subscriptions', []); store.savePool('rules', [])
     const m = publisher.publishAll()
     assert.ok(m.subscribe['sources-comic.json'], '应有漫画订阅')
     assert.ok(m.subscribe['sources-adult.json'], '应有成人订阅')
+    assert.ok(m.subscribe['sources-liubei.json'], '应有刘备订阅')
+    assert.equal(m.subscribe['sources-liubei.json'].label, '刘备书源')
     assert.equal(m.files['sources-comic.json'].count, 1)
     assert.equal(m.files['sources-adult.json'].count, 1)
+    assert.equal(m.files['sources-liubei.json'].count, 1)
   } finally {
     if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
     store.setDataDir(process.env.DATA_DIR || require('node:path').join(__dirname, '..', 'data'))

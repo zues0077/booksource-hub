@@ -19,8 +19,8 @@ function ruleSuggest(source) {
   if (/manga|manhua|漫画|漫畫|comic/.test(text)) suggestions.mediaType = 'comic'
   else if (/ting shu|听书|有声|audio|mp3|tts/.test(text)) suggestions.mediaType = 'audio'
   else if (/video|影视|视频/.test(text)) suggestions.mediaType = 'video'
-  // 受众
-  if (/成人|18\+|r18|nsfw|福利|porn|adult/.test(text)) suggestions.audience = 'adult'
+  // 受众：成人统一并入「刘备」分组（liubei）；建议 tags 带成人/刘备，供 UI 采用
+  if (/成人|18\+|r18|nsfw|福利|porn|adult|涩漫|色漫/.test(text)) suggestions.audience = 'liubei'
   else if (/女频|女頻|言情|female/.test(text)) suggestions.audience = 'female'
   else suggestions.audience = 'general'
   // 标签
@@ -28,6 +28,7 @@ function ruleSuggest(source) {
   if (/漫画|comic/.test(text)) tags.push('漫画')
   if (/有声|听书|audio/.test(text)) tags.push('有声')
   if (/免费|free/.test(text)) tags.push('免费')
+  if (/成人|18\+|r18|nsfw|福利|porn|adult|涩漫|色漫/.test(text)) { if (!tags.includes('成人')) tags.push('成人'); if (!tags.includes('刘备')) tags.push('刘备') }
   suggestions.tags = tags
   suggestions._source = 'rule'
   return suggestions

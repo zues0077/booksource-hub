@@ -12,6 +12,7 @@
 
   const MEDIA = { text: '文本', audio: '有声', comic: '漫画', video: '视频', file: '文件' }
   const MEDIA_BADGE = { text: 'gray', audio: 'brand', comic: 'brand', video: 'brand', file: 'gray' }
+  const AUD_LABEL = { adult: '成人', female: '女频', liubei: '刘备', general: '普通' }
   const STATUS_MAP = {
     ok: ['正常', 'ok'], weak: ['迟缓', 'warn'], blocked: ['受限', 'warn'],
     pending: ['未测', 'gray'], dead: ['失效', 'fail'], invalid: ['无效', 'fail'],
@@ -75,7 +76,7 @@
     const media = r.byMedia || {}, aud = r.byAudience || {}, tags = r.byTag || {}
     const parts = []
     parts.push('类型：' + Object.entries(media).map(([k, v]) => `${MEDIA[k] || k} ${v}`).join(' · '))
-    parts.push('受众：' + Object.entries(aud).map(([k, v]) => `${({ adult: '成人', female: '女频', general: '普通' }[k] || k)} ${v}`).join(' · '))
+    parts.push('受众：' + Object.entries(aud).map(([k, v]) => `${({ adult: '成人', female: '女频', liubei: '刘备', general: '普通' }[k] || k)} ${v}`).join(' · '))
     const tagTop = Object.entries(tags).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, v]) => `${k} ${v}`).join(' · ')
     parts.push('常见标签：' + (tagTop || '无'))
     $('ovDist').innerHTML = parts.map(p => `<div style="margin:6px 0">${esc(p)}</div>`).join('')
@@ -142,14 +143,14 @@
       $('srcTypeTabs').querySelectorAll('.tab').forEach(el => el.onclick = () => {
         src.srcType = el.dataset.type; src.srcOffset = 0; loadSources()
       })
-      const tags = [['', '全部分类'], ['adult', '成人'], ['female', '女频']]
+      const tags = [['', '全部分类'], ['adult', '成人'], ['liubei', '刘备'], ['female', '女频']]
       const noise = /^[\d\s\-._年月]+$/
       Object.entries(st.byTag || {}).filter(([k]) => !noise.test(k) && k.length <= 12)
         .sort((a, b) => b[1] - a[1]).slice(0, 10).forEach(([k, v]) => tags.push([k, `${k}(${v})`]))
       $('srcTagTabs').innerHTML = tags.map(([k, l]) => `<span class="tab ${src.srcAudience === k ? 'active' : ''}" data-a="${k}">${l}</span>`).join('')
       $('srcTagTabs').querySelectorAll('.tab').forEach(el => el.onclick = () => {
         const a = el.dataset.a
-        if (a === 'adult' || a === 'female') { src.srcAudience = (src.srcAudience === a ? '' : a); src.srcTag = '' }
+        if (a === 'adult' || a === 'female' || a === 'liubei') { src.srcAudience = (src.srcAudience === a ? '' : a); src.srcTag = '' }
         else { src.srcTag = (src.srcTag === a ? '' : a); src.srcAudience = '' }
         src.srcOffset = 0; loadSources()
       })
@@ -159,12 +160,14 @@
     const rows = (r.items || []).map(s => {
       const mt = s._effective || s._meta || {}
       const media = mt.mediaType || 'text'
+      const audience = mt.audience || 'general'
+      const audBadge = audience !== 'general' ? `<span class="badge brand">${esc(AUD_LABEL[audience] || audience)}</span> ` : ''
       const tags = (mt.tags || []).map(t => `<span class="badge gray">${esc(t)}</span>`).join('')
       const st = (mt.health || (s._meta && s._meta.health) || {}).status || 'pending'
       const lat = ((s._meta && s._meta.health) || {}).latencyMs || 0
       const manual = mt.manual ? '<span class="badge" style="background:#6a5">已改</span>' : ''
       return `<tr><td><div class="name">${esc(s.bookSourceName || '')}</div><div class="url">${esc(s.bookSourceUrl || '')}</div></td>
-        <td><span class="badge ${MEDIA_BADGE[media] || 'gray'}">${MEDIA[media] || media}</span> ${manual}</td>
+        <td><span class="badge ${MEDIA_BADGE[media] || 'gray'}">${MEDIA[media] || media}</span> ${audBadge}${manual}</td>
         <td>${tags || '<span class="sub">-</span>'}</td>
         <td>${statusBadge(st)}</td><td class="sub">${lat ? lat + 'ms' : '-'}</td><td class="sub">${esc((s._meta && s._meta.source) || '')}</td>
         <td><button class="ghost" data-src-cat="${esc(s.bookSourceUrl || '')}">改分类</button> ${govButtons('sources', s.bookSourceUrl || '', !!(s.enabled === false || (s._meta && s._meta.manual && s._meta.manual.disabled)))}</td></tr>`
@@ -220,7 +223,7 @@
     wrap.className = 'card'
     wrap.style.cssText = 'position:fixed;top:80px;left:50%;transform:translateX(-50%);z-index:99;width:520px;background:var(--card,#fff)'
     const mediaOpts = [['text','文本'],['audio','有声'],['comic','漫画'],['video','视频'],['file','文件']]
-    const audOpts = [['general','普通'],['female','女频'],['adult','成人']]
+    const audOpts = [['general','普通'],['female','女频'],['adult','成人'],['liubei','刘备']]
     wrap.innerHTML = `<h3>改分类</h3><div class="sub" style="margin-bottom:8px">${esc(s.bookSourceName || id)}</div>
       <div class="field"><label>媒体类型</label><select data-cf="mediaType">${mediaOpts.map(([k,l]) => `<option value="${k}" ${eff.mediaType === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
       <div class="field"><label>受众</label><select data-cf="audience">${audOpts.map(([k,l]) => `<option value="${k}" ${eff.audience === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
@@ -451,7 +454,7 @@
       </div>
       ${kind === 'sources' ? `<div class="drawer-section"><h4>人工分类</h4>
         <div class="field"><label>类型</label><select id="dtMedia">${['text','audio','comic','video','file'].map(v => `<option value="${v}" ${e.mediaType === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
-        <div class="field"><label>受众</label><select id="dtAud">${['general','female','adult'].map(v => `<option value="${v}" ${e.audience === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
+        <div class="field"><label>受众</label><select id="dtAud">${['general','female','adult','liubei'].map(v => `<option value="${v}" ${e.audience === v ? 'selected' : ''}>${({ general: '普通', female: '女频', adult: '成人', liubei: '刘备' })[v]}</option>`).join('')}</select></div>
         <div class="field"><label>标签（逗号分隔）</label><input id="dtTags" value="${esc((e.tags || []).join(','))}"></div>
         <div class="drawer-actions"><button class="ghost" id="dtSaveCat">保存分类</button><button class="ghost" id="dtClearCat">恢复自动分类</button><button class="ghost" id="dtSuggest">AI 建议</button></div>
         <div id="dtCatResult" class="gov-feedback"></div>

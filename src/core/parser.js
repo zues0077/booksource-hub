@@ -16,8 +16,21 @@ const MEDIA_LABEL = { text: '文本', audio: '有声', comic: '漫画/图片', f
 /**
  * 从 bookSourceGroup 原始自由文本（逗号分隔、含 emoji/噪声）提取归一化标签。
  * 社区实证：🎨漫画 / 漫画 / 漫画 书源 指同一类；成人/女性靠关键词识别。
- * 返回 { tags: [...], audience: 'adult'|'female'|'general' }
+ * 产品定案：成人源统一并入「刘备」分组——自动分类时 audience=liubei，
+ * group 自动追加 🚬刘备 标签（emoji 归一时保留原 group 文本，不动其它标签）。
+ * 返回 { tags: [...], audience: 'liubei'|'female'|'general' }
  */
+const LIUBEI_GROUP = '🚬刘备'
+/** 成人证据关键词（group / name / url / 规则文本里命中即视为成人源） */
+const ADULT_RE = /成人|18\+|r18|nsfw|福利|porn|adult|涩漫|色漫/
+
+/** 给分组字符串追加 🚬刘备（去重、保留原样内容）；已含「刘备」字样则不重复加 */
+function withLiubeiGroup(groupText) {
+  const s = String(groupText || '').trim()
+  if (/刘备/.test(s)) return s
+  return s ? s + ',' + LIUBEI_GROUP : LIUBEI_GROUP
+}
+
 function classifyGroups(groupText) {
   const raw = String(groupText || '')
     .split(/[,，、\s]+/)
@@ -32,9 +45,10 @@ function classifyGroups(groupText) {
     else if (/有声|听书|聽書|audio|音频|音頻|朗读|朗讀|tts/.test(low)) add('有声')
     else if (/视频|視頻|video|影视|影視/.test(low)) add('视频')
     else if (/女频|女頻|女性|female|言情/.test(low)) { add('女频'); audience = 'female' }
-    else if (/成人|18\+|r18|nsfw|福利/.test(low)) { add('成人'); audience = 'adult' }
+    else if (/成人|18\+|r18|nsfw|福利/.test(low)) { add('成人'); audience = 'liubei' }
     else add(g) // 其它分组原样保留为标签
   }
+  if (audience === 'liubei') add('刘备')
   return { tags, audience }
 }
 
@@ -44,11 +58,20 @@ function classifySource(source) {
   const mediaType = MEDIA_TYPE[t] || 'text'
   const grp = (source && source.bookSourceGroup) || ''
   const { tags, audience } = classifyGroups(grp)
+  // 成人证据也可以来自 name/url/规则（部分源 group 为空或只写漫画），
+  // 统一归一为「刘备」分类，并补 🚬刘备 标签。
+  const evidence = [source && source.bookSourceName, source && source.bookSourceUrl,
+    source && source.searchUrl, source && source.exploreUrl,
+    source && source.ruleSearch && JSON.stringify(source.ruleSearch)
+  ].filter(Boolean).join(' ').toLowerCase()
+  const isAdult = audience === 'liubei' || ADULT_RE.test(evidence)
+  const outTags = isAdult && !tags.includes('刘备') ? tags.concat('刘备') : tags
   return {
     mediaType,
     mediaLabel: MEDIA_LABEL[mediaType] || mediaType,
-    tags,
-    audience,
+    tags: outTags,
+    audience: isAdult ? 'liubei' : audience,
+    bookSourceGroup: isAdult ? withLiubeiGroup(grp) : grp,
     targetApp: (source && source._meta && source._meta.targetApp) || 'legado3',
     rawFormat: (source && source._meta && source._meta.rawFormat) || 'legado-json'
   }
@@ -153,14 +176,23 @@ function normalizeBookSource(raw, upstreamId = '') {
   if (!(out.bookSourceType in MEDIA_TYPE)) return null
   if (!out.searchUrl && !out.exploreUrl) return null
 
+  // 成人源自动并入「刘备」：group 追加 🚬刘备（保留原内容/emoji），audience=liubei。
+  // 判据：group 归一类为 liubei，或 name/url/规则命中成人关键词。
+  const cls0 = classifyGroups(out.bookSourceGroup)
+  const evidence = [out.bookSourceName, out.bookSourceUrl, out.searchUrl, out.exploreUrl,
+    out.ruleSearch && JSON.stringify(out.ruleSearch)
+  ].filter(Boolean).join(' ').toLowerCase()
+  const isAdult = cls0.audience === 'liubei' || ADULT_RE.test(evidence)
+  if (isAdult) out.bookSourceGroup = withLiubeiGroup(out.bookSourceGroup)
   const cls = classifyGroups(out.bookSourceGroup)
+  if (isAdult && !cls.tags.includes('刘备')) cls.tags.push('刘备')
   out._meta = {
     source: upstreamId,
     fetchedAt: Date.now(),
     sha256: ruleFingerprint(raw),
     mediaType: MEDIA_TYPE[out.bookSourceType],
     tags: cls.tags,
-    audience: cls.audience,
+    audience: isAdult ? 'liubei' : cls.audience,
     targetApp: 'legado3',
     rawFormat: 'legado-json',
     health: { status: 'pending', checkedAt: 0, latencyMs: 0, detail: '', revision: ruleFingerprint(raw) }
@@ -220,5 +252,5 @@ function normalizeReplaceRule(raw) {
 module.exports = {
   parseSourceList, normalizeSourceUrl, ruleFingerprint,
   normalizeBookSource, normalizeRssSource, normalizeReplaceRule,
-  classifySource, classifyGroups, MEDIA_TYPE, MEDIA_LABEL
+  classifySource, classifyGroups, MEDIA_TYPE, MEDIA_LABEL, LIUBEI_GROUP, withLiubeiGroup
 }

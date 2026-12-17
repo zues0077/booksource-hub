@@ -41,7 +41,7 @@ function normalizeManual(input) {
   const m = input || {}
   const out = {}
   const VALID_MEDIA = ['text', 'audio', 'comic', 'video', 'file']
-  const VALID_AUD = ['general', 'female', 'adult']
+  const VALID_AUD = ['general', 'female', 'adult', 'liubei']
   if (VALID_MEDIA.includes(m.mediaType)) out.mediaType = m.mediaType
   if (m.audience && VALID_AUD.includes(m.audience)) out.audience = m.audience
   if (Array.isArray(m.tags)) out.tags = m.tags.map(t => String(t).trim()).filter(Boolean).slice(0, 20)

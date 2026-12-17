@@ -243,7 +243,7 @@ const routes = {
     const q = (url.searchParams.get('q') || '').toLowerCase()
     const type = (url.searchParams.get('type') || '').toLowerCase()      // mediaType: text/audio/comic/video/file
     const tag = (url.searchParams.get('tag') || '').toLowerCase()
-    const audience = (url.searchParams.get('audience') || '').toLowerCase() // adult/female/general
+    const audience = (url.searchParams.get('audience') || '').toLowerCase() // adult/female/liubei/general
     const status = (url.searchParams.get('status') || '').toLowerCase()
     let arr = store.loadPool(kind)
     if (q) arr = arr.filter(s => (s.bookSourceName || s.sourceName || '').toLowerCase().includes(q) || (s.bookSourceUrl || s.sourceUrl || '').toLowerCase().includes(q))

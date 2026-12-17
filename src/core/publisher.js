@@ -167,13 +167,13 @@ function publishAll() {
   const catByUrl = new Map()
   for (const s of sourcePool) catByUrl.set(s.bookSourceUrl, category.effectiveCategory(s))
   const MEDIA = ['text', 'audio', 'comic', 'video', 'file']
-  const AUDS = ['adult', 'female']
+  const AUDS = ['adult', 'female', 'liubei']
   for (const src of allSources) {
     const cls = catByUrl.get(src.bookSourceUrl) || { mediaType: 'text', audience: 'general', tags: [] }
     // 媒体类型订阅：sources-{media}.json
     const mf = `sources-${cls.mediaType}.json`
     ;(files[mf] = files[mf] || []).push(src)
-    // 受众订阅：sources-adult.json / sources-female.json（general 进全量即可，不单列）
+    // 受众订阅：sources-adult.json / sources-female.json / sources-liubei.json（general 进全量即可，不单列）
     if (AUDS.includes(cls.audience)) {
       const af = `sources-${cls.audience}.json`
       ;(files[af] = files[af] || []).push(src)
@@ -195,7 +195,7 @@ function publishAll() {
     fileMeta[name] = { sha256: sha(text), size: Buffer.byteLength(text), count: data.length }
   }
   const MEDIA_LABEL = { text: '文本', audio: '有声', comic: '漫画', video: '视频', file: '文件' }
-  const AUD_LABEL = { adult: '成人', female: '女频' }
+  const AUD_LABEL = { adult: '成人', female: '女频', liubei: '刘备' }
   const subscribe = {
     'sources.json': { label: '全部书源', kind: 'sources', url: 'sources.json' },
     'rss.json': { label: '全部订阅', kind: 'rss', url: 'rss.json' },
