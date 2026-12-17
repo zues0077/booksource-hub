@@ -170,10 +170,14 @@
         <td>${statusBadge(st)}</td><td class="sub">${lat ? lat + 'ms' : '-'}</td><td class="sub">${esc((s._meta && s._meta.source) || '')}</td>
         <td><button class="ghost" data-src-cat="${esc(s.bookSourceUrl || '')}">改分类</button> ${govButtons('sources', s.bookSourceUrl || '', !!(s.enabled === false || (s._meta && s._meta.manual && s._meta.manual.disabled)))}</td></tr>`
     }).join('')
-    $('srcBody').innerHTML = rows || '<tr><td colspan="7" class="empty">暂无数据（可先在总览点「立即采集」）</td></tr>'
+    // 组合筛选无结果时给明确提示，避免误以为筛选坏了
+    const emptyHint = (src.contentKind || src.category || src.genre || src.surface || src.site || src.status || src.q)
+      ? '当前筛选组合无结果（例如文本源里没有成人内容，可试试漫画/有声/视频，或把条件改回「全部」）。'
+      : '暂无数据（可先在总览点「立即采集」）'
+    $('srcBody').innerHTML = rows || `<tr><td colspan="7" class="empty">${esc(emptyHint)}</td></tr>`
     $('srcBody').querySelectorAll('[data-src-cat]').forEach(el => el.onclick = () => editSourceCategory(el.dataset.srcCat, r.items))
     bindGovButtons($('srcBody'), r.items, loadSources)
-    $('srcCount').textContent = `共 ${r.total} 条，当前 ${(r.items || []).length} 条`
+    $('srcCount').textContent = r.total === 0 ? `共 0 条，当前 0 条（该组合无结果）` : `共 ${r.total} 条，当前 ${(r.items || []).length} 条`
     const totalPages = Math.ceil(r.total / srcState.limit) || 1
     const cur = Math.floor(src.srcOffset / srcState.limit) + 1
     $('srcPager').innerHTML = `<button class="ghost" id="srcPrev" ${src.srcOffset <= 0 ? 'disabled' : ''}>上一页</button>
