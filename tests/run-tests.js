@@ -464,6 +464,20 @@ t('publisher：按类型与受众产出分类订阅文件', () => {
     store.setDataDir(process.env.DATA_DIR || require('node:path').join(__dirname, '..', 'data'))
   }
 })
+t('exportRules：静态替换规则 uncheckable 应发布，invalid 排除', () => {
+  const rules = [
+    { sourceUrl: 'r1', ruleName: '全角转半角', _meta: { ruleHealth: { status: 'uncheckable' } } },
+    { sourceUrl: 'r2', ruleName: '无health', _meta: {} },
+    { sourceUrl: 'r3', ruleName: '已失效', _meta: { ruleHealth: { status: 'invalid' } } },
+    { sourceUrl: 'r4', ruleName: '停用', enabled: false, _meta: {} }
+  ]
+  const out = publisher.exportRules(rules)
+  const urls = out.map(r => r.sourceUrl)
+  assert.ok(urls.includes('r1'), 'uncheckable 规则应发布')
+  assert.ok(urls.includes('r2'), '无 health 规则应发布')
+  assert.ok(!urls.includes('r3'), 'invalid 规则不发布')
+  assert.ok(!urls.includes('r4'), '停用规则不发布')
+})
 t('store.rotateBackups：同日多份只留最近+每日最后', () => {
   const fs = require('node:fs'), p = require('node:path'), os = require('node:os')
   const td = fs.mkdtempSync(p.join(os.tmpdir(), 'bsh-bk-'))

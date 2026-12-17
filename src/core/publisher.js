@@ -134,9 +134,11 @@ function exportRss(pool, ledger, dirty) {
 function exportRules(pool) {
   return pool
     .filter(r => {
-      if (governance.isExcludedFromPublish(r)) return false
-      const st = (r._meta && r._meta.ruleHealth && r._meta.ruleHealth.status) || 'ok'
-      return st === 'ok' || st === 'weak'
+      if (governance.isExcludedFromPublish(r)) return false // 停用/拉黑/顶层 enabled:false 不发布
+      // 替换规则是静态文本，不需要测活：uncheckable/pending/无 health 都应发布。
+      // 只有明确判定失效(invalid/dead)的才排除——旧逻辑只发 ok/weak，导致静态规则永远发不出去。
+      const st = (r._meta && r._meta.ruleHealth && r._meta.ruleHealth.status) || ''
+      return st !== 'invalid' && st !== 'dead'
     })
     .map(r => {
       const out = {}
