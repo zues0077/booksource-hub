@@ -435,6 +435,46 @@ t('collector.applyMirror：前缀/模板/替换三种通道', () => {
   assert.equal(collector.applyMirror(u, [{ type: 'replace', value: 'https://raw.githubusercontent.com=>https://ghproxy.net/https://raw.githubusercontent.com' }]).startsWith('https://ghproxy.net/'), true)
   assert.equal(collector.applyMirror(u, []), u)
 })
+t('store.cleanupRaw：过期快照清理但保留每上游最新一份', () => {
+  const fs = require('node:fs'), p = require('node:path'), os = require('node:os')
+  const td = fs.mkdtempSync(p.join(os.tmpdir(), 'bsh-raw-'))
+  const oldDir = process.env.DATA_DIR
+  process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+  try {
+    const up = store.dataPath('raw', 'up1'); fs.mkdirSync(up, { recursive: true })
+    // 造 3 份：2 份很旧 + 1 份最新
+    const old1 = p.join(up, 'snapshot-1000.json'), old2 = p.join(up, 'snapshot-2000.json'), latest = p.join(up, 'snapshot-9999.json')
+    for (const f of [old1, old2, latest]) fs.writeFileSync(f, '[]')
+    const ancient = Date.now() - 60 * 24 * 3600 * 1000
+    fs.utimesSync(old1, ancient / 1000, ancient / 1000); fs.utimesSync(old2, ancient / 1000, ancient / 1000)
+    const r = store.cleanupRaw(30, false)
+    assert.ok(r.removed.length >= 2, '应删除 2 份过期快照')
+    assert.ok(fs.existsSync(latest), '最新一份必须保留')
+    const rep = store.cleanupData({ dryRun: true })
+    assert.ok(rep.raw && Array.isArray(rep.raw.removed), 'cleanupData 应返回 raw 清理报告')
+  } finally {
+    if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+    store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))
+  }
+})
+ta('discovery.runById：返回值带候选详情供前端显示评分', async () => {
+  const fs = require('node:fs'), p = require('node:path'), os = require('node:os')
+  const td = fs.mkdtempSync(p.join(os.tmpdir(), 'bsh-probe-'))
+  const oldDir = process.env.DATA_DIR
+  process.env.DATA_DIR = td; store.setDataDir(td)
+  try {
+    const disc = require('../src/core/discovery')
+    disc.register({ id: 'probe-stub', label: '桩', tier: 1, enabledByDefault: false,
+      async discover() { return [{ target: 'http://probe.com', score: 88, evidence: '测试证据', accept: true }] } })
+    const r = await disc.runById('probe-stub', {}, { maxCandidates: 5 })
+    assert.ok(Array.isArray(r.candidates) && r.candidates.length === 1, '应返回 candidates 数组')
+    assert.equal(r.candidates[0].score, 88)
+    assert.equal(r.candidates[0].evidence, '测试证据')
+  } finally {
+    if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+    store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))
+  }
+})
 
 // 统一执行异步断言
 ;(async () => {

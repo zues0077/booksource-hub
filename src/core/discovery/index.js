@@ -63,7 +63,7 @@ async function runById(id, ctx, opts) {
     const cands = await a.discover(ctx || {}, opts || {})
     const list = Array.isArray(cands) ? cands.slice(0, Number((opts && opts.maxCandidates) || 50)) : []
     const saved = addCandidates(list, id)
-    return { ok: true, provider: id, found: list.length, ...saved }
+    return { ok: true, provider: id, found: list.length, candidates: list, ...saved }
   } catch (e) {
     return { ok: false, provider: id, error: String(e && e.message || e).slice(0, 200) }
   }

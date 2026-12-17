@@ -436,10 +436,10 @@
     const box = $('discProbeResult'); box.textContent = '探测中…'
     const r = await api.discoverProbe(url)
     if (!r.ok) { box.textContent = '探测失败：' + r.error; return }
-    const c = r.candidate || {}
+    const c = (r.candidates && r.candidates[0]) || {}
     box.innerHTML = `评分 <b>${c.score != null ? c.score : '-'}</b>　判定：${c.accept ? '像书源 ✓' : '不像书源 ✗'}` +
       (c.evidence ? `<br>${esc(String(c.evidence).slice(0, 200))}` : '') +
-      (r.added ? '<br>已加入候选池' : '')
+      (r.found != null ? `<br>找到 ${r.found} 条，新增 ${r.added || 0} / 更新 ${r.updated || 0}` : '')
     loadCandidates()
   }
 
@@ -526,8 +526,10 @@
       const r = await api.cleanupData({ dryRun })
       if (!r.ok) { box.textContent = '失败：' + r.error; return }
       const rep = r.report.backups || { removed: [], kept: [] }
-      box.innerHTML = (dryRun ? '【预览】' : '') + `可清理 ${(rep.removed || []).length} 个旧备份，保留 ${(rep.kept || []).length} 个` +
-        ((rep.removed || []).length ? '<br>' + esc(rep.removed.slice(0, 5).join(', ')) + ((rep.removed.length > 5) ? ' …' : '') : '')
+      const raw = r.report.raw || { removed: [], kept: 0 }
+      box.innerHTML = (dryRun ? '【预览】' : '') + `旧备份：清理 ${(rep.removed || []).length} 个 / 保留 ${(rep.kept || []).length} 个；原始快照：清理 ${(raw.removed || []).length} 个 / 保留 ${raw.kept || 0} 个` +
+        ((rep.removed || []).length ? '<br>备份：' + esc(rep.removed.slice(0, 3).join(', ')) + ((rep.removed.length > 3) ? ' …' : '') : '') +
+        ((raw.removed || []).length ? '<br>快照：' + esc(raw.removed.slice(0, 3).join(', ')) + ((raw.removed.length > 3) ? ' …' : '') : '')
       if (!dryRun) toast('清理完成')
     }
     $('btnPreviewClean').onclick = () => doClean(true)

@@ -9,6 +9,7 @@
     "proxy": "",
     "githubToken": "",
     "rawMaxBytes": 20971520,
+    "rawMaxAgeDays": 30,
     "keepBackups": 5,
     "mirror": []
   },

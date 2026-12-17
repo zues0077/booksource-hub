@@ -99,10 +99,41 @@ function rotateBackups(keep = 5, dryRun = false) {
   return report
 }
 
+/**
+ * 清理 raw 原始快照：删除超过 maxAgeDays 的旧快照，但每个上游目录保留最新一份。
+ * @returns {removed:[], kept:number}
+ */
+function cleanupRaw(maxAgeDays = 30, dryRun = false) {
+  const rawDir = dataPath('raw')
+  const report = { removed: [], kept: 0 }
+  if (!fs.existsSync(rawDir)) return report
+  const cutoff = Date.now() - (Math.max(1, Number(maxAgeDays) || 30)) * 24 * 3600 * 1000
+  for (const name of fs.readdirSync(rawDir)) {
+    const dir = path.join(rawDir, name)
+    let stat
+    try { stat = fs.statSync(dir) } catch (e) { continue }
+    if (!stat.isDirectory()) continue
+    const files = fs.readdirSync(dir).filter(f => /^snapshot-.*\.json$/.test(f)).sort()
+    for (let i = 0; i < files.length; i++) {
+      const fp = path.join(dir, files[i])
+      let st
+      try { st = fs.statSync(fp) } catch (e) { continue }
+      // 最新一份始终保留；其余超过 cutoff 的删除
+      const isLatest = i === files.length - 1
+      if (!isLatest && st.mtimeMs < cutoff) {
+        if (!dryRun) { try { fs.unlinkSync(fp) } catch (e) {} }
+        report.removed.push(path.join('raw', name, files[i]))
+      } else report.kept++
+    }
+  }
+  return report
+}
+
 /** 手动清理备份/原始快照，dryRun 预览 */
 function cleanupData(opts = {}) {
-  const report = { backups: { removed: [], kept: [] }, raw: [] }
+  const report = { backups: { removed: [], kept: [] }, raw: { removed: [], kept: 0 } }
   if (opts.backups !== false) report.backups = rotateBackups(opts.keepBackups || 5, !!opts.dryRun)
+  if (opts.raw !== false) report.raw = cleanupRaw(opts.rawMaxAgeDays || 30, !!opts.dryRun)
   return report
 }
 
@@ -129,6 +160,6 @@ function loadedTodayIds() {
 
 module.exports = {
   setDataDir, dataPath, ensureDirs, atomicWriteJson, readJson,
-  loadPool, savePool, loadState, saveState, backupPool, rotateBackups, cleanupData,
+  loadPool, savePool, loadState, saveState, backupPool, rotateBackups, cleanupRaw, cleanupData,
   appendHealthEvidence, loadedTodayIds
 }

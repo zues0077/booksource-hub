@@ -226,7 +226,11 @@ const routes = {
   'POST /api/maintenance/cleanup': async (req) => {
     const body = await readBody(req)
     return withLock('write:all', async () => {
-      const report = store.cleanupData({ dryRun: !!body.dryRun, keepBackups: Number(body.keepBackups) || cfg.collect.keepBackups || 5 })
+      const report = store.cleanupData({
+        dryRun: !!body.dryRun,
+        keepBackups: Number(body.keepBackups) || cfg.collect.keepBackups || 5,
+        rawMaxAgeDays: Number(body.rawMaxAgeDays) || cfg.collect.rawMaxAgeDays || 30
+      })
       return { ok: true, dryRun: !!body.dryRun, report }
     })
   },
