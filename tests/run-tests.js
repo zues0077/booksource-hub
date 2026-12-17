@@ -233,5 +233,45 @@ t('无健康记录默认视为 ok 发布', () => {
   assert.equal(out.length, 1)
 })
 
+console.log('分类/类型（管理台）:')
+t('类型映射 0~4 → text/audio/comic/file/video', () => {
+  assert.equal(parser.MEDIA_TYPE[0], 'text')
+  assert.equal(parser.MEDIA_TYPE[1], 'audio')
+  assert.equal(parser.MEDIA_TYPE[2], 'comic')
+  assert.equal(parser.MEDIA_TYPE[3], 'file')
+  assert.equal(parser.MEDIA_TYPE[4], 'video')
+})
+t('放开非文本源归一（漫画 type=2）', () => {
+  const s = parser.normalizeBookSource({ bookSourceUrl: 'https://m.com', bookSourceName: '漫画站', bookSourceType: 2, bookSourceGroup: '漫画', searchUrl: '/s?q={{key}}' })
+  assert.ok(s)
+  assert.equal(s._meta.mediaType, 'comic')
+})
+t('有声源归一（type=1）', () => {
+  const s = parser.normalizeBookSource({ bookSourceUrl: 'https://a.com', bookSourceName: '听书', bookSourceType: 1, bookSourceGroup: '有声', searchUrl: '/s?q={{key}}' })
+  assert.ok(s)
+  assert.equal(s._meta.mediaType, 'audio')
+})
+t('非法类型拒绝', () => {
+  assert.equal(parser.normalizeBookSource({ bookSourceUrl: 'https://x.com', bookSourceType: 9, searchUrl: '/s' }), null)
+})
+t('分组去 emoji + 归一化标签', () => {
+  const c = parser.classifyGroups('🎨漫画, 漫画书源, 🔞成人书源')
+  assert.ok(c.tags.includes('漫画'))
+  assert.ok(c.tags.includes('成人'))
+  assert.equal(c.audience, 'adult')
+})
+t('女频受众识别', () => {
+  const c = parser.classifyGroups('🍊女频,优质')
+  assert.equal(c.audience, 'female')
+  assert.ok(c.tags.includes('女频'))
+})
+t('classifySource 返回完整分类', () => {
+  const c = parser.classifySource({ bookSourceType: 2, bookSourceGroup: '成人书源' })
+  assert.equal(c.mediaType, 'comic')
+  assert.equal(c.audience, 'adult')
+  assert.equal(c.targetApp, 'legado3')
+  assert.equal(c.rawFormat, 'legado-json')
+})
+
 console.log(`\n结果: ${pass} 通过 / ${fail} 失败`)
 process.exit(fail ? 1 : 0)

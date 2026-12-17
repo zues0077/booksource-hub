@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>书源中心 · booksource-hub</title>
+  <link rel="stylesheet" href="/web/styles.css">
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="brand">书源中心<small>booksource-hub</small></div>
+    <div class="nav-item active" data-view="overview">📊 总览</div>
+    <div class="nav-item" data-view="sources">📚 书源</div>
+    <div class="nav-item" data-view="subscriptions">🔖 订阅源</div>
+    <div class="nav-item" data-view="rules">🧹 规则</div>
+    <div class="nav-item" data-view="publish">🚀 发布</div>
+    <div class="nav-item" data-view="settings">⚙️ 设置</div>
+    <div class="nav-item" data-view="logs">📝 日志</div>
+    <div class="side-foot">
+      <div class="chip"><span class="dot" id="connDot"></span><span id="connText">连接中…</span></div>
+      <div class="chip" style="cursor:pointer" id="themeBtn">🌙 切换主题</div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- 总览 -->
+    <section class="view active" id="view-overview">
+      <div class="page-head"><div><h1>总览</h1><div class="sub">采集 → 测活 → 发布，一站式管理</div></div></div>
+      <div class="stats" id="ovStats"></div>
+      <div class="card">
+        <div class="page-head" style="margin-bottom:12px"><div><h3 style="margin:0">快捷操作</h3></div></div>
+        <div class="toolbar">
+          <button id="btnCollect">立即采集</button>
+          <button id="btnCheck" class="ghost">测活书源</button>
+          <button id="btnPublish" class="ghost">重新发布</button>
+          <button id="btnRefresh" class="ghost">刷新统计</button>
+        </div>
+        <div class="sub" id="actionResult" style="color:var(--muted);margin-top:8px"></div>
+      </div>
+      <div class="card">
+        <h3>分类分布</h3>
+        <div id="ovDist" class="sub">加载中…</div>
+      </div>
+    </section>
+
+    <!-- 书源 -->
+    <section class="view" id="view-sources">
+      <div class="page-head"><div><h1>书源</h1><div class="sub">按类型与分组标签分类</div></div></div>
+      <div class="card">
+        <div class="tabs" id="srcTypeTabs"></div>
+        <div class="tabs" id="srcTagTabs"></div>
+        <div class="toolbar">
+          <input type="search" id="srcSearch" placeholder="搜索名称或 URL…">
+          <select id="srcStatus"><option value="">全部状态</option><option value="ok">正常</option><option value="weak">迟缓</option><option value="pending">未测</option><option value="dead">失效</option><option value="invalid">无效</option></select>
+          <button id="srcCheck" class="ghost">测活当前页</button>
+          <span class="sub" id="srcCount"></span>
+        </div>
+        <table><thead><tr><th>名称</th><th>类型</th><th>分组标签</th><th>状态</th><th>延迟</th><th>来源</th></tr></thead><tbody id="srcBody"></tbody></table>
+        <div class="pager" id="srcPager"></div>
+      </div>
+    </section>
+
+    <!-- 订阅源 -->
+    <section class="view" id="view-subscriptions">
+      <div class="page-head"><div><h1>订阅源</h1><div class="sub">RssSource 订阅</div></div></div>
+      <div class="card">
+        <div class="toolbar">
+          <input type="search" id="subSearch" placeholder="搜索订阅名称或 URL…">
+          <button id="subCheck" class="ghost">测活当前页</button>
+          <span class="sub" id="subCount"></span>
+        </div>
+        <table><thead><tr><th>名称</th><th>URL</th><th>分组</th><th>状态</th></tr></thead><tbody id="subBody"></tbody></table>
+        <div class="pager" id="subPager"></div>
+      </div>
+    </section>
+
+    <!-- 规则 -->
+    <section class="view" id="view-rules">
+      <div class="page-head"><div><h1>替换规则</h1><div class="sub">净化 / 排版规则</div></div></div>
+      <div class="card">
+        <div class="toolbar">
+          <input type="search" id="ruleSearch" placeholder="搜索规则名…">
+          <button id="ruleCheck" class="ghost">检测当前页</button>
+          <span class="sub" id="ruleCount"></span>
+        </div>
+        <table><thead><tr><th>名称</th><th>分组</th><th>正则</th><th>作用域</th><th>状态</th></tr></thead><tbody id="ruleBody"></tbody></table>
+        <div class="pager" id="rulePager"></div>
+      </div>
+    </section>
+
+    <!-- 发布 -->
+    <section class="view" id="view-publish">
+      <div class="page-head"><div><h1>发布</h1><div class="sub">生成供手机 Legado APP 订阅的稳定 URL</div></div></div>
+      <div class="card">
+        <button id="pubBtn">生成发布产物</button>
+        <div id="pubResult" class="sub" style="margin-top:14px">尚未发布。</div>
+      </div>
+    </section>
+
+    <!-- 设置 -->
+    <section class="view" id="view-settings">
+      <div class="page-head"><div><h1>设置</h1><div class="sub">修改后点保存，热重载生效</div></div>
+        <button id="saveCfg">保存设置</button></div>
+      <div class="settings-grid" id="cfgGrid"><div class="card">加载中…</div></div>
+    </section>
+
+    <!-- 日志 -->
+    <section class="view" id="view-logs">
+      <div class="page-head"><div><h1>日志</h1><div class="sub">实时运行日志（SSE）</div></div></div>
+      <div class="card">
+        <div class="toolbar">
+          <select id="logLevel"><option value="">全部级别</option><option value="info">info</option><option value="warn">warn</option><option value="error">error</option></select>
+          <button id="logReload" class="ghost">加载历史</button>
+          <label class="sub"><input type="checkbox" id="logLive" checked> 实时</label>
+        </div>
+        <div class="logs" id="logBox"></div>
+      </div>
+    </section>
+  </main>
+</div>
+<div class="toast" id="toast"></div>
+<script src="/web/web-bridge.js"></script>
+<script src="/web/app.js"></script>
+</body>
+</html>

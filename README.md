@@ -33,13 +33,27 @@ docker compose up -d
 curl http://<NAS_IP>:8736/api/health
 ```
 
+## 可视化管理台
+
+浏览器打开 `http://<NAS_IP>:8736/` 进入管理台（零依赖纯前端，无需构建）：
+- 总览：统计卡、快捷操作（采集/测活/发布）、分类分布。
+- 书源：按类型（文本/有声/漫画/视频/文件）与标签（成人/女频/其它分组标签）分类筛选，搜索/状态过滤/分页，状态徽章。
+- 订阅源 / 规则：列表、搜索、测活。
+- 发布：一键生成订阅 URL。
+- 设置：采集/测活/调度/推送/鉴权可视化配置，保存即热重载。
+- 日志：SSE 实时日志。支持深浅主题。
+
+> 书源类型对齐 legado 官方 `bookSourceType` 0文本/1音频/2图片(漫画)/3文件/4视频；成人/女性等由 `bookSourceGroup` 分组关键词归一为标签（audience=adult/female/general），类型与标签正交。数据模型已预留 `targetApp`/`rawFormat` 字段，为后续接入其它 app 的源铺路（本期不做各格式解析）。
+
 ## API
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/health` | 健康检查 |
-| GET | `/api/stats` | 池子统计、各健康状态计数 |
-| GET | `/api/pool?kind=sources&q=&limit=&offset=` | 查书源池 |
+| GET | `/api/stats` | 池子统计、状态/类型/受众/标签计数 |
+| GET | `/api/pool?kind=sources&q=&type=&tag=&audience=&status=&limit=&offset=` | 查池子（书源支持分类过滤） |
+| GET | `/api/config` | 读取当前配置（敏感项打码） |
+| POST | `/api/config` | 保存配置补丁并热重载 |
 | POST | `/api/collect` | 手动采集（可 `{ "upstreamId": "tickmao" }` 指定单个） |
 | POST | `/api/check` | 手动测活书源（可 `{ "limit": 20 }` 或 `{ "id": "https://..." }` 限定范围） |
 | POST | `/api/check/rss` | 测活订阅源（可 `{ "id" , "limit" }`） |

@@ -60,6 +60,28 @@
       "note": "43 个上游聚合去重后的精选；仓库自述每周更新，jsdelivr@main 有12h缓存"
     },
     {
+      "id": "co1dn1ght-manhua",
+      "name": "Co1dN1ght 漫画源",
+      "type": "jsdelivr",
+      "url": "https://cdn.jsdelivr.net/gh/Co1dN1ght/yuedu-shuyuan@main/manhua.json",
+      "kind": "bookSource",
+      "enabled": true,
+      "intervalHours": 168,
+      "headers": {},
+      "note": "漫画/图片源(bookSourceType=2)，实测文件约5MB；验证按类型分类。含 emoji/成人分组，测试标签归一"
+    },
+    {
+      "id": "co1dn1ght-tingshu",
+      "name": "Co1dN1ght 有声/听书源",
+      "type": "jsdelivr",
+      "url": "https://cdn.jsdelivr.net/gh/Co1dN1ght/yuedu-shuyuan@main/tingshu.json",
+      "kind": "bookSource",
+      "enabled": true,
+      "intervalHours": 168,
+      "headers": {},
+      "note": "有声/听书源(bookSourceType=1)；文件与type字段混合，验证双维度分类"
+    },
+    {
       "id": "co1dn1ght-rss",
       "name": "Co1dN1ght RSS 订阅源",
       "type": "jsdelivr",

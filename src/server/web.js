@@ -17,12 +17,20 @@ const rssChecker = require('../core/rssChecker')
 const ruleChecker = require('../core/ruleChecker')
 const publisher = require('../core/publisher')
 const scheduler = require('../core/scheduler')
+const parser = require('../core/parser')
 
 const PORT = Number(process.env.PORT || 8736)
 const PUBLIC_PORT = Number(process.env.PUBLIC_PORT || 0)
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', '..', 'data')
 const CONFIG_DIR = path.join(__dirname, '..', '..', 'config')
+const WEB_DIR = path.join(__dirname, '..', 'web')
 const MAX_BODY = 16 * 1024 * 1024
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8', '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.png': 'image/png', '.woff2': 'font/woff2'
+}
 
 store.setDataDir(DATA_DIR)
 store.ensureDirs()
@@ -92,19 +100,42 @@ const routes = {
   'GET /api/stats': async () => {
     const sources = store.loadPool('sources')
     const subs = store.loadPool('subscriptions')
+    const rules = store.loadPool('rules')
     const byStatus = {}
+    const byMedia = {}
+    const byAudience = {}
+    const byTag = {}
     for (const s of sources) {
       const st = (s._meta && s._meta.health && s._meta.health.status) || 'pending'
       byStatus[st] = (byStatus[st] || 0) + 1
+      const cls = parser.classifySource(s)
+      byMedia[cls.mediaType] = (byMedia[cls.mediaType] || 0) + 1
+      byAudience[cls.audience] = (byAudience[cls.audience] || 0) + 1
+      for (const t of cls.tags) byTag[t] = (byTag[t] || 0) + 1
     }
-    return { ok: true, sources: sources.length, subscriptions: subs.length, byStatus }
+    return { ok: true, sources: sources.length, subscriptions: subs.length, rules: rules.length, byStatus, byMedia, byAudience, byTag }
   },
 
   'GET /api/pool': async (req, url) => {
     const kind = url.searchParams.get('kind') || 'sources'
     const q = (url.searchParams.get('q') || '').toLowerCase()
+    const type = (url.searchParams.get('type') || '').toLowerCase()      // mediaType: text/audio/comic/video/file
+    const tag = (url.searchParams.get('tag') || '').toLowerCase()
+    const audience = (url.searchParams.get('audience') || '').toLowerCase() // adult/female/general
+    const status = (url.searchParams.get('status') || '').toLowerCase()
     let arr = store.loadPool(kind)
     if (q) arr = arr.filter(s => (s.bookSourceName || s.sourceName || '').toLowerCase().includes(q) || (s.bookSourceUrl || s.sourceUrl || '').toLowerCase().includes(q))
+    if (kind === 'sources' && (type || tag || audience || status)) {
+      arr = arr.filter(s => {
+        const cls = parser.classifySource(s)
+        const st = (s._meta && s._meta.health && s._meta.health.status) || 'pending'
+        if (type && cls.mediaType !== type) return false
+        if (audience && cls.audience !== audience) return false
+        if (tag && !cls.tags.some(t => t.toLowerCase() === tag)) return false
+        if (status && st !== status) return false
+        return true
+      })
+    }
     const limit = Math.min(500, Number(url.searchParams.get('limit') || 100))
     const offset = Number(url.searchParams.get('offset') || 0)
     return { ok: true, total: arr.length, items: arr.slice(offset, offset + limit) }
@@ -204,6 +235,35 @@ const routes = {
     return { ok: true, msg: '配置已重载', port: cfg.server.port }
   },
 
+  // 返回合并后的当前配置（敏感项打码），供设置页回填
+  'GET /api/config': async () => {
+    const masked = JSON.parse(JSON.stringify(cfg))
+    const mask = o => {
+      if (!o || typeof o !== 'object') return
+      for (const k of Object.keys(o)) {
+        if (/password|token|secret/i.test(k)) { if (o[k]) o[k] = '********'; continue }
+        if (typeof o[k] === 'object') mask(o[k])
+      }
+    }
+    delete masked._proxy
+    mask(masked)
+    return { ok: true, config: masked }
+  },
+
+  // 接收配置补丁，深合并进用户覆盖层 data/config.json，随后热重载
+  'POST /api/config': async (req) => {
+    const body = await readBody(req)
+    const patch = body && body.config ? body.config : body
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return { ok: false, error: '配置格式错误' }
+    const userFile = store.dataPath('config.json')
+    const user = fs.existsSync(userFile) ? JSON.parse(fs.readFileSync(userFile, 'utf-8')) : {}
+    const merged = deepMerge(user, patch)
+    store.atomicWriteJson(userFile, merged)
+    cfg = loadConfig()
+    log.pushLog({ module: '设置', level: 'info', msg: '配置已保存并重载' })
+    return { ok: true, msg: '配置已保存并重载' }
+  },
+
   'GET /api/logs': async (req, url) => ({
     ok: true, items: log.listLogs(Number(url.searchParams.get('n') || 200), url.searchParams.get('level') || '')
   })
@@ -262,6 +322,24 @@ const server = http.createServer(async (req, res) => {
     } catch (e) {
       log.pushLog({ module: 'API', level: 'error', msg: key + ' → ' + String(e.message).slice(0, 120) })
       return send(res, 500, { ok: false, error: String(e.message).slice(0, 200) })
+    }
+  }
+
+  // 静态管理台：GET / 或 /web/* → src/web/ 下的文件（目录穿越防护 + MIME）
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    let rel = null
+    if (url.pathname === '/' || url.pathname === '/index.html') rel = 'index.html'
+    else if (url.pathname.startsWith('/web/')) rel = url.pathname.slice('/web/'.length)
+    if (rel !== null) {
+      const file = path.join(WEB_DIR, rel)
+      if (!file.startsWith(WEB_DIR)) return send(res, 403, { ok: false })
+      if (fs.existsSync(file) && fs.statSync(file).isFile()) {
+        const ext = path.extname(file).toLowerCase()
+        const type = MIME[ext] || 'application/octet-stream'
+        const buf = fs.readFileSync(file)
+        res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-cache', 'Access-Control-Allow-Origin': '*' })
+        return res.end(req.method === 'HEAD' ? undefined : buf)
+      }
     }
   }
 

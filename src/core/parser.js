@@ -6,6 +6,54 @@
 
 const crypto = require('node:crypto')
 
+/**
+ * 书源类型（对齐 legado 官方 BookSourceType.kt：0文本/1音频/2图片(漫画)/3文件/4视频）。
+ * mediaType 用字符串，表达力比数字强，也便于对接其它 app 的格式（香色用 text/audio/comic/video）。
+ */
+const MEDIA_TYPE = { 0: 'text', 1: 'audio', 2: 'comic', 3: 'file', 4: 'video' }
+const MEDIA_LABEL = { text: '文本', audio: '有声', comic: '漫画/图片', file: '文件', video: '视频' }
+
+/**
+ * 从 bookSourceGroup 原始自由文本（逗号分隔、含 emoji/噪声）提取归一化标签。
+ * 社区实证：🎨漫画 / 漫画 / 漫画 书源 指同一类；成人/女性靠关键词识别。
+ * 返回 { tags: [...], audience: 'adult'|'female'|'general' }
+ */
+function classifyGroups(groupText) {
+  const raw = String(groupText || '')
+    .split(/[,，、\s]+/)
+    .map(s => s.replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]/gu, '').trim()) // 去 emoji
+    .filter(Boolean)
+  const tags = []
+  const add = t => { if (t && !tags.includes(t)) tags.push(t) }
+  let audience = 'general'
+  for (const g of raw) {
+    const low = g.toLowerCase()
+    if (/漫画|漫畫|comic|图片|圖片|image|图源/.test(low)) add('漫画')
+    else if (/有声|听书|聽書|audio|音频|音頻|朗读|朗讀|tts/.test(low)) add('有声')
+    else if (/视频|視頻|video|影视|影視/.test(low)) add('视频')
+    else if (/女频|女頻|女性|female|言情/.test(low)) { add('女频'); audience = 'female' }
+    else if (/成人|18\+|r18|nsfw|福利/.test(low)) { add('成人'); audience = 'adult' }
+    else add(g) // 其它分组原样保留为标签
+  }
+  return { tags, audience }
+}
+
+/** 统一分类入口：给 UI 与 API 共用。输入是归一后的 source 对象。 */
+function classifySource(source) {
+  const t = Number((source && source.bookSourceType) != null ? source.bookSourceType : 0)
+  const mediaType = MEDIA_TYPE[t] || 'text'
+  const grp = (source && source.bookSourceGroup) || ''
+  const { tags, audience } = classifyGroups(grp)
+  return {
+    mediaType,
+    mediaLabel: MEDIA_LABEL[mediaType] || mediaType,
+    tags,
+    audience,
+    targetApp: (source && source._meta && source._meta.targetApp) || 'legado3',
+    rawFormat: (source && source._meta && source._meta.rawFormat) || 'legado-json'
+  }
+}
+
 /** 取列表：顶层数组 / 常见包装对象 / 单对象 / JSONL */
 function parseSourceList(text, kind = 'bookSource') {
   const raw = String(text || '').replace(/^\uFEFF/, '').trim()
@@ -83,7 +131,7 @@ function normalizeBookSource(raw, upstreamId = '') {
     bookSourceUrl: url,
     bookSourceName: String(raw.bookSourceName || raw.name || '未命名').trim(),
     bookSourceGroup: String(raw.bookSourceGroup || raw.sourceGroup || raw.group || '未分组'),
-    bookSourceType: Number(raw.bookSourceType != null ? raw.bookSourceType : 0),
+    bookSourceType: Number(raw.bookSourceType != null && raw.bookSourceType !== '' ? raw.bookSourceType : 0),
     enabled: raw.enabled !== false && raw.enable !== false,
     searchUrl: raw.searchUrl || '',
     exploreUrl: raw.exploreUrl || '',
@@ -101,14 +149,20 @@ function normalizeBookSource(raw, upstreamId = '') {
     loginCheckJs: raw.loginCheckJs || '',
     lastUpdateTime: Number(raw.lastUpdateTime || 0)
   }
-  // 只收文本源；结构合法需有 searchUrl 或 exploreUrl
-  if (out.bookSourceType !== 0) return null
+  // 只收结构合法的源；类型放开到 0~4（文本/音频/图片/文件/视频），不再只收文本
+  if (!(out.bookSourceType in MEDIA_TYPE)) return null
   if (!out.searchUrl && !out.exploreUrl) return null
 
+  const cls = classifyGroups(out.bookSourceGroup)
   out._meta = {
     source: upstreamId,
     fetchedAt: Date.now(),
     sha256: ruleFingerprint(raw),
+    mediaType: MEDIA_TYPE[out.bookSourceType],
+    tags: cls.tags,
+    audience: cls.audience,
+    targetApp: 'legado3',
+    rawFormat: 'legado-json',
     health: { status: 'pending', checkedAt: 0, latencyMs: 0, detail: '', revision: ruleFingerprint(raw) }
   }
   return out
@@ -165,5 +219,6 @@ function normalizeReplaceRule(raw) {
 
 module.exports = {
   parseSourceList, normalizeSourceUrl, ruleFingerprint,
-  normalizeBookSource, normalizeRssSource, normalizeReplaceRule
+  normalizeBookSource, normalizeRssSource, normalizeReplaceRule,
+  classifySource, classifyGroups, MEDIA_TYPE, MEDIA_LABEL
 }

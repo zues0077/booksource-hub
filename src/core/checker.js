@@ -110,8 +110,8 @@ async function precheck(source, cfg) {
   return { status: '', host, doh, searchJs }
 }
 
-/** 搜索测活主步骤 */
-async function doSearch(source, keyword, cfg) {
+/** 搜索测活主步骤；mediaType 非文本时放宽"书名含关键词"判据（漫画/有声站书名未必含小说关键词） */
+async function doSearch(source, keyword, cfg, mediaType) {
   const req = rule.buildSearchRequest(source, keyword, 1)
   if (req.isJs) return { status: 'unsupported', detail: 'searchUrl 含 JS，需真实引擎' }
   if (!req.url || !/^https?:\/\//.test(req.url)) {
@@ -158,21 +158,33 @@ async function doSearch(source, keyword, cfg) {
 
   const extracted = rule.extractBookList(text, source.ruleSearch)
   if (extracted.unsupported) return { status: 'js_error', detail: '搜索结果规则含 JS/Java' }
-  // 反假活：书名须含关键词（tickmao/feyakit 口径），过滤回显关键词但给别的书
-  const kwNorm = String(keyword || '').slice(0, 4)
-  const matched = extracted.items.filter(x => !kwNorm || !x.name || x.name.includes(kwNorm) || x.intro.includes(keyword))
+  // 反假活：书名须含关键词（tickmao/feyakit 口径），过滤回显关键词但给别的书。
+  // 非文本源（漫画/有声/视频/文件）的书名未必含小说关键词，只要求提取到结果即可，避免误判 weak。
+  const isText = !mediaType || mediaType === 'text'
   if (!extracted.items.length) {
     return { status: 'weak', detail: '搜索成功但未提取到书单（规则可能失配）', latencyMs, evidence: { snippet: page.slice(0, 120) } }
   }
-  if (!matched.length) {
-    return { status: 'weak', detail: '结果书名均不含关键词（疑似回显假活）', latencyMs, evidence: { firstNames: extracted.items.slice(0, 2).map(x => x.name) } }
+  if (isText) {
+    const kwNorm = String(keyword || '').slice(0, 4)
+    const matched = extracted.items.filter(x => !kwNorm || !x.name || x.name.includes(kwNorm) || x.intro.includes(keyword))
+    if (!matched.length) {
+      return { status: 'weak', detail: '结果书名均不含关键词（疑似回显假活）', latencyMs, evidence: { firstNames: extracted.items.slice(0, 2).map(x => x.name) } }
+    }
+    return {
+      status: 'ok',
+      detail: '搜索到 ' + matched.length + ' 条结果',
+      latencyMs,
+      books: matched.slice(0, 3),
+      evidence: { httpStatus: res.status, resultCount: matched.length, firstNames: matched.slice(0, 2).map(x => x.name) }
+    }
   }
+  // 非文本源：轻量校验——提取到结果即算活
   return {
     status: 'ok',
-    detail: '搜索到 ' + matched.length + ' 条结果',
+    detail: `[${mediaType}] 搜索到 ${extracted.items.length} 条结果`,
     latencyMs,
-    books: matched.slice(0, 3),
-    evidence: { httpStatus: res.status, resultCount: matched.length, firstNames: matched.slice(0, 2).map(x => x.name) }
+    books: extracted.items.slice(0, 3),
+    evidence: { httpStatus: res.status, resultCount: extracted.items.length, mediaType }
   }
 }
 
@@ -248,6 +260,8 @@ async function fullChainCheck(source, firstBook, cfg) {
 async function checkOne(source, cfg, kwConfig) {
   const revision = source._meta && source._meta.sha256 ? source._meta.sha256 : ''
   const base = { id: source.bookSourceUrl, name: source.bookSourceName, checkedAt: Date.now(), revision }
+  const mediaType = (source._meta && source._meta.mediaType) || 'text'
+  const isText = mediaType === 'text'
 
   const pre = await precheck(source, cfg)
   if (pre.skip) return Object.assign(base, { status: pre.status, detail: pre.detail, evidence: pre.evidence || null })
@@ -263,13 +277,13 @@ async function checkOne(source, cfg, kwConfig) {
 
   let best = null
   for (const kw of keywords.slice(0, 2)) {
-    const r = await doSearch(source, kw, cfg)
+    const r = await doSearch(source, kw, cfg, mediaType)
     if (!best || STATUS_RANK[r.status] > STATUS_RANK[best.status]) best = r
     if (r.status === 'ok') break
   }
 
-  // 静态列表探测：链通过后用冷门词 zzzzz 再搜一次，命中只标记、不改 ok（抄 lichtcui）
-  if (best.status === 'ok' && cfg.staticListCheck) {
+  // 静态列表探测、全链路只针对文本源（漫画/有声/视频/文件走轻量搜索校验即可）
+  if (isText && best.status === 'ok' && cfg.staticListCheck) {
     const probeKw = ((kwConfig && kwConfig.staticProbe) || ['zzzzz'])[0]
     const probe = await doSearch(source, probeKw, cfg)
     if (probe.status === 'ok') {
@@ -281,8 +295,8 @@ async function checkOne(source, cfg, kwConfig) {
     }
   }
 
-  // 全链路（仅 ok 且 depth=full）
-  if (best.status === 'ok' && String(cfg.depth || '').toLowerCase() === 'full') {
+  // 全链路（仅文本源、ok 且 depth=full）
+  if (isText && best.status === 'ok' && String(cfg.depth || '').toLowerCase() === 'full') {
     const priorEvidence = best.evidence || {}
     const chain = await fullChainCheck(source, best.books && best.books[0], cfg)
     if (STATUS_RANK[chain.status] < STATUS_RANK[best.status]) {
