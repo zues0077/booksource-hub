@@ -795,6 +795,29 @@ t('governance：suspectedVariant 灰区标记读写', () => {
   assert.equal(governance.governance(src).suspectedVariant, null, '清除后应恢复 null')
 })
 
+// ===== 分类做减法：验证空维度与归并依据 =====
+t('facets：文件类源为 0（下拉不应显示文件选项）', () => {
+  const mk = t => ({ bookSourceUrl: 'https://x.com/' + t, bookSourceType: t, searchUrl: 'x' })
+  const sum = facets.summary([mk(0), mk(1), mk(2), mk(4)])
+  assert.equal(sum.byContentKind.file, undefined, '无 file 源时 summary 不应有 file 计数')
+  assert.equal(sum.byContentKind.comic, 1)
+  assert.equal(sum.byContentKind.text, 1)
+})
+
+t('facets：desktop 是独立面（显示层并入 web，数据层保留以便兼容）', () => {
+  const pc = { bookSourceUrl: 'https://pc.example.com', bookSourceName: '电脑版', bookSourceType: 0, searchUrl: 'x' }
+  const f = facets.inferFacets(pc)
+  assert.ok(f.surface.includes('desktop'), '电脑版应判 desktop，前端下拉再并入 web 显示')
+})
+
+t('facets：siteKey 可用于站点筛选', () => {
+  const a = { bookSourceUrl: 'https://www.uaa.com/comic' }
+  assert.equal(facets.siteKey(a), 'uaa.com', 'www 归一到主域')
+  assert.ok('uaa.com'.includes(facets.siteKey(a)), '站点筛选 includes 可命中')
+  const m = { bookSourceUrl: 'https://m.uaa.com/audio' }
+  assert.ok(facets.siteKey(m).includes('uaa.com'), 'm 子域仍含主域名，可用主域搜到')
+})
+
 // 统一执行异步断言
 ;(async () => {
   for (const { name, fn } of asyncTests) {

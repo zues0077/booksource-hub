@@ -37,7 +37,7 @@
   $('themeBtn').textContent = savedTheme === 'dark' ? '☀️ 切换主题' : '🌙 切换主题'
 
   // ---------- 导航（hash 路由） ----------
-  const VIEWS = ['overview', 'sources', 'facets', 'subscriptions', 'rules', 'upstreams', 'discover', 'governance', 'publish', 'settings', 'logs']
+  const VIEWS = ['overview', 'sources', 'subscriptions', 'rules', 'upstreams', 'discover', 'governance', 'publish', 'settings', 'logs']
   function switchView(v) {
     if (!VIEWS.includes(v)) v = 'overview'
     document.querySelectorAll('.nav-item').forEach(n => n.classList.toggle('active', n.dataset.view === v))
@@ -45,8 +45,7 @@
     if (location.hash !== '#' + v) location.hash = v
     // 进入页面时加载数据
     if (v === 'overview') loadOverview()
-    if (v === 'sources') loadSources()
-    if (v === 'facets') loadFacets()
+    if (v === 'sources') loadSourcesView()
     if (v === 'subscriptions') loadSubs()
     if (v === 'rules') loadRules()
     if (v === 'upstreams') loadUpstreamsView()
@@ -118,13 +117,25 @@
   }
 
   // ===== 书源列表 =====
-  const src = { srcOffset: 0, srcType: '', srcAudience: '', q: '', status: '' }
+  const src = { srcOffset: 0, srcType: '', srcAudience: '', q: '', status: '', contentKind: '', surface: '', site: '', viewMode: 'table' }
+  // 两种视图共用的筛选参数（contentKind/surface/site/status/q + 旧 tab 条件）
+  function filterParams() {
+    const p = []
+    if (src.contentKind) p.push('contentKind=' + encodeURIComponent(src.contentKind))
+    if (src.surface) p.push('surface=' + encodeURIComponent(src.surface))
+    if (src.site) p.push('site=' + encodeURIComponent(src.site))
+    if (src.status) p.push('status=' + encodeURIComponent(src.status))
+    return p.join('&')
+  }
   function loadSources() {
     const params = { kind: 'sources', limit: srcState.limit, offset: src.srcOffset }
     if (src.q) params.q = src.q
     if (src.srcType) params.type = src.srcType
     if (src.srcAudience) params.audience = src.srcAudience
     if (src.srcTag) params.tag = src.srcTag
+    if (src.contentKind) params.contentKind = src.contentKind
+    if (src.surface) params.surface = src.surface
+    if (src.site) params.site = src.site
     if (src.status) params.status = src.status
     return api.pool(params).then(r => {
       if (!r.ok) { toast('书源加载失败：' + r.error); return }
@@ -132,11 +143,17 @@
       renderSourceTabs()
     })
   }
+  // 进入书源页：先填动态下拉，再按当前视图模式加载
+  function loadSourcesView() {
+    loadFacetOptions()
+    if (src.viewMode === 'site') loadFacets(); else loadSources()
+  }
   const srcState = { limit: 50 }
   function renderSourceTabs() {
     api.stats().then(st => {
       if (!st.ok) return
-      const types = [['', '全部'], ...Object.keys(MEDIA).map(k => [k, MEDIA[k]])]
+      // 只显示有数据的类型 tab（视频/文件为 0 时隐藏，避免空选项）
+      const types = [['', '全部'], ...Object.keys(MEDIA).filter(k => k === src.srcType || (st.byMedia || {})[k] > 0).map(k => [k, MEDIA[k]])]
       $('srcTypeTabs').innerHTML = types.map(([k, l]) => {
         const n = k ? ((st.byMedia || {})[k] || 0) : st.sources
         return `<span class="tab ${src.srcType === k ? 'active' : ''}" data-type="${k}">${l} ${n}</span>`
@@ -201,16 +218,35 @@
     for (const v of (f.access || [])) b.push(`<span class="badge gray">${esc(v)}</span>`)
     return b.join(' ')
   }
+  // 用 summary 计数动态生成下拉：count=0 的选项不显示（将来有数据自动出现）
+  async function loadFacetOptions() {
+    const r = await api.facetsSummary()
+    if (!r.ok || !r.summary) return
+    const kinds = r.summary.byContentKind || {}
+    const surfaces = r.summary.bySurface || {}
+    const kindSel = $('fcKind'), surfSel = $('fcSurface')
+    if (kindSel) {
+      const opts = [['', '全部内容'], ...Object.keys(FC_KIND).filter(k => kinds[k] > 0).map(k => [k, `${FC_KIND[k]} (${kinds[k]})`])]
+      kindSel.innerHTML = opts.map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('')
+      kindSel.value = src.contentKind
+    }
+    if (surfSel) {
+      // desktop 并入 web 展示（都是普通网页抓取，desktop 仅个位数）
+      const merged = Object.assign({}, surfaces)
+      merged.web = (merged.web || 0) + (merged.desktop || 0)
+      delete merged.desktop
+      const opts = [['', '全部接入方式'], ...Object.keys(FC_SURFACE).filter(k => k !== 'desktop' && merged[k] > 0).map(k => [k, `${FC_SURFACE[k]} (${merged[k]})`])]
+      surfSel.innerHTML = opts.map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('')
+      surfSel.value = src.surface
+    }
+  }
   async function loadFacets() {
     const box = $('fcBody')
     if (!box) return
     box.innerHTML = '加载中…'
-    const params = []
-    if ($('fcKind') && $('fcKind').value) params.push('kind=' + encodeURIComponent($('fcKind').value))
-    if ($('fcApp') && $('fcApp').value) params.push('app=' + encodeURIComponent($('fcApp').value))
-    if ($('fcSurface') && $('fcSurface').value) params.push('surface=' + encodeURIComponent($('fcSurface').value))
-    if ($('fcSite') && $('fcSite').value.trim()) params.push('site=' + encodeURIComponent($('fcSite').value.trim()))
-    const r = await api.facets(params.join('&'))
+    // 站点视图用 contentKind 参数（后端 facets 接口认 contentKind/kind 均可）
+    const params = filterParams().replace(/contentKind=/g, 'kind=')
+    const r = await api.facets(params)
     if (!r.ok) { box.innerHTML = '<div class="gov-empty">加载失败：' + esc(r.error) + '</div>'; return }
     $('fcStat').textContent = `共 ${r.total} 条 / ${r.siteCount} 个站点`
     const groups = r.groups || []
@@ -222,7 +258,25 @@
         <div class="facet-row-url sub">${esc(it.url)}</div></div>`).join('')}
     </div>`).join('') + (groups.length > 80 ? `<div class="sub">…还有 ${groups.length - 80} 个站点</div>` : '')
   }
-  if ($('fcApply')) $('fcApply').onclick = loadFacets
+  // 统一筛选：改条件后重置分页，按当前视图刷新
+  function applyFilter() {
+    src.srcOffset = 0
+    if (src.viewMode === 'site') loadFacets(); else loadSources()
+  }
+  if ($('fcKind')) $('fcKind').onchange = e => { src.contentKind = e.target.value; applyFilter() }
+  if ($('fcSurface')) $('fcSurface').onchange = e => { src.surface = e.target.value; applyFilter() }
+  if ($('fcSite')) $('fcSite').oninput = e => { src.site = e.target.value.trim(); applyFilter() }
+  if ($('fcApply')) $('fcApply').onclick = applyFilter
+  function setViewMode(mode) {
+    src.viewMode = mode
+    $('srcTableView').style.display = mode === 'table' ? '' : 'none'
+    $('srcSiteView').style.display = mode === 'site' ? '' : 'none'
+    $('srcViewTable').classList.toggle('active', mode === 'table')
+    $('srcViewSite').classList.toggle('active', mode === 'site')
+    if (mode === 'site') loadFacets(); else loadSources()
+  }
+  if ($('srcViewTable')) $('srcViewTable').onclick = () => setViewMode('table')
+  if ($('srcViewSite')) $('srcViewSite').onclick = () => setViewMode('site')
 
   // ---- 治理操作按钮（三类通用）----
   function govButtons(kind, id, isDisabled) {
@@ -312,7 +366,7 @@
   // 搜索框/状态筛选（防抖）
   let srcTimer = null
   $('srcSearch').oninput = e => { clearTimeout(srcTimer); srcTimer = setTimeout(() => { src.q = e.target.value.trim(); src.srcOffset = 0; loadSources() }, 300) }
-  $('srcStatus').onchange = e => { src.status = e.target.value; src.srcOffset = 0; loadSources() }
+  $('srcStatus').onchange = e => { src.status = e.target.value; applyFilter() }
   $('srcCheck').onclick = async e => {
     e.target.disabled = true; toast('开始测活当前页（前 20 条）…')
     const r = await api.check({ limit: 20 })
@@ -956,5 +1010,6 @@
   $('logLevel').onchange = loadLogs
 
   // 首次加载当前 hash 视图的数据（前面 switchView 已处理 overview 之外；这里补一次确保 tab 渲染）
+  const initial = (location.hash || '').slice(1) || 'overview'
   if (VIEWS.includes(initial)) switchView(initial)
 })()

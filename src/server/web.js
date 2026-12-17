@@ -249,16 +249,27 @@ const routes = {
     const tag = (url.searchParams.get('tag') || '').toLowerCase()
     const audience = (url.searchParams.get('audience') || '').toLowerCase() // adult/female/liubei/general
     const status = (url.searchParams.get('status') || '').toLowerCase()
+    const contentKind = (url.searchParams.get('contentKind') || '').toLowerCase()
+    const surface = (url.searchParams.get('surface') || '').toLowerCase()
+    const site = (url.searchParams.get('site') || '').toLowerCase()
     let arr = store.loadPool(kind)
     if (q) arr = arr.filter(s => (s.bookSourceName || s.sourceName || '').toLowerCase().includes(q) || (s.bookSourceUrl || s.sourceUrl || '').toLowerCase().includes(q))
-    if (kind === 'sources' && (type || tag || audience || status)) {
+    if (kind === 'sources' && (type || tag || audience || status || contentKind || surface || site)) {
       arr = arr.filter(s => {
         const cls = category.effectiveCategory(s)
+        const f = (s._meta && s._meta.facets) || cls.facets || facets.inferFacets(s)
         const st = (s._meta && s._meta.health && s._meta.health.status) || 'pending'
         if (type && cls.mediaType !== type) return false
         if (audience && cls.audience !== audience) return false
         if (tag && !cls.tags.some(t => t.toLowerCase() === tag)) return false
         if (status && st !== status) return false
+        if (contentKind && f.contentKind !== contentKind) return false
+        if (surface) {
+          const sf = f.surface || []
+          if (surface === 'web') { if (!sf.includes('web') && !sf.includes('desktop')) return false }
+          else if (!sf.includes(surface)) return false
+        }
+        if (site && !facets.siteKey(s).includes(site)) return false
         return true
       })
     }
@@ -681,18 +692,25 @@ const routes = {
   // 分面分类：按站点聚合的同源多源浏览 + 各面统计
   'GET /api/facets': async (req, url) => {
     const pool = store.loadPool('sources')
-    const kind = (url.searchParams.get('kind') || '').toLowerCase()
+    const kind = (url.searchParams.get('kind') || url.searchParams.get('contentKind') || '').toLowerCase()
     const surface = (url.searchParams.get('surface') || '').toLowerCase()
     const site = (url.searchParams.get('site') || '').toLowerCase()
     const app = (url.searchParams.get('app') || '').toLowerCase()
+    const status = (url.searchParams.get('status') || '').toLowerCase()
     let list = pool
     // 一次算好分面，避免每个筛选重复推断
     const facetOf = new Map()
     for (const s of pool) facetOf.set(s.bookSourceUrl, facets.inferFacets(s))
     if (app) list = list.filter(s => (facetOf.get(s.bookSourceUrl) || {}).appFamily === app)
     if (kind) list = list.filter(s => (facetOf.get(s.bookSourceUrl) || {}).contentKind === kind)
-    if (surface) list = list.filter(s => ((facetOf.get(s.bookSourceUrl) || {}).surface || []).includes(surface))
+    if (surface) list = list.filter(s => {
+      const sf = (facetOf.get(s.bookSourceUrl) || {}).surface || []
+      // desktop 并入 web：都是普通网页抓取
+      if (surface === 'web') return sf.includes('web') || sf.includes('desktop')
+      return sf.includes(surface)
+    })
     if (site) list = list.filter(s => facets.siteKey(s).includes(site))
+    if (status) list = list.filter(s => ((s._meta && s._meta.health && s._meta.health.status) || 'pending') === status)
     const groups = facets.groupBySite(list)
     return { ok: true, total: list.length, siteCount: groups.length, groups }
   },
