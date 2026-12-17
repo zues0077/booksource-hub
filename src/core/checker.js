@@ -1,11 +1,14 @@
 'use strict'
 /**
- * 分层测活引擎。核心原则：
+ * 分层测活引擎（调研修订版，对齐社区成熟做法）。核心原则：
  *  1) 低频串行、per-domain 限速、抖动，防风控；
- *  2) 分层状态 ok/weak/blocked/dead/uncheckable，把「测不了」单独分类，绝不误判成 dead；
- *  3) 版本/revision 防旧结果覆盖新规则；
- *  4) 全链路按 depth：search=只搜索，full=搜索→详情→目录≥N章→正文≥M字；
- *  5) 证据（响应摘要、耗时、状态码）落 jsonl，可复核。
+ *  2) 分层状态：ok/weak/blocked/dead/invalid/uncheckable + js_error/needs_interaction/unsupported；
+ *     「测不了」单独分类，绝不误判成 dead；
+ *  3) 静态列表命中只标 static_suspect、不改 ok（抄 lichtcui）；
+ *  4) 网络类瞬时失败不推翻已验证结论，按 1/6/24/72/168h 退避（抄 tickmao）；
+ *  5) DoH 只作 dead 复核佐证，不作为最终状态依据；
+ *  6) 版本/revision 防旧结果覆盖新规则（语义指纹，不随代码改动乱升）；
+ *  7) 证据落 jsonl 可复核。
  */
 
 const net = require('./net')
@@ -14,22 +17,54 @@ const sand = require('../sandbox/sand')
 const store = require('./store')
 const { pushLog } = require('./log')
 
-/** 状态优先级（数值越大越可靠，防旧结果覆盖） */
-const STATUS_RANK = { uncheckable: 0, dead: 1, blocked: 2, weak: 3, ok: 4 }
+/** 状态优先级（数值越大越可靠，用于"轻失败不推翻已验证结论"判断） */
+const STATUS_RANK = {
+  unsupported: 0, js_error: 0, needs_interaction: 0, uncheckable: 0,
+  invalid: 1, dead: 2, blocked: 3, weak: 4, ok: 5
+}
+/** 已验证过的状态（轻失败不推翻这些） */
+const VERIFIED = new Set(['ok', 'weak'])
+/** 网络类失败退避阶梯（小时）——抄 tickmao COOL_DOWN_HOURS */
+const COOL_DOWN_HOURS = [1, 6, 24, 72, 168]
+/** 网络类瞬时失败（"站点面前的天气"，不应直接判死） */
+const TRANSIENT_PATTERN = /abort|timeout|network|ECONN|socket|TLS|certificate|连接|超时/i
 
 function jitter(base, maxMs) {
   return base + (maxMs ? Math.floor(Math.random() * maxMs) : 0)
 }
 
-/** 更新一条源的健康状态（带版本保护：revision 必须等于当前指纹才写） */
+function backoffHours(failCount) {
+  const i = Math.min(Math.max(0, (failCount || 1) - 1), COOL_DOWN_HOURS.length - 1)
+  return COOL_DOWN_HOURS[i]
+}
+
+/**
+ * 更新一条源的健康状态。
+ * - 版本保护：结果 revision 必须等于当前规则指纹，否则丢弃。
+ * - 轻失败保护：瞬时失败（transient）不推翻已验证结论，仅记录 lastFail + 退避。
+ */
 function applyHealth(source, result, cfg) {
   const meta = source._meta || (source._meta = {})
   const cur = meta.health || { status: 'pending', revision: '', checkedAt: 0 }
-  // 版本保护：结果带的 revision 必须等于当前规则指纹；不等于 → 规则已变，旧结果丢弃
   if (result.revision && meta.sha256 && result.revision !== meta.sha256) {
     pushLog({ module: '测活', level: 'warn', msg: (source.bookSourceName || '') + ' 结果版本过期，丢弃' })
     return false
   }
+
+  // 瞬时失败 + 之前已验证过 → 保留原状态，只记失败与退避
+  if (result.transient && VERIFIED.has(cur.status)) {
+    const failCount = (cur.failCount || 0) + 1
+    meta.health = Object.assign({}, cur, {
+      lastFailAt: result.checkedAt || Date.now(),
+      failCount,
+      retryAfterHours: backoffHours(failCount),
+      lastFailDetail: String(result.detail || '').slice(0, 200)
+    })
+    pushLog({ module: '测活', level: 'warn', msg: (source.bookSourceName || '') + ` 瞬时失败，保留 ${cur.status}，${backoffHours(failCount)}h 后重试` })
+    return false
+  }
+
+  // 成功或确定性失败 → 正常写入，清失败计数
   const changed = cur.status !== result.status
   meta.health = {
     status: result.status,
@@ -37,38 +72,50 @@ function applyHealth(source, result, cfg) {
     latencyMs: result.latencyMs || 0,
     detail: String(result.detail || '').slice(0, 300),
     revision: meta.sha256 || result.revision || cur.revision,
-    evidence: result.evidence || null
+    evidence: result.evidence || null,
+    failCount: 0,
+    staticSuspect: !!(result.evidence && result.evidence.staticSuspect)
   }
   return changed
 }
 
-/** 预检：域名是否真死（DoH NXDOMAIN + 多次确认），JS 源标 uncheckable */
+/** 预检：结构有效性 + JS 源细分 + DoH 仅作 dead 复核佐证 */
 async function precheck(source, cfg) {
   const url = source.bookSourceUrl || ''
   const searchUrl = String(source.searchUrl || '')
-  if (rule.isUnsupported(searchUrl) || (source.mainJs && !source.searchUrl)) {
-    return { status: 'uncheckable', detail: '搜索规则含 JS/Java，本引擎无法求值', skip: true }
+  const exploreUrl = String(source.exploreUrl || '')
+  // 结构检查（对齐社区 T1）：搜索与发现全空 → invalid
+  if (!searchUrl && !exploreUrl) {
+    return { status: 'invalid', detail: '搜索与发现规则均为空', skip: true }
+  }
+  // JS 源细分：searchUrl 含 JS 而探索可用 → 可退到发现分支；都没有 → unsupported
+  const searchJs = rule.isUnsupported(searchUrl)
+  const exploreJs = rule.isUnsupported(exploreUrl)
+  if (searchJs && !exploreUrl) {
+    return { status: 'unsupported', detail: '搜索规则含 JS/Java，无可退分支', skip: true }
+  }
+  if (source.loginUrl || /needs?login|登录后阅读|购买本章/i.test(String(source.loginUi || ''))) {
+    return { status: 'needs_interaction', detail: '需登录/交互，本引擎不模拟', skip: true }
   }
   let host
-  try { host = new URL(url.includes('://') ? url : searchUrl.split(/[,{]/)[0]).hostname }
+  try { host = new URL(url.includes('://') ? url : (searchUrl.split(/[,{]/)[0] || exploreUrl.split(/[,{]/)[0])).hostname }
   catch (e) { return { status: 'invalid', detail: 'URL 解析失败', skip: true } }
   if (!host) return { status: 'invalid', detail: '无有效 host', skip: true }
   if (cfg.excludeSources && cfg.excludeSources.some(x => url.includes(x))) {
-    return { status: 'uncheckable', detail: '按配置排除', skip: true }
+    return { status: 'unsupported', detail: '按配置排除', skip: true }
   }
-  const doh = await net.dohLookup(host, 6000)
-  if (doh.ok && doh.nx && (!doh.ips || doh.ips.length === 0)) {
-    return { status: 'dead', detail: 'DNS 权威 NXDOMAIN（域名已注销）', skip: true, evidence: { host, doh } }
-  }
-  return { status: '', host, doh }
+  // DoH 只作佐证：NXDOMAIN 不直接判死，交给搜索阶段用真实请求复核（searchJs 时记录到 evidence）
+  let doh = null
+  try { doh = await net.dohLookup(host, 6000) } catch (e) {}
+  return { status: '', host, doh, searchJs }
 }
 
 /** 搜索测活主步骤 */
 async function doSearch(source, keyword, cfg) {
   const req = rule.buildSearchRequest(source, keyword, 1)
-  if (req.isJs) return { status: 'uncheckable', detail: 'searchUrl 含 JS，需真实引擎' }
+  if (req.isJs) return { status: 'unsupported', detail: 'searchUrl 含 JS，需真实引擎' }
   if (!req.url || !/^https?:\/\//.test(req.url)) {
-    return { status: 'uncheckable', detail: '搜索地址无法解析' }
+    return { status: 'invalid', detail: '搜索地址无法解析' }
   }
 
   // 私网拦截（防 SSRF / DNS rebinding）
@@ -90,12 +137,13 @@ async function doSearch(source, keyword, cfg) {
     res = await net.fetchWithTimeout(req.url, opts, Number(cfg.timeoutMs) || 15000)
   } catch (e) {
     const msg = String(e.message || '')
-    if (/certificate|SSL|TLS|self.signed/i.test(msg)) return { status: 'weak', detail: 'TLS 证书异常（可能自签/过期）', latencyMs: Date.now() - t0 }
-    if (/abort|timeout/i.test(msg)) return { status: 'blocked', detail: '请求超时（可能风控/限速）', latencyMs: Date.now() - t0 }
-    return { status: 'dead', detail: '网络错误: ' + msg.slice(0, 80), latencyMs: Date.now() - t0 }
+    if (/certificate|SSL|TLS|self.signed/i.test(msg)) return { status: 'weak', transient: true, detail: 'TLS 证书异常（可能自签/过期）', latencyMs: Date.now() - t0 }
+    if (/abort|timeout/i.test(msg)) return { status: 'blocked', transient: true, detail: '请求超时（可能风控/限速）', latencyMs: Date.now() - t0 }
+    return { status: 'dead', transient: true, detail: '网络错误: ' + msg.slice(0, 80), latencyMs: Date.now() - t0 }
   }
   const latencyMs = Date.now() - t0
   if (res.status === 403 || res.status === 429) return { status: 'blocked', detail: 'HTTP ' + res.status + '（反爬拦截）', latencyMs, evidence: { httpStatus: res.status } }
+  if (res.status >= 500) return { status: 'blocked', transient: true, detail: 'HTTP ' + res.status + '（服务端错误）', latencyMs, evidence: { httpStatus: res.status } }
   if (res.status !== 200) return { status: 'dead', detail: 'HTTP ' + res.status, latencyMs, evidence: { httpStatus: res.status } }
 
   let text
@@ -109,29 +157,39 @@ async function doSearch(source, keyword, cfg) {
   }
 
   const extracted = rule.extractBookList(text, source.ruleSearch)
-  if (extracted.unsupported) return { status: 'uncheckable', detail: '搜索结果规则含 JS/Java', latencyMs }
+  if (extracted.unsupported) return { status: 'js_error', detail: '搜索结果规则含 JS/Java' }
+  // 反假活：书名须含关键词（tickmao/feyakit 口径），过滤回显关键词但给别的书
+  const kwNorm = String(keyword || '').slice(0, 4)
+  const matched = extracted.items.filter(x => !kwNorm || !x.name || x.name.includes(kwNorm) || x.intro.includes(keyword))
   if (!extracted.items.length) {
     return { status: 'weak', detail: '搜索成功但未提取到书单（规则可能失配）', latencyMs, evidence: { snippet: page.slice(0, 120) } }
   }
+  if (!matched.length) {
+    return { status: 'weak', detail: '结果书名均不含关键词（疑似回显假活）', latencyMs, evidence: { firstNames: extracted.items.slice(0, 2).map(x => x.name) } }
+  }
   return {
     status: 'ok',
-    detail: '搜索到 ' + extracted.items.length + ' 条结果',
+    detail: '搜索到 ' + matched.length + ' 条结果',
     latencyMs,
-    books: extracted.items.slice(0, 3),
-    evidence: { httpStatus: res.status, resultCount: extracted.items.length, firstNames: extracted.items.slice(0, 2).map(x => x.name) }
+    books: matched.slice(0, 3),
+    evidence: { httpStatus: res.status, resultCount: matched.length, firstNames: matched.slice(0, 2).map(x => x.name) }
   }
 }
 
-/** 反假活：冷门词探测 + 静态列表检测（返回 true 表示疑似假活） */
-function detectFakeLive(searchResult, keyword, cfg) {
-  if (!searchResult.books || !searchResult.books.length) return false
-  const names = searchResult.books.map(b => b.name).filter(Boolean)
-  if (!names.length) return false
-  // 冷门词 zzzzz 若仍返回满结果 → 静态列表/通配，判假活
-  if (cfg.staticListCheck && /^z{5,}$/i.test(keyword)) {
-    return searchResult.books.length >= 3
-  }
-  return false
+/**
+ * 静态列表探测（对齐 lichtcui）：用冷门词 zzzzz 再搜一次，
+ * 若结果 URL 集合与首选词 Jaccard≥0.9 → 标 static_suspect，但【不改 ok 状态】。
+ * 返回 {staticSuspect:boolean, overlap:number} 供 evidence 使用。
+ */
+function detectStaticList(primaryBooks, probeBooks, cfg) {
+  if (!cfg.staticListCheck || !primaryBooks || !probeBooks) return { staticSuspect: false, overlap: 0 }
+  const urlsOf = arr => new Set((arr || []).map(b => b.bookUrl).filter(Boolean))
+  const a = urlsOf(primaryBooks), b = urlsOf(probeBooks)
+  if (!a.size || !b.size) return { staticSuspect: false, overlap: 0 }
+  let inter = 0
+  for (const u of a) if (b.has(u)) inter++
+  const overlap = inter / (a.size + b.size - inter)
+  return { staticSuspect: overlap >= 0.9, overlap: Number(overlap.toFixed(3)) }
 }
 
 /** 全链路：对第一本书做 详情→目录→正文 验证 */
@@ -206,18 +264,30 @@ async function checkOne(source, cfg, kwConfig) {
   let best = null
   for (const kw of keywords.slice(0, 2)) {
     const r = await doSearch(source, kw, cfg)
-    // 反假活：冷门词探测
-    if (r.status === 'ok' && cfg.staticListCheck && detectFakeLive(r, kw, cfg)) {
-      r.status = 'weak'; r.detail = '冷门词仍返回满结果，疑似静态列表'
-    }
     if (!best || STATUS_RANK[r.status] > STATUS_RANK[best.status]) best = r
     if (r.status === 'ok') break
   }
 
+  // 静态列表探测：链通过后用冷门词 zzzzz 再搜一次，命中只标记、不改 ok（抄 lichtcui）
+  if (best.status === 'ok' && cfg.staticListCheck) {
+    const probeKw = ((kwConfig && kwConfig.staticProbe) || ['zzzzz'])[0]
+    const probe = await doSearch(source, probeKw, cfg)
+    if (probe.status === 'ok') {
+      const d = detectStaticList(best.books, probe.books, cfg)
+      if (d.staticSuspect) {
+        best.evidence = Object.assign({}, best.evidence, { staticSuspect: true, staticOverlap: d.overlap })
+        pushLog({ module: '测活', level: 'warn', msg: (source.bookSourceName || '') + ` 疑似静态列表(overlap=${d.overlap})，仍判 ok 供复核` })
+      }
+    }
+  }
+
   // 全链路（仅 ok 且 depth=full）
   if (best.status === 'ok' && String(cfg.depth || '').toLowerCase() === 'full') {
+    const priorEvidence = best.evidence || {}
     const chain = await fullChainCheck(source, best.books && best.books[0], cfg)
     if (STATUS_RANK[chain.status] < STATUS_RANK[best.status]) {
+      // 全链路降级时保留静态标记
+      if (priorEvidence.staticSuspect) chain.evidence = Object.assign({}, chain.evidence, { staticSuspect: true, staticOverlap: priorEvidence.staticOverlap })
       best = chain
     } else {
       best.detail += '；' + chain.detail
@@ -259,4 +329,4 @@ async function checkAll(sources, cfg, kwConfig, onResult) {
   return results
 }
 
-module.exports = { checkOne, checkAll, applyHealth, detectFakeLive, precheck, doSearch, fullChainCheck, STATUS_RANK }
+module.exports = { checkOne, checkAll, applyHealth, detectStaticList, backoffHours, precheck, doSearch, fullChainCheck, STATUS_RANK, VERIFIED, COOL_DOWN_HOURS }

@@ -74,6 +74,7 @@ async function collectOne(upstream, cfg, state) {
   const headers = Object.assign({ 'User-Agent': net.UA, Accept: 'application/json,*/*' }, upstream.headers || {})
   const timeoutMs = Number(cfg.timeoutMs) || 15000
   let text
+  let respMeta = null
 
   if (String(upstream.type || '').toLowerCase() === 'gitee') {
     const g = await fetchGiteeContent(upstream, headers, timeoutMs)
@@ -81,13 +82,27 @@ async function collectOne(upstream, cfg, state) {
     text = g.text
   } else {
     await net.rateLimitAcquire(url)
+    // 条件请求：带上次 ETag/Last-Modified，吃 304 省配额（GitHub 官方最佳实践）
+    const prevCur = (state.cursors && state.cursors[upstream.id]) || {}
+    const condHeaders = Object.assign({}, headers)
+    if (prevCur.etag) condHeaders['If-None-Match'] = prevCur.etag
+    if (prevCur.lastModified) condHeaders['If-Modified-Since'] = prevCur.lastModified
     let res
     try {
-      res = await net.fetchWithTimeout(url, { headers, redirect: 'follow' }, timeoutMs)
+      res = await net.fetchWithTimeout(url, { headers: condHeaders, redirect: 'follow' }, timeoutMs)
     } catch (e) {
       return { ok: false, error: '网络失败: ' + String(e.message).slice(0, 80), items: [] }
     }
+    if (res.status === 304) {
+      pushLog({ module: '采集', level: 'info', msg: upstream.name + ' 304 未修改，跳过' })
+      return { ok: true, added: 0, failed: 0, items: [], sha256: prevCur.sha256 || '', unchanged: true, notModified: true }
+    }
     if (!res.ok) return { ok: false, error: 'HTTP ' + res.status, items: [] }
+    // 记录新的校验头，供下次条件请求（下面写 cursor 时一并落盘）
+    respMeta = {
+      etag: res.headers.get('etag') || '',
+      lastModified: res.headers.get('last-modified') || ''
+    }
     text = await net.readText(res, timeoutMs)
   }
   const hash = sha256(text)
@@ -118,7 +133,9 @@ async function collectOne(upstream, cfg, state) {
   }
 
   state.cursors = state.cursors || {}
-  state.cursors[upstream.id] = { sha256: hash, fetchedAt: Date.now(), total: parsed.items.length, kept: items.length }
+  state.cursors[upstream.id] = Object.assign({}, state.cursors[upstream.id], {
+    sha256: hash, fetchedAt: Date.now(), total: parsed.items.length, kept: items.length
+  }, respMeta ? { etag: respMeta.etag || (state.cursors[upstream.id] || {}).etag, lastModified: respMeta.lastModified || (state.cursors[upstream.id] || {}).lastModified } : {})
   state.lastRun = state.lastRun || {}
   state.lastRun[upstream.id] = Date.now()
 

@@ -1,15 +1,85 @@
 {
+  "_comment": "采集白名单（调研修订版 2026-12）。活跃仓优先；jsdelivr 源最短12h间隔；停更仓默认关闭。三类对象 kind: bookSource/rssSource/replaceRule。",
   "upstreams": [
     {
-      "id": "tickmao",
-      "name": "tickmao 精选验证源",
-      "type": "json",
+      "id": "tickmao-full",
+      "name": "tickmao 实测书源",
+      "type": "jsdelivr",
       "url": "https://cdn.jsdelivr.net/gh/tickmao/Novel@master/sources/legado/full.json",
       "kind": "bookSource",
       "enabled": true,
       "intervalHours": 24,
       "headers": {},
-      "note": "约 397 条经固定版本引擎验证的书源"
+      "note": "397 条，固定版本引擎验证、7天新鲜度门槛；2026-12 活跃"
+    },
+    {
+      "id": "tickmao-purify",
+      "name": "tickmao 净化规则",
+      "type": "jsdelivr",
+      "url": "https://cdn.jsdelivr.net/gh/tickmao/Novel@master/rules/legado/purify.json",
+      "kind": "replaceRule",
+      "enabled": true,
+      "intervalHours": 168,
+      "headers": {},
+      "note": "20 条替换规则（实测可取）；规则更新低频"
+    },
+    {
+      "id": "aoaostar-all",
+      "name": "aoaostar 全量书源",
+      "type": "json",
+      "url": "https://legado.aoaostar.com/sources/b778fe6b.json",
+      "kind": "bookSource",
+      "enabled": true,
+      "intervalHours": 72,
+      "headers": {},
+      "note": "8649★活跃聚合站，全量约3907条；配套订阅/净化/主题全套"
+    },
+    {
+      "id": "liufuyou-yck",
+      "name": "liufuyou 清洗书源",
+      "type": "github-api",
+      "owner": "liufuyou",
+      "repo": "read",
+      "path": "sources/yck-novel.json",
+      "url": "https://raw.githubusercontent.com/liufuyou/read/main/sources/yck-novel.json",
+      "kind": "bookSource",
+      "enabled": true,
+      "intervalHours": 72,
+      "headers": {},
+      "note": "915★，build_sources.py 清洗/去重/校验流程可作参考；约267条"
+    },
+    {
+      "id": "co1dn1ght-top600",
+      "name": "Co1dN1ght 精选 600",
+      "type": "jsdelivr",
+      "url": "https://cdn.jsdelivr.net/gh/Co1dN1ght/yuedu-shuyuan@main/jingxuan-top600.json",
+      "kind": "bookSource",
+      "enabled": true,
+      "intervalHours": 168,
+      "headers": {},
+      "note": "43 个上游聚合去重后的精选；仓库自述每周更新，jsdelivr@main 有12h缓存"
+    },
+    {
+      "id": "co1dn1ght-rss",
+      "name": "Co1dN1ght RSS 订阅源",
+      "type": "jsdelivr",
+      "url": "https://cdn.jsdelivr.net/gh/Co1dN1ght/yuedu-shuyuan@main/dingyue.json",
+      "kind": "rssSource",
+      "enabled": true,
+      "intervalHours": 168,
+      "headers": {},
+      "note": "约 2835 条 RssSource 订阅源"
+    },
+    {
+      "id": "funread-entry",
+      "name": "FunRead 订阅入口",
+      "type": "json",
+      "url": "https://farfarfun-read.github.io/funread-cache/dist/entry.json",
+      "kind": "rssSource",
+      "enabled": true,
+      "intervalHours": 168,
+      "headers": {},
+      "note": "入口即订阅源（RssSource），sortUrl 列频道；作为发布范式参考与订阅源采集"
     },
     {
       "id": "feyakit-curated",
@@ -17,32 +87,32 @@
       "type": "json",
       "url": "https://raw.githubusercontent.com/feyakit/idj-booksource/main/curated.json",
       "kind": "bookSource",
-      "enabled": true,
-      "intervalHours": 24,
+      "enabled": false,
+      "intervalHours": 168,
       "headers": {},
-      "note": "四步验证后发布的可用源集合"
+      "note": "四步验证后可用源；默认关闭避免与 tickmao 大量重复，按需开启"
     },
     {
-      "id": "co1dn1ght-top600",
-      "name": "Co1dN1ght 精选 600",
+      "id": "zgq-book",
+      "name": "ZGQ 聚合书源（已停更，降权）",
       "type": "json",
-      "url": "https://cdn.jsdelivr.net/gh/Co1dN1ght/yuedu-shuyuan@main/jingxuan-top600.json",
+      "url": "https://source-repo.zgqinc.gq/legado3/bookSource/bookSource_1.json",
       "kind": "bookSource",
-      "enabled": true,
-      "intervalHours": 24,
+      "enabled": false,
+      "intervalHours": 720,
       "headers": {},
-      "note": "43 个上游聚合后按保留策略筛出的精选"
+      "note": "1312★但 pushed_at 2025-09，页面自声明失效不补；默认关闭"
     },
     {
-      "id": "co1dn1ght-rss",
-      "name": "Co1dN1ght RSS 订阅源",
-      "type": "json",
-      "url": "https://cdn.jsdelivr.net/gh/Co1dN1ght/yuedu-shuyuan@main/dingyue.json",
-      "kind": "rssSource",
-      "enabled": true,
-      "intervalHours": 48,
+      "id": "wenmoux-sources",
+      "name": "Wenmoux 书源（停更约3年，降权）",
+      "type": "jsdelivr",
+      "url": "https://cdn.jsdelivr.net/gh/Wenmoux/sources@master/yuedu_booksource.json",
+      "kind": "bookSource",
+      "enabled": false,
+      "intervalHours": 720,
       "headers": {},
-      "note": "约 2835 条 RssSource 订阅源"
+      "note": "pushed_at 2023-08；书源陈旧，默认关闭。其 TgChannel.md 可作频道线索"
     },
     {
       "id": "gitee-custom",
@@ -55,7 +125,7 @@
       "enabled": false,
       "intervalHours": 24,
       "headers": {},
-      "note": "走 gitee.com/api/v5 取 base64，绕开 raw.giteeusercontent.com 被劫持到百度IP的问题；path 可为目录，自动拼其中 .json/.txt"
+      "note": "走 gitee.com/api/v5 取 base64，绕开 raw.giteeusercontent.com 被劫持到百度IP；path 可为目录，自动拼其中 .json/.txt"
     }
   ]
 }

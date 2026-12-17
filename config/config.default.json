@@ -1,10 +1,11 @@
 {
   "server": { "port": 8736, "publicPort": 0 },
   "dataDir": "/data",
+  "scheduler": { "enabled": false, "publishIntervalHours": 24, "checkRssIntervalHours": 168 },
   "collect": {
     "intervalHours": 24,
     "workers": 1,
-    "timeoutMs": 15000,
+    "timeoutMs": 30000,
     "proxy": "",
     "mirror": []
   },

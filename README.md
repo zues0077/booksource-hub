@@ -2,17 +2,21 @@
 
 Legado（阅读3.0）书源 / 订阅源 / 替换规则的采集、治理、测活与推送服务。纯 Node、零 npm 依赖，Docker 部署。
 
-> 当前进度：**P0 骨架 + P1 采集解析去重 + P2 分层测活 + Gitee API 取源**。推送 legado（P3）、发布订阅（P4）、定时加固（P5）按实施方案后续迭代。
+> 当前进度：**P0~P5 全部落地**。P2 测活已按社区/官方源码调研修订；三类对象（书源/订阅源/替换规则）检测齐全；多渠道采集 + ETag/304 增量；发布稳定 URL 供手机 APP 订阅；定时调度可配。
 
 ## 能做什么（当前版本）
 
-- 从白名单上游（tickmao / feyakit / Co1dN1ght 等公开合集）增量采集书源、RSS 订阅源；支持 **Gitee API 取源**（绕开 raw.giteeusercontent.com 被劫持到百度 IP 的坑）。
-- 统一解析多种 JSON 形态（数组 / 包装对象 / 单对象 / JSONL），归一为 legado 官方字段。
-- 按 `bookSourceUrl` 去重，保留策略：启用 > 注释全 > 分组多 > 更新新。
-- sha256 增量：上游内容没变就跳过；raw 快照落盘可追溯。
-- **分层测活**：预检（DoH 二次确认域名真死）→ 搜索测活 → 反假活（冷门词/静态列表识别）→ 可选全链路（详情/目录/正文）。状态分 `ok/weak/blocked/dead/invalid/uncheckable`，把「测不了」单独归类，绝不误判成 dead。低频串行 + per-domain 限速 + 抖动防风控，版本指纹防旧结果覆盖。JS/Java 规则源标 uncheckable 交给后续引擎。
-- Web API：健康检查、统计、书源池查询、手动采集、手动测活、日志 SSE。
-- 数据原子写 + 采集前自动备份，断电不损坏。
+- 从活跃白名单上游（tickmao / aoaostar / liufuyou / Co1dN1ght / funread / feyakit…）增量采集三类对象；支持 GitHub raw / jsdelivr / GitHub API / Gitee API（base64，绕开被劫持的 raw 域名）。停更仓（ZGQ/Wenmoux）默认关闭。ETag/Last-Modified 条件请求吃 304 省配额。
+- 统一解析多种 JSON 形态，归一为 legado 官方字段；按主键去重（启用 > 注释全 > 分组多 > 更新新）；sha256 增量 + raw 快照 + 采集前备份。
+- **三类对象分层检测**：
+  - 书源：搜索→书名含关键词校验→静态列表 zzzzz 探测（只标记不改状态）→可选全链路（详情/目录≥N章/正文≥M字）。
+  - 订阅源：sortUrl 拆分→singleUrl→抓列表→ruleArticles/title/link/pubDate 校验→可选正文。
+  - 替换规则：纯本地——正则编译、scope 作用域、样本回放（无样本仅语法校验）。
+  - 状态 `ok/weak/blocked/dead/invalid/unsupported/js_error/needs_interaction`；瞬时失败按 1/6/24/72/168h 退避、不推翻已验证结论；DoH 只作 dead 复核佐证。
+- **发布稳定 URL 供手机 APP 订阅**：产出 `sources.json`/`rss.json`/`rules.json` + `manifest.json`，每条书源 `lastUpdateTime` 随内容指纹递增触发 APP 自动拉取。
+- **内网订阅定案（调研核实）**：手机 Legado APP 本身不拒绝内网地址（HTTP 明文全局放行、`isAbsUrl()` 只看协议头），同 WiFi 直接填 `http://<NAS_IP>:8736/publish/sources.json` 即可订阅；**legado-server 的 SSRF 防护拒绝内网目标**，故不走它订阅内网 hub 这条路（公网域名+反代后可选）。
+- 定时调度（采集/测活/订阅测活/发布，错峰 + 失败退避），默认关闭，`data/config.json` 里 `scheduler.enabled=true` 打开。
+- Web API + SSE 实时日志；数据原子写，断电不损坏。
 
 ## 快速开始
 
@@ -37,10 +41,27 @@ curl http://<NAS_IP>:8736/api/health
 | GET | `/api/stats` | 池子统计、各健康状态计数 |
 | GET | `/api/pool?kind=sources&q=&limit=&offset=` | 查书源池 |
 | POST | `/api/collect` | 手动采集（可 `{ "upstreamId": "tickmao" }` 指定单个） |
-| POST | `/api/check` | 手动测活（可 `{ "limit": 20 }` 或 `{ "id": "https://..." }` 限定范围） |
+| POST | `/api/check` | 手动测活书源（可 `{ "limit": 20 }` 或 `{ "id": "https://..." }` 限定范围） |
+| POST | `/api/check/rss` | 测活订阅源（可 `{ "id" , "limit" }`） |
+| POST | `/api/check/rules` | 检测替换规则（可传 `{ "sample": {bookName,origin,title,content} }` 做样本回放） |
+| POST | `/api/publish` | 生成发布产物（返回各订阅 URL） |
 | GET | `/api/logs?n=200&level=` | 运行日志 |
 | GET | `/api/events` | SSE 实时日志 |
-| GET | `/publish/*` | 发布产物（P4 起有内容） |
+| GET | `/publish/sources.json` | 书源订阅 URL（手机 APP 网络导入/规则订阅） |
+| GET | `/publish/rss.json` | 订阅源 URL |
+| GET | `/publish/rules.json` | 替换规则 URL |
+| GET | `/publish/manifest.json` | 发布清单（版本/sha256） |
+
+## 手机 APP 如何订阅（内网直连，研究结论）
+
+1. 手机与 NAS 同 WiFi，关闭 AP 隔离。
+2. 阅读 APP → 书源管理 → 网络导入，填 `http://<NAS_IP>:8736/publish/sources.json`；
+   或「订阅」页新增书源类型规则订阅，勾自动更新（APP 侧每天最多拉一次）。
+3. 订阅源/规则同理填 `rss.json` / `rules.json`。
+4. 内容更新后 `lastUpdateTime` 递增，APP 自动拉取；无需主动推送。
+5. 若手机不同网段：用公网域名反代或 Tailscale/Cloudflare Tunnel 把 hub 暴露成可访问地址再订阅。
+
+> legado-server 自身的订阅功能**不能**订阅内网 hub（SSRF 防护拒绝 192.168/10/127 段），这是服务端安全策略，非 APP 限制，本项目不改它。
 
 ## 配置
 

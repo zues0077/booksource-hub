@@ -1,6 +1,6 @@
 'use strict'
 /**
- * booksource-hub Web/Docker 外壳（P0~P2）。
+ * booksource-hub Web/Docker 外壳（P0~P2 + 三类检测）。
  * 纯 Node http，零 npm 依赖。core 业务模块挂到 REST 路由，日志用 SSE。
  */
 
@@ -13,6 +13,10 @@ const log = require('../core/log')
 const collector = require('../core/collector')
 const dedupe = require('../core/dedupe')
 const checker = require('../core/checker')
+const rssChecker = require('../core/rssChecker')
+const ruleChecker = require('../core/ruleChecker')
+const publisher = require('../core/publisher')
+const scheduler = require('../core/scheduler')
 
 const PORT = Number(process.env.PORT || 8736)
 const PUBLIC_PORT = Number(process.env.PUBLIC_PORT || 0)
@@ -57,6 +61,7 @@ log.pushLog({ module: '系统', level: 'info', msg: `启动 PORT=${PORT} PUBLIC_
 // ---------- HTTP 工具 ----------
 function send(res, code, obj, type = 'application/json; charset=utf-8') {
   res.writeHead(code, { 'Content-Type': type, 'Access-Control-Allow-Origin': '*' })
+  if (Buffer.isBuffer(obj)) return res.end(obj)
   res.end(typeof obj === 'string' ? obj : JSON.stringify(obj))
 }
 function readBody(req) {
@@ -111,27 +116,11 @@ const routes = {
     const ups = loadUpstreams().filter(u => !body.upstreamId || u.id === body.upstreamId)
     const state = store.loadState()
     const r = await collector.collectAll(cfg.collect, ups, state)
-    // 去重后合并入池
-    const pool = store.loadPool('sources')
-    let added = 0
-    const subItems = [], ruleItems = []
-    for (const it of r.items) {
-      if (it._kind === 'rssSource') { subItems.push(it); continue }
-      if (it._kind === 'replaceRule') { ruleItems.push(it); continue }
-      const d = dedupe.dedupeSources([it], pool)
-      if (d.kept.length) { pool.push(d.kept[0]); added++ }
-    }
-    store.savePool('sources', pool)
-    if (subItems.length) {
-      const cur = store.loadPool('subscriptions')
-      const seen = new Set(cur.map(x => x.sourceUrl))
-      for (const s of subItems) if (!seen.has(s.sourceUrl)) { cur.push(s); seen.add(s.sourceUrl) }
-      store.savePool('subscriptions', cur)
-    }
+    const merged = mergeCollected(r.items)
     state.lastCollect = Date.now()
     store.saveState(state)
-    log.pushLog({ module: '采集', level: 'info', msg: `采集完成，新增书源 ${added}，订阅 ${subItems.length}` })
-    return { ok: true, results: r.results, addedSources: added, addedSubscriptions: subItems.length }
+    log.pushLog({ module: '采集', level: 'info', msg: `采集完成，新增书源 ${merged.addedSources}，订阅 ${merged.addedSubscriptions}，规则 ${merged.addedRules}` })
+    return { ok: true, results: r.results, ...merged }
   },
 
   'POST /api/check': async (req) => {
@@ -153,6 +142,56 @@ const routes = {
     return { ok: true, checked, summary }
   },
 
+  'POST /api/check/rss': async (req) => {
+    const body = await readBody(req)
+    let pool = store.loadPool('subscriptions')
+    if (body.id) pool = pool.filter(s => s.sourceUrl === body.id)
+    if (body.limit) pool = pool.slice(0, Number(body.limit))
+    let checked = 0
+    const summary = {}
+    for (const s of pool) {
+      const r = await rssChecker.checkRssOne(s, cfg.check)
+      checked++
+      summary[r.status] = (summary[r.status] || 0) + 1
+      s._meta = s._meta || {}
+      // 防旧结果覆盖：ruleHash/sortUrlHash 一致才写
+      const prev = s._meta.rssHealth || {}
+      if (!prev.ruleHash || prev.ruleHash === r.ruleHash) s._meta.rssHealth = r
+      if (cfg.check.jitterMs) await new Promise(res => setTimeout(res, Math.floor(Math.random() * cfg.check.jitterMs)))
+    }
+    store.savePool('subscriptions', pool)
+    return { ok: true, checked, summary }
+  },
+
+  'POST /api/check/rules': async (req) => {
+    const body = await readBody(req)
+    let pool = store.loadPool('rules')
+    if (body.limit) pool = pool.slice(0, Number(body.limit))
+    // 样本可从请求体传（bookName/origin/title/content），无样本则仅语法校验
+    const sample = body.sample || null
+    let checked = 0
+    const summary = {}
+    for (const r of pool) {
+      const out = ruleChecker.checkRuleOne(r, sample)
+      checked++
+      summary[out.status] = (summary[out.status] || 0) + 1
+      r._meta = r._meta || {}
+      r._meta.ruleHealth = out
+    }
+    store.savePool('rules', pool)
+    return { ok: true, checked, summary }
+  },
+
+  'POST /api/publish': async () => {
+    const manifest = publisher.publishAll()
+    return { ok: true, manifest, urls: {
+      sources: `http://<HOST>:${PORT}/publish/sources.json`,
+      rss: `http://<HOST>:${PORT}/publish/rss.json`,
+      rules: `http://<HOST>:${PORT}/publish/rules.json`,
+      manifest: `http://<HOST>:${PORT}/publish/manifest.json`
+    } }
+  },
+
   'POST /api/reload-config': async () => {
     cfg = loadConfig()
     return { ok: true, msg: '配置已重载', port: cfg.server.port }
@@ -167,6 +206,33 @@ function loadUpstreams() {
   const f = path.join(CONFIG_DIR, 'upstreams.json')
   try { return JSON.parse(fs.readFileSync(f, 'utf-8')).upstreams || [] }
   catch (e) { return [] }
+}
+
+/** 把采集结果按类型去重合并入三个池子（/api/collect 与定时采集共用） */
+function mergeCollected(items) {
+  const pool = store.loadPool('sources')
+  let addedSources = 0
+  const subItems = [], ruleItems = []
+  for (const it of items || []) {
+    if (it._kind === 'rssSource') { subItems.push(it); continue }
+    if (it._kind === 'replaceRule') { ruleItems.push(it); continue }
+    const d = dedupe.dedupeSources([it], pool)
+    if (d.kept.length) { pool.push(d.kept[0]); addedSources++ }
+  }
+  store.savePool('sources', pool)
+  if (subItems.length) {
+    const cur = store.loadPool('subscriptions')
+    const seen = new Set(cur.map(x => x.sourceUrl))
+    for (const s of subItems) if (!seen.has(s.sourceUrl)) { cur.push(s); seen.add(s.sourceUrl) }
+    store.savePool('subscriptions', cur)
+  }
+  if (ruleItems.length) {
+    const cur = store.loadPool('rules')
+    const seen = new Set(cur.map(x => x.name + '|' + x.pattern))
+    for (const r of ruleItems) { const k = r.name + '|' + r.pattern; if (!seen.has(k)) { cur.push(r); seen.add(k) } }
+    store.savePool('rules', cur)
+  }
+  return { addedSources, addedSubscriptions: subItems.length, addedRules: ruleItems.length }
 }
 
 // ---------- 服务器 ----------
@@ -209,4 +275,43 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, '0.0.0.0', () => {
   log.pushLog({ module: '系统', level: 'info', msg: `booksource-hub 监听 0.0.0.0:${PORT}` })
   console.log(`[booksource-hub] listening on 0.0.0.0:${PORT}`)
+
+  // 定时调度（默认关闭；data/config.json 里 scheduler.enabled=true 打开）
+  if (cfg.scheduler && cfg.scheduler.enabled) {
+    const sch = scheduler.createScheduler(store, cfg)
+    const kwPath = path.join(CONFIG_DIR, 'keywords.json')
+    sch.start({
+      collect: async () => {
+        store.backupPool('scheduled-collect')
+        const state = store.loadState()
+        const r = await collector.collectAll(cfg.collect, loadUpstreams(), state)
+        mergeCollected(r.items)
+        state.lastCollect = Date.now()
+        store.saveState(state)
+      },
+      check: async () => {
+        const kw = fs.existsSync(kwPath) ? JSON.parse(fs.readFileSync(kwPath, 'utf-8')) : {}
+        const pool = store.loadPool('sources')
+        await checker.checkAll(pool, cfg.check, kw)
+        store.savePool('sources', pool)
+      },
+      checkRss: async () => {
+        const pool = store.loadPool('subscriptions')
+        for (const s of pool) {
+          const r = await rssChecker.checkRssOne(s, cfg.check)
+          s._meta = s._meta || {}
+          const prev = s._meta.rssHealth || {}
+          if (!prev.ruleHash || prev.ruleHash === r.ruleHash) s._meta.rssHealth = r
+        }
+        store.savePool('subscriptions', pool)
+      },
+      publish: async () => { publisher.publishAll() }
+    }, {
+      collect: cfg.collect.intervalHours,
+      check: cfg.check.intervalHours,
+      checkRss: cfg.scheduler.checkRssIntervalHours,
+      publish: cfg.scheduler.publishIntervalHours
+    })
+    log.pushLog({ module: '系统', level: 'info', msg: '定时调度已启用' })
+  }
 })

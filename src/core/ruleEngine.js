@@ -214,5 +214,6 @@ function buildSearchRequest(source, keyword, page = 1) {
 
 module.exports = {
   jsonPath, cssSelect, evalOne, applyRule, extractBookList,
-  buildSearchRequest, isUnsupported, isJson, stripTags, deepFind
+  buildSearchRequest, isUnsupported, isJson, stripTags, deepFind,
+  pickValue: applyRuleObj
 }

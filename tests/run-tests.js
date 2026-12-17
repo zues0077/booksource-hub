@@ -8,6 +8,10 @@ const schedule = require('../src/core/schedule')
 const rule = require('../src/core/ruleEngine')
 const checker = require('../src/core/checker')
 const collector = require('../src/core/collector')
+const rssChecker = require('../src/core/rssChecker')
+const ruleChecker = require('../src/core/ruleChecker')
+const schedulerLib = require('../src/core/scheduler')
+const publisher = require('../src/core/publisher')
 
 let pass = 0, fail = 0
 function t(name, fn) {
@@ -106,17 +110,21 @@ t('构造搜索请求渲染关键词', () => {
 })
 
 console.log('checker:')
-t('反假活：冷门词满结果判假活', () => {
-  const fake = { books: [{ name: 'A' }, { name: 'B' }, { name: 'C' }] }
-  assert.equal(checker.detectFakeLive(fake, 'zzzzz', { staticListCheck: true }), true)
+t('静态列表探测：完全重合判疑似', () => {
+  const primary = [{ name: 'A', bookUrl: '/1' }, { name: 'B', bookUrl: '/2' }]
+  const probe = [{ name: 'X', bookUrl: '/1' }, { name: 'Y', bookUrl: '/2' }]
+  const d = checker.detectStaticList(primary, probe, { staticListCheck: true })
+  assert.equal(d.staticSuspect, true)
+  assert.equal(d.overlap, 1)
 })
-t('反假活：正常词不误判', () => {
-  const fake = { books: [{ name: 'A' }, { name: 'B' }, { name: 'C' }] }
-  assert.equal(checker.detectFakeLive(fake, '剑来', { staticListCheck: true }), false)
+t('静态列表探测：不同结果不误判', () => {
+  const primary = [{ name: 'A', bookUrl: '/1' }, { name: 'B', bookUrl: '/2' }]
+  const probe = [{ name: 'X', bookUrl: '/9' }, { name: 'Y', bookUrl: '/8' }]
+  assert.equal(checker.detectStaticList(primary, probe, { staticListCheck: true }).staticSuspect, false)
 })
-t('状态优先级 ok > dead', () => {
+t('状态优先级 ok > dead > unsupported', () => {
   assert.ok(checker.STATUS_RANK.ok > checker.STATUS_RANK.dead)
-  assert.ok(checker.STATUS_RANK.uncheckable < checker.STATUS_RANK.weak)
+  assert.ok(checker.STATUS_RANK.dead > checker.STATUS_RANK.unsupported)
 })
 t('版本保护：过期结果被丢弃', () => {
   const src = { bookSourceName: 'X', _meta: { sha256: 'NEW', health: { status: 'dead', revision: 'OLD', checkedAt: 0 } } }
@@ -124,9 +132,17 @@ t('版本保护：过期结果被丢弃', () => {
   assert.equal(changed, false)
   assert.equal(src._meta.health.status, 'dead')
 })
-t('JS 源预检标 uncheckable', async () => {
-  // 用同步断言替代：直接检查 isUnsupported 路径已在 ruleEngine 测过
-  assert.equal(rule.isUnsupported('@js:java.ajax(x)'), true)
+t('轻失败保护：瞬时失败不推翻已验证 ok', () => {
+  const src = { bookSourceName: 'X', _meta: { sha256: 'H', health: { status: 'ok', revision: 'H', checkedAt: 100 } } }
+  const changed = checker.applyHealth(src, { status: 'dead', revision: 'H', transient: true, detail: 'timeout', checkedAt: 200 }, {})
+  assert.equal(changed, false)
+  assert.equal(src._meta.health.status, 'ok')
+  assert.equal(src._meta.health.retryAfterHours, 1)
+})
+t('退避阶梯 1/6/24/72/168', () => {
+  assert.deepEqual(checker.COOL_DOWN_HOURS, [1, 6, 24, 72, 168])
+  assert.equal(checker.backoffHours(1), 1)
+  assert.equal(checker.backoffHours(3), 24)
 })
 
 console.log('gitee:')
@@ -141,6 +157,80 @@ t('Gitee base64 解码', () => {
 })
 t('Gitee 无 content 返回空', () => {
   assert.equal(collector.decodeGiteeContent({}), '')
+})
+
+console.log('rssChecker:')
+t('sortUrl 拆分 :: 与 &&', () => {
+  const r = rssChecker.splitSortUrls({ sortUrl: '精选::https://a.com/x && 全量::https://b.com/y', sourceUrl: 'https://c.com' })
+  assert.deepEqual(r.urls, ['https://a.com/x', 'https://b.com/y'])
+})
+t('sortUrl 空回退 sourceUrl', () => {
+  const r = rssChecker.splitSortUrls({ sortUrl: '', sourceUrl: 'https://c.com/rss' })
+  assert.deepEqual(r.urls, ['https://c.com/rss'])
+})
+t('sortUrl 含 JS 标出', () => {
+  assert.equal(rssChecker.splitSortUrls({ sortUrl: '@js:xxx' }).js, true)
+})
+
+console.log('ruleChecker:')
+t('正则编译：非法标 invalid', () => {
+  const r = { name: 'bad', pattern: '[', isRegex: true, scopeContent: true }
+  assert.equal(ruleChecker.checkRuleOne(r, { content: 'x' }).status, 'invalid')
+})
+t('尾部未转义 | 拦截', () => {
+  assert.equal(ruleChecker.hasTrailingUnescapedPipe('abc|'), true)
+  assert.equal(ruleChecker.hasTrailingUnescapedPipe('abc\\|'), false)
+})
+t('无样本仅语法校验 → uncheckable', () => {
+  const r = { name: 'ok', pattern: '广告', isRegex: false, scopeContent: true }
+  assert.equal(ruleChecker.checkRuleOne(r, null).status, 'uncheckable')
+})
+t('scope 未命中 → weak', () => {
+  const r = { name: 's', pattern: '广告', isRegex: false, scopeContent: true, scope: '起点' }
+  assert.equal(ruleChecker.checkRuleOne(r, { bookName: '番茄', content: '广告正文' }).status, 'weak')
+})
+t('样本替换成功 → ok', () => {
+  const r = { name: 's', pattern: '广告', isRegex: false, replacement: '', scopeContent: true }
+  const out = ruleChecker.checkRuleOne(r, { content: '正文广告行' })
+  assert.equal(out.status, 'ok')
+  assert.equal(out.evidence.changed, true)
+})
+t('替换后为空 → invalid', () => {
+  const r = { name: 's', pattern: '.*', isRegex: true, replacement: '', scopeContent: true }
+  assert.equal(ruleChecker.checkRuleOne(r, { content: '全部内容' }).status, 'invalid')
+})
+
+console.log('scheduler:')
+t('调度器退避：失败越多间隔越长', () => {
+  const sch = schedulerLib.createScheduler({}, {})
+  const normal = sch.nextDelayMs('collect', 24)
+  sch.state.collect.fails = 4
+  const backed = sch.nextDelayMs('collect', 24)
+  assert.ok(backed > normal)
+  assert.ok(typeof sch.start === 'function' && typeof sch.stop === 'function')
+})
+
+console.log('publisher:')
+t('内容指纹时间戳稳定且随内容变化', () => {
+  const a = { url: 'https://a.com', rules: 'x' }
+  const t1 = publisher.fingerprintTimestamp(a)
+  assert.equal(publisher.fingerprintTimestamp(a), t1)
+  assert.notEqual(publisher.fingerprintTimestamp({ url: 'https://a.com', rules: 'y' }), t1)
+})
+t('只发布健康源，剔内部字段，补 lastUpdateTime', () => {
+  const pool = [
+    { bookSourceUrl: 'https://a.com', bookSourceName: 'A', _meta: { health: { status: 'ok' } } },
+    { bookSourceUrl: 'https://b.com', bookSourceName: 'B', _meta: { health: { status: 'dead' } } }
+  ]
+  const out = publisher.exportSources(pool)
+  assert.equal(out.length, 1)
+  assert.equal(out[0].bookSourceUrl, 'https://a.com')
+  assert.ok(!('_meta' in out[0]))
+  assert.ok(out[0].lastUpdateTime > 0)
+})
+t('无健康记录默认视为 ok 发布', () => {
+  const out = publisher.exportSources([{ bookSourceUrl: 'https://c.com', bookSourceName: 'C' }])
+  assert.equal(out.length, 1)
 })
 
 console.log(`\n结果: ${pass} 通过 / ${fail} 失败`)
