@@ -57,8 +57,8 @@ function add(kind, value) {
 function remove(kind, value) {
   const d = load()
   const list = kind === 'domain' ? d.domains : d.patterns
-  const norm = String(value || '').trim().toLowerCase()
-  const i = list.findIndex(x => String(x).toLowerCase() === norm)
+  const norm = String(value || '').trim().toLowerCase().replace(/^www\./, '')
+  const i = list.findIndex(x => String(x).toLowerCase().replace(/^www\./, '') === norm)
   if (i >= 0) list.splice(i, 1)
   save(d)
   return { ok: true, removed: i >= 0 }

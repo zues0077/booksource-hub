@@ -28,6 +28,7 @@ function governance(source) {
 function isExcludedFromPublish(source) {
   if (!source) return true
   if (source.enabled === false) return true
+  if (source.isEnabled === false) return true // 规则的顶层启用字段
   const m = (source._meta && source._meta.manual) || {}
   return !!(m.disabled || m.blacklisted)
 }

@@ -155,8 +155,9 @@ async function approveCandidate(c) {
   // 与现有池去重后入池，继承分类/health
   const pool = store.loadPool('sources')
   const byUrl = new Map(pool.map((s, i) => [s.bookSourceUrl, i]))
-  let added = 0, updated = 0
+  let added = 0, updated = 0, blocked = 0
   for (const it of items) {
+    if (blacklist.isBlacklisted(it.bookSourceUrl)) { blocked++; continue } // 黑名单同样拦截候选审批路径
     it._meta = it._meta || {}
     it._meta.origin = c.origin || 'discover'
     const idx = byUrl.get(it.bookSourceUrl)
@@ -167,7 +168,7 @@ async function approveCandidate(c) {
     }
   }
   store.savePool('sources', pool)
-  return { ok: true, added, updated, healthNote, total: pool.length }
+  return { ok: true, added, updated, blocked, healthNote, total: pool.length }
 }
 
 // ---------- 路由 ----------
@@ -196,6 +197,47 @@ const routes = {
     return { ok: true, sources: sources.length, subscriptions: subs.length, rules: rules.length, byStatus, byMedia, byAudience, byTag }
   },
 
+  'GET /api/governance/overview': async () => {
+    const sources = store.loadPool('sources')
+    const trash = store.readJson(store.dataPath('pool', 'trash.json'), [])
+    let pending = 0, approved = 0, disabled = 0, blacklisted = 0, failedRecent = 0
+    const now = Date.now()
+    for (const s of sources) {
+      const m = (s._meta && s._meta.manual) || {}
+      const h = (s._meta && s._meta.health) || {}
+      if ((h.status || 'pending') === 'pending') pending++
+      if (m.approved) approved++
+      if (m.disabled || s.enabled === false) disabled++
+      if (m.blacklisted) blacklisted++
+      if (['dead', 'invalid'].includes(h.status) && (h.checkedAt || h.at || 0) && now - (h.checkedAt || h.at) < 24 * 3600 * 1000) failedRecent++
+    }
+    let published = 0
+    try { const mf = store.readJson(store.dataPath('publish', 'manifest.json'), {}); published = (mf.files && mf.files['sources.json'] && mf.files['sources.json'].count) || 0 } catch (e) {}
+    return {
+      ok: true,
+      pending, approved, published, disabled, blacklisted,
+      trashed: Array.isArray(trash) ? trash.length : 0,
+      dedupeGroups: dedupe.domainVariants(sources).length,
+      failedRecent,
+      total: sources.length
+    }
+  },
+
+  'GET /api/pool/item': async (req, url) => {
+    const kind = url.searchParams.get('kind') || 'sources'
+    const id = url.searchParams.get('id') || ''
+    if (!poolAdmin.KINDS.includes(kind) || !id) return { ok: false, error: '缺少 kind / id' }
+    const key = poolAdmin.keyOf(kind)
+    const item = store.loadPool(kind).find(x => String(x[key]) === String(id))
+    if (!item) return { ok: false, error: '未找到' }
+    const gov = governance.governance(item)
+    return { ok: true, item: Object.assign({}, item, { _effective: Object.assign({}, category.effectiveCategory(item), {
+      disabled: gov.disabled, blacklisted: gov.blacklisted, quality: gov.quality, note: gov.note,
+      approved: gov.approved, resolved: gov.resolved, markedAt: gov.markedAt,
+      enabled: item.enabled !== false && item.isEnabled !== false
+    }) }) }
+  },
+
   'GET /api/pool': async (req, url) => {
     const kind = url.searchParams.get('kind') || 'sources'
     const q = (url.searchParams.get('q') || '').toLowerCase()
@@ -219,8 +261,15 @@ const routes = {
     const limit = Math.min(500, Number(url.searchParams.get('limit') || 100))
     const offset = Number(url.searchParams.get('offset') || 0)
     const items = arr.slice(offset, offset + limit).map(s => {
-      if (kind !== 'sources') return s
-      return Object.assign({}, s, { _effective: category.effectiveCategory(s) })
+      // 三类统一投影：分类 + 治理字段，前端只读 _effective，不必各自挖 _meta.manual
+      const gov = governance.governance(s)
+      return Object.assign({}, s, {
+        _effective: Object.assign({}, category.effectiveCategory(s), {
+          disabled: gov.disabled, blacklisted: gov.blacklisted, quality: gov.quality,
+          note: gov.note, approved: gov.approved, resolved: gov.resolved, markedAt: gov.markedAt,
+          enabled: s.enabled !== false && s.isEnabled !== false
+        })
+      })
     })
     return { ok: true, total: arr.length, items }
   },
@@ -382,13 +431,15 @@ const routes = {
     const body = await readBody(req)
     const id = String(body.id || '').trim()
     if (!id) return { ok: false, error: '缺少 id（bookSourceUrl）' }
+    // clear 可能在顶层，也可能在 manual 里（web-bridge 把 {manual:{clear:true}} 包进 body.manual）
+    const wantClear = !!body.clear || !!(body.manual && body.manual.clear)
     const manual = category.normalizeManual(body.manual || body)
     return withLock('write:all', async () => {
       const pool = store.loadPool('sources')
       const idx = pool.findIndex(s => s.bookSourceUrl === id)
       if (idx < 0) return { ok: false, error: '未找到书源：' + id }
       pool[idx]._meta = pool[idx]._meta || {}
-      if (body.clear) {
+      if (wantClear) {
         // 只清分类字段，保留治理标注（二者共用 _meta.manual）
         const m = pool[idx]._meta.manual || {}
         for (const f of ['mediaType', 'tags', 'audience']) delete m[f]
@@ -520,8 +571,11 @@ const routes = {
       store.backupPool('before-dedupe', cfg.collect.keepBackups)
       // 删除项软删除进回收站
       for (const id of remove) poolAdmin.softDelete('sources', id)
-      // 保留项标记 resolved
-      poolAdmin.mark('sources', keep, { resolved: true, note: '去重保留（已裁决）' })
+      // 保留项标记 resolved；不覆盖用户已有备注
+      const keptSrc = poolAdmin.load('sources').find(s => s.bookSourceUrl === keep)
+      const patch = { resolved: true }
+      if (!keptSrc || !(keptSrc._meta && keptSrc._meta.manual && keptSrc._meta.manual.note)) patch.note = '去重保留（已裁决）'
+      poolAdmin.mark('sources', keep, patch)
       return { ok: true, kept: keep, removed: remove.length }
     })
   },

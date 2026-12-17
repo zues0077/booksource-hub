@@ -557,6 +557,52 @@ t('publisher：停用/拉黑源被排除，approved 源排在前面', () => {
   }
 })
 
+t('governance 双字段：mark 停用写 manual.disabled + 顶层 enabled/规则 isEnabled，unmark 对称', () => {
+  const fs = require('node:fs'), p = require('node:path'), os = require('node:os')
+  const td = fs.mkdtempSync(p.join(os.tmpdir(), 'bsh-dual-'))
+  const oldDir = process.env.DATA_DIR; process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+  try {
+    poolAdmin.save('sources', [{ bookSourceUrl: 'http://a.com', enabled: true }])
+    poolAdmin.mark('sources', 'http://a.com', { disabled: true })
+    let s = poolAdmin.load('sources')[0]
+    assert.equal(s.enabled, false, '顶层 enabled 应同步为 false')
+    assert.equal((s._meta.manual || {}).disabled, true, 'manual.disabled 应写入（治理真相源）')
+    poolAdmin.unmark('sources', 'http://a.com', ['disabled'])
+    s = poolAdmin.load('sources')[0]
+    assert.equal(s.enabled, true, 'unmark 应恢复顶层 enabled')
+    assert.ok(!(s._meta && s._meta.manual && s._meta.manual.disabled), 'unmark 应清掉 manual.disabled')
+    // 规则用 isEnabled
+    poolAdmin.save('rules', [{ pattern: 'abc', isEnabled: true }])
+    poolAdmin.mark('rules', 'abc', { disabled: true })
+    const r = poolAdmin.load('rules')[0]
+    assert.equal(r.isEnabled, false, '规则顶层 isEnabled 应同步')
+    assert.equal(governance.isExcludedFromPublish(r), true, '规则停用应被发布排除')
+  } finally {
+    if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+    store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))
+  }
+})
+t('blacklist：加黑/移除 www 归一化对称', () => {
+  const fs = require('node:fs'), p = require('node:path'), os = require('node:os')
+  const td = fs.mkdtempSync(p.join(os.tmpdir(), 'bsh-bl2-'))
+  const oldDir = process.env.DATA_DIR; process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+  try {
+    blacklist.add('domain', 'www.Example.com')
+    assert.ok(blacklist.isBlacklisted('https://example.com/a'), '加黑应剥 www+小写后命中')
+    const rm = blacklist.remove('domain', 'www.example.com')
+    assert.ok(rm.removed, '移除也应接受 www 前缀（归一化对称）')
+    assert.equal(blacklist.isBlacklisted('https://example.com/a'), false)
+  } finally {
+    if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+    store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))
+  }
+})
+t('category.normalizeManual：clear 由路由识别（normalize 不吞掉其它字段时保持治理字段）', () => {
+  const m = category.normalizeManual({ clear: true, mediaType: 'comic' })
+  assert.equal(m.mediaType, 'comic', '正常分类字段应保留')
+  assert.equal(m.clear, undefined, 'clear 不是分类字段，由路由层单独处理')
+})
+
 // 统一执行异步断言
 ;(async () => {
   for (const { name, fn } of asyncTests) {

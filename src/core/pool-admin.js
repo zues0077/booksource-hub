@@ -30,11 +30,12 @@ function mark(kind, id, patch) {
   const key = keyOf(kind)
   const idx = arr.findIndex(x => String(x[key]) === String(id))
   if (idx < 0) return { ok: false, error: '未找到：' + id }
-  // disabled 同时反映到顶层 enabled，兼容只看 enabled 的旧逻辑（发布已改用 governance）
+  // disabled 是治理真相源：写入 _meta.manual.disabled，同时同步顶层启用字段兼容旧逻辑。
+  // 书源/订阅顶层是 enabled，规则的顶层是 isEnabled，两者都要同步，避免语义打架。
   if (typeof patch.disabled === 'boolean') {
-    arr[idx].enabled = !patch.disabled
-    patch = Object.assign({}, patch)
-    delete patch.disabled
+    if (kind === 'rules') arr[idx].isEnabled = !patch.disabled
+    else arr[idx].enabled = !patch.disabled
+    // 保留 disabled 交给 applyGovernance 写入 manual（不再删除）
   }
   arr[idx]._meta = arr[idx]._meta || {}
   governance.applyGovernance(arr[idx], patch)
@@ -50,7 +51,10 @@ function unmark(kind, id, fields) {
   const idx = arr.findIndex(x => String(x[key]) === String(id))
   if (idx < 0) return { ok: false, error: '未找到：' + id }
   governance.clearGovernance(arr[idx], fields)
-  if (Array.isArray(fields) && fields.includes('disabled')) arr[idx].enabled = true
+  if (Array.isArray(fields) && fields.includes('disabled')) {
+    if (kind === 'rules') arr[idx].isEnabled = true
+    else arr[idx].enabled = true
+  }
   save(kind, arr)
   return { ok: true, item: arr[idx] }
 }

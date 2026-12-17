@@ -185,37 +185,30 @@
   // ---- 治理操作按钮（三类通用）----
   function govButtons(kind, id, isDisabled) {
     const label = isDisabled ? '启用' : '停用'
-    return `<button class="ghost" data-gov-toggle="${kind}|${esc(id)}">${label}</button>` +
-      ` <button class="ghost" data-gov-note="${kind}|${esc(id)}">备注</button>` +
-      ` <button class="ghost" data-gov-ban="${kind}|${esc(id)}">拉黑</button>` +
-      ` <button class="ghost" data-gov-del="${kind}|${esc(id)}">删除</button>`
+    return `<button class="ghost" data-gov-detail="${kind}|${esc(id)}">详情</button>` +
+      ` <button class="ghost" data-gov-toggle="${kind}|${esc(id)}">${label}</button>` +
+      ` <button class="ghost" data-gov-note="${kind}|${esc(id)}">备注</button>`
   }
   function bindGovButtons(container, items, refresh) {
     const parse = v => { const i = v.indexOf('|'); return { kind: v.slice(0, i), id: v.slice(i + 1) } }
     const find = (kind, id) => (items || []).find(x => String((x.bookSourceUrl || x.sourceUrl || x.pattern)) === String(id)) || {}
-    const sync = async (r) => { if (!r.ok) toast('失败：' + r.error); else { toast('已更新'); refresh && refresh() } }
+    const sync = async (r, okMsg) => { if (!r.ok) toast('失败：' + r.error); else { toast(okMsg || '已更新'); refresh && refresh() } }
+    // 详情：打开三类共用的治理抽屉（单条治理的唯一完整入口）
+    container.querySelectorAll('[data-gov-detail]').forEach(el => el.onclick = () => {
+      const { kind, id } = parse(el.dataset.govDetail); openDetail(kind, id)
+    })
     container.querySelectorAll('[data-gov-toggle]').forEach(el => el.onclick = async () => {
       const { kind, id } = parse(el.dataset.govToggle)
-      const off = !(find(kind, id)._meta && find(kind, id)._meta.manual && find(kind, id)._meta.manual.disabled)
-      await sync(await api.poolMark({ kind, id, patch: { disabled: off } }))
+      const e = find(kind, id)._effective || {}
+      const off = !e.disabled
+      await sync(await api.poolMark({ kind, id, patch: { disabled: off } }), off ? '已停用' : '已启用')
     })
     container.querySelectorAll('[data-gov-note]').forEach(el => el.onclick = () => {
       const { kind, id } = parse(el.dataset.govNote)
-      const cur = find(kind, id); const m = cur._meta && cur._meta.manual
-      const note = prompt('备注（留空清除）：', (m && m.note) || '')
+      const e = find(kind, id)._effective || {}
+      const note = prompt('备注（留空清除）：', e.note || '')
       if (note == null) return
-      api.poolMark({ kind, id, patch: { note: note.slice(0, 500) } }).then(sync)
-    })
-    container.querySelectorAll('[data-gov-ban]').forEach(el => el.onclick = async () => {
-      const { kind, id } = parse(el.dataset.govBan)
-      const cur = find(kind, id); const m = cur._meta && cur._meta.manual
-      const banned = !!(m && m.blacklisted)
-      await sync(await api.poolMark({ kind, id, patch: { blacklisted: !banned } }))
-    })
-    container.querySelectorAll('[data-gov-del]').forEach(el => el.onclick = async () => {
-      const { kind, id } = parse(el.dataset.govDel)
-      if (!confirm('删除这条？会进回收站，可恢复。')) return
-      await sync(await api.poolDelete({ kind, id }))
+      api.poolMark({ kind, id, patch: { note: note.slice(0, 500) } }).then(r => sync(r, '备注已保存'))
     })
   }
 
@@ -347,13 +340,188 @@
     e.target.disabled = false; loadRules()
   }
 
-  // ===== 治理（黑名单 / 回收站 / 去重裁决 / 批量审核）=====
-  async function loadGovernance() { await Promise.all([loadBlacklist(), loadTrash(), loadDedupe()]) }
+  // ===== 治理工作台 =====
+  const STATUS_LABEL = { ok: '正常', weak: '偏弱', pending: '待审核', dead: '失效', invalid: '无效', unsupported: '不支持', cooldown: '冷却中' }
+  function statusPill(st) {
+    st = st || 'pending'
+    const cls = ['ok', 'weak'].includes(st) ? 'ok' : st === 'pending' ? 'warn' : 'fail'
+    return `<span class="gov-pill ${cls}">${esc(STATUS_LABEL[st] || st)}</span>`
+  }
+  function govConfirm(msg, onYes) {
+    const ov = $('detailOverlay')
+    $('detailBody').innerHTML = `<h3 style="margin-top:0">请确认</h3><p>${msg}</p>
+      <div class="drawer-actions"><button class="ghost" id="gcCancel">取消</button><button id="gcYes">确认</button></div>`
+    ov.style.display = 'flex'
+    $('gcCancel').onclick = () => { ov.style.display = 'none' }
+    $('gcYes').onclick = () => { ov.style.display = 'none'; onYes() }
+  }
+
+  async function loadGovernance() {
+    await Promise.all([loadGovOverview(), loadWorkQueue(), loadBlacklist(), loadTrash(), loadDedupe()])
+  }
+
+  // 状态漏斗 + 旁路计数
+  async function loadGovOverview() {
+    const r = await api.governanceOverview()
+    if (!r.ok) { $('govFunnel').textContent = '概览加载失败：' + r.error; return }
+    $('govFunnel').innerHTML = `
+      <div class="gov-track">
+        <div class="gov-step"><span class="n">${r.pending || 0}</span><span class="l">待审核</span></div><span class="arrow">→</span>
+        <div class="gov-step"><span class="n">${r.approved || 0}</span><span class="l">已放行</span></div><span class="arrow">→</span>
+        <div class="gov-step"><span class="n">${r.published || 0}</span><span class="l">已发布</span></div>
+      </div>
+      <div class="gov-bypass">
+        <span class="gov-pill gray">停用 ${r.disabled || 0}</span>
+        <span class="gov-pill gray">黑名单 ${r.blacklisted || 0}</span>
+        <span class="gov-pill gray">回收站 ${r.trashed || 0}</span>
+        <span class="gov-pill gray">重复组 ${r.dedupeGroups || 0}</span>
+        <span class="gov-pill ${r.failedRecent ? 'fail' : 'gray'}">近24h测活失败 ${r.failedRecent || 0}</span>
+        <span class="sub">共 ${r.total || 0} 条源</span>
+      </div>`
+  }
+
+  // 处置工作台：按风险排序的待办队列
+  async function loadWorkQueue() {
+    const filter = $('workQueueFilter').value
+    const r = await api.pool({ kind: 'sources', limit: 500 })
+    if (!r.ok) { $('workQueue').textContent = '加载失败：' + r.error; return }
+    const now = Date.now()
+    const rows = (r.items || []).map(s => {
+      const e = s._effective || {}
+      const h = (s._meta && s._meta.health) || {}
+      const st = h.status || 'pending'
+      const risks = []
+      if (st === 'pending') risks.push('待审核')
+      if (['dead', 'invalid'].includes(st)) risks.push('测活失败')
+      if (e.resolved === false && h.dupHint) risks.push('重复待裁决')
+      if (e.blacklisted) risks.push('已拉黑')
+      if (e.disabled || s.enabled === false) risks.push('已停用')
+      return { s, e, st, risks, checkedAt: h.checkedAt || h.at || 0 }
+    }).filter(x => {
+      if (filter === 'pending') return x.st === 'pending'
+      if (filter === 'failed') return ['dead', 'invalid'].includes(x.st)
+      if (filter === 'duplicate') return x.risks.includes('重复待裁决')
+      return x.risks.length > 0 // all：有待办信号的
+    })
+    // 风险排序：测活失败 > 待审核 > 其它；同档按测活时间旧优先
+    const rank = { dead: 0, invalid: 0, pending: 1 }
+    rows.sort((a, b) => (rank[a.st] ?? 9) - (rank[b.st] ?? 9) || a.checkedAt - b.checkedAt)
+    $('workQueueCount').textContent = `待处置 ${rows.length} 条`
+    $('workQueue').innerHTML = rows.length ? rows.slice(0, 100).map(x => `<div class="gov-row" data-open="${esc(x.s.bookSourceUrl)}">
+      <div class="gov-row-main"><b>${esc(x.s.bookSourceName || '(未命名)')}</b> ${statusPill(x.st)} ${x.risks.map(t => `<span class="gov-tag">${esc(t)}</span>`).join('')}</div>
+      <div class="gov-row-sub">${esc(x.s.bookSourceUrl)}</div></div>`).join('') : '<div class="gov-empty">暂无待处置项 ✓</div>'
+    $('workQueue').querySelectorAll('[data-open]').forEach(el => el.onclick = () => {
+      const found = rows.find(x => x.s.bookSourceUrl === el.dataset.open)
+      openDetail('sources', el.dataset.open, found && found.s)
+    })
+  }
+  $('workQueueFilter').onchange = loadWorkQueue
+  $('workQueueRefresh').onclick = () => { loadWorkQueue(); loadGovOverview() }
+
+  // 单条详情抽屉：三类对象共用的唯一完整治理入口。可直接传 item，避免大池分页找不到。
+  async function openDetail(kind, id, knownItem) {
+    const ov = $('detailOverlay'); ov.style.display = 'flex'
+    const box = $('detailBody'); box.innerHTML = '加载中…'
+    let item = knownItem
+    if (!item) {
+      const r = await api.poolItem(kind, id)
+      if (!r.ok) { box.innerHTML = '<div class="gov-empty">未找到该条目</div>'; return }
+      item = r.item
+    }
+    renderDetail(kind, item)
+  }
+  function renderDetail(kind, item) {
+    const e = item._effective || {}
+    const name = item.bookSourceName || item.sourceName || item.name || item.pattern || '(未命名)'
+    const url = item.bookSourceUrl || item.sourceUrl || item.pattern || ''
+    const st = (item._meta && item._meta.health && item._meta.health.status) || (item._meta && item._meta.rssHealth && item._meta.rssHealth.status) || 'pending'
+    const id = url
+    $('detailBody').innerHTML = `
+      <div class="drawer-head"><div><h3 style="margin:0">${esc(name)}</h3><div class="gov-row-sub">${esc(url)}</div></div><button class="ghost" id="dtClose">关闭</button></div>
+      <div class="drawer-section"><h4>当前状态</h4>
+        <div>${statusPill(st)}
+          ${e.approved ? '<span class="gov-pill ok">已放行</span>' : ''}
+          ${e.disabled ? '<span class="gov-pill gray">已停用</span>' : ''}
+          ${e.blacklisted ? '<span class="gov-pill fail">已拉黑</span>' : ''}
+          ${e.resolved ? '<span class="gov-pill gray">去重已裁决</span>' : ''}
+          ${e.manual ? '<span class="gov-pill brand">人工分类</span>' : ''}
+        </div>
+        ${e.markedAt ? `<div class="sub" style="margin-top:6px">最近人工改动：${new Date(e.markedAt).toLocaleString()}</div>` : ''}
+        <div class="sub" style="margin-top:4px">分类：${esc(e.mediaType || 'text')} / ${esc(e.audience || 'general')}${e.tags && e.tags.length ? ' · ' + esc(e.tags.join(',')) : ''}</div>
+      </div>
+      ${kind === 'sources' ? `<div class="drawer-section"><h4>人工分类</h4>
+        <div class="field"><label>类型</label><select id="dtMedia">${['text','audio','comic','video','file'].map(v => `<option value="${v}" ${e.mediaType === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
+        <div class="field"><label>受众</label><select id="dtAud">${['general','female','adult'].map(v => `<option value="${v}" ${e.audience === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
+        <div class="field"><label>标签（逗号分隔）</label><input id="dtTags" value="${esc((e.tags || []).join(','))}"></div>
+        <div class="drawer-actions"><button class="ghost" id="dtSaveCat">保存分类</button><button class="ghost" id="dtClearCat">恢复自动分类</button><button class="ghost" id="dtSuggest">AI 建议</button></div>
+        <div id="dtCatResult" class="gov-feedback"></div>
+      </div>` : ''}
+      <div class="drawer-section"><h4>治理标注</h4>
+        <div class="field"><label>优质等级</label><select id="dtQuality">${['quality','normal','low'].map(v => `<option value="${v}" ${e.quality === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
+        <div class="field"><label>备注</label><textarea id="dtNote" rows="2">${esc(e.note || '')}</textarea></div>
+        <div class="drawer-actions"><button class="ghost" id="dtMark">保存标注</button></div>
+      </div>
+      <div class="drawer-section"><h4>生命周期</h4>
+        <div class="drawer-actions">
+          <button class="ghost" id="dtToggle">${e.disabled ? '启用' : '停用'}</button>
+          ${kind === 'sources' ? `<button class="ghost" id="dtApprove">${e.approved ? '撤销放行' : '标记放行'}</button>` : ''}
+          <button class="ghost" id="dtBan">${e.blacklisted ? '解除拉黑' : '单条拉黑'}</button>
+          <button class="ghost danger" id="dtDelete">删除</button>
+        </div>
+        <div class="sub" style="margin-top:6px">停用/拉黑的条目不进主订阅与分类订阅；删除进回收站可恢复。</div>
+      </div>`
+    $('dtClose').onclick = () => { $('detailOverlay').style.display = 'none' }
+    const refresh = () => openDetail(kind, id)
+    $('dtMark').onclick = async () => {
+      const r = await api.poolMark({ kind, id, patch: { quality: $('dtQuality').value, note: $('dtNote').value.slice(0, 500) } })
+      toast(r.ok ? '标注已保存' : ('失败：' + r.error)); if (r.ok) refresh()
+    }
+    $('dtToggle').onclick = async () => {
+      const r = await api.poolMark({ kind, id, patch: { disabled: !e.disabled } })
+      toast(r.ok ? (e.disabled ? '已启用' : '已停用') : ('失败：' + r.error)); if (r.ok) refresh()
+    }
+    if ($('dtApprove')) $('dtApprove').onclick = async () => {
+      const r = await api.poolMark({ kind, id, patch: { approved: !e.approved } })
+      toast(r.ok ? (e.approved ? '已撤销放行' : '已标记放行') : ('失败：' + r.error)); if (r.ok) refresh()
+    }
+    $('dtBan').onclick = async () => {
+      const r = await api.poolMark({ kind, id, patch: { blacklisted: !e.blacklisted } })
+      toast(r.ok ? (e.blacklisted ? '已解除拉黑' : '已单条拉黑') : ('失败：' + r.error)); if (r.ok) refresh()
+    }
+    $('dtDelete').onclick = () => govConfirm('确认删除「' + esc(name) + '」？会进回收站，可恢复。', async () => {
+      const r = await api.poolDelete({ kind, id }); toast(r.ok ? '已删除，可在回收站恢复' : ('失败：' + r.error))
+      $('detailOverlay').style.display = 'none'; loadTrash(); loadGovOverview()
+    })
+    if (kind === 'sources') {
+      $('dtSaveCat').onclick = async () => {
+        const manual = { mediaType: $('dtMedia').value, audience: $('dtAud').value, tags: $('dtTags').value }
+        const r = await api.setCategory(id, { manual })
+        const b = $('dtCatResult'); b.textContent = r.ok ? '已保存人工分类' : ('失败：' + r.error); if (r.ok) refresh()
+      }
+      $('dtClearCat').onclick = async () => {
+        const r = await api.setCategory(id, { manual: { clear: true } })
+        const b = $('dtCatResult'); b.textContent = r.ok ? '已恢复自动分类' : ('失败：' + r.error); if (r.ok) refresh()
+      }
+      $('dtSuggest').onclick = async () => {
+        const r = await api.classifySuggest({ id })
+        const b = $('dtCatResult')
+        if (!r.ok) { b.textContent = '建议失败：' + r.error; return }
+        const s = r.suggestion || {}
+        b.innerHTML = `建议：${esc(s.mediaType || '-')} / ${esc(s.audience || '-')} / ${esc((s.tags || []).join(','))} <button class="ghost" id="dtApplySug">采用</button>`
+        $('dtApplySug').onclick = async () => {
+          const rr = await api.setCategory(id, { manual: { mediaType: s.mediaType, audience: s.audience, tags: s.tags } })
+          toast(rr.ok ? '已采用建议' : ('失败：' + rr.error)); if (rr.ok) refresh()
+        }
+      }
+    }
+  }
+  $('detailOverlay').onclick = (ev) => { if (ev.target === $('detailOverlay')) $('detailOverlay').style.display = 'none' }
+
   async function loadBlacklist() {
     const r = await api.blacklist()
-    if (!r.ok) return
-    const dom = (r.domains || []).map(x => `<span class="badge">${esc(x)} <a href="#" data-bl-rm="domain|${esc(x)}">×</a></span>`).join(' ')
-    const pat = (r.patterns || []).map(x => `<span class="badge gray">${esc(x)} <a href="#" data-bl-rm="pattern|${esc(x)}">×</a></span>`).join(' ')
+    if (!r.ok) { $('blList').textContent = '加载失败：' + r.error; return }
+    const dom = (r.domains || []).map(x => `<span class="gov-pill gray">${esc(x)} <a href="#" data-bl-rm="domain|${esc(x)}">×</a></span>`).join(' ')
+    const pat = (r.patterns || []).map(x => `<span class="gov-pill gray">${esc(x)} <a href="#" data-bl-rm="pattern|${esc(x)}">×</a></span>`).join(' ')
     $('blList').innerHTML = `<div>域名：${dom || '<span class="sub">无</span>'}</div><div style="margin-top:6px">模式：${pat || '<span class="sub">无</span>'}</div>`
     $('blList').querySelectorAll('[data-bl-rm]').forEach(a => a.onclick = async e => {
       e.preventDefault(); const i = a.dataset.blRm.indexOf('|')
@@ -363,33 +531,46 @@
   $('blAdd').onclick = async () => {
     const v = $('blValue').value.trim(); if (!v) { toast('请输入域名或模式'); return }
     const r = await api.blacklistAdd($('blKind').value, v)
-    toast(r.ok ? '已加黑（下次采集生效）' : ('失败：' + r.error)); $('blValue').value = ''; loadBlacklist()
+    toast(r.ok ? '已加黑（下次采集生效）' : ('失败：' + r.error)); $('blValue').value = ''; loadBlacklist(); loadGovOverview()
+  }
+  $('blTest').onclick = async () => {
+    const url = $('blTestUrl').value.trim(); if (!url) { toast('请输入要测试的 URL'); return }
+    const r = await api.blacklistTest(url)
+    $('blTestResult').textContent = !r.ok ? ('测试失败：' + r.error)
+      : (r.blocked ? `命中黑名单：${esc((r.rule || {}).type)} = ${esc((r.rule || {}).value)}` : '未命中黑名单（该 URL 会正常入库）')
   }
   async function loadTrash() {
     const r = await api.poolTrash()
+    if (!r.ok) { $('trashList').textContent = '加载失败：' + r.error; return }
     const items = r.items || []
     $('trashCount').textContent = `共 ${items.length} 条`
-    $('trashList').innerHTML = items.length ? items.map(t => `<div style="margin:3px 0"><span class="badge gray">${esc(t.kind)}</span> ${esc(t.name)} <button class="ghost" data-tr="${t.trashId}">恢复</button></div>`).join('') : '<span class="sub">回收站为空</span>'
+    $('trashList').innerHTML = items.length ? items.map(t => {
+      const days = t.deletedAt ? Math.max(0, Math.floor((Date.now() - t.deletedAt) / 86400000)) : 0
+      return `<div class="gov-row"><div class="gov-row-main"><span class="gov-pill gray">${esc(t.kind)}</span> ${esc(t.name)} <span class="sub">已存 ${days} 天</span> <button class="ghost" data-tr="${t.trashId}">恢复</button></div></div>`
+    }).join('') : '<div class="gov-empty">回收站为空</div>'
     $('trashList').querySelectorAll('[data-tr]').forEach(b => b.onclick = async () => {
-      const rr = await api.poolRestore(b.dataset.tr); toast(rr.ok ? '已恢复' : ('失败：' + rr.error)); loadTrash()
+      const rr = await api.poolRestore(b.dataset.tr); toast(rr.ok ? (rr.restored ? '已恢复' : (rr.reason || '未重复恢复')) : ('失败：' + rr.error)); loadTrash(); loadGovOverview()
     })
   }
   $('trashRefresh').onclick = loadTrash
   async function loadDedupe() {
     const r = await api.dedupeReview()
-    if (!r.ok) { $('dedupeBody').innerHTML = '<span class="sub">' + esc(r.error || '暂无') + '</span>'; return }
+    if (!r.ok) { $('dedupeBody').innerHTML = '<div class="gov-empty">' + esc(r.error || '暂无') + '</div>'; return }
     const groups = r.groups || []
     $('dedupeCount').textContent = `同域多源 ${groups.length} 组`
-    $('dedupeBody').innerHTML = groups.length ? groups.map((g, i) => `<div style="margin:8px 0;padding:8px;border:1px solid var(--border,#ddd);border-radius:6px">
-      <b>${esc(g.host)}</b> · ${g.items.length} 条　建议保留：<code>${esc(g.suggested && g.suggested.name || '')}</code>
-      ${g.items.map(it => `<div style="margin:3px 0"><label><input type="radio" name="dup-${i}" value="${esc(it.id)}" ${g.suggested && g.suggested.id === it.id ? 'checked' : ''}> ${esc(it.name || it.id)}</label></div>`).join('')}
-      <button class="ghost" data-dres="${i}">保留所选·删其余</button></div>`).join('') : '<span class="sub">未发现重复组</span>'
-    $('dedupeBody').querySelectorAll('[data-dres]').forEach(b => b.onclick = async () => {
+    $('dedupeBody').innerHTML = groups.length ? groups.map((g, i) => `<div class="gov-dedupe-group">
+      <div class="gov-dedupe-head"><b>${esc(g.host)}</b> · ${g.items.length} 条 <span class="sub">建议保留：${esc(g.suggested && g.suggested.name || '')}</span></div>
+      ${g.items.map(it => `<div class="gov-row"><label><input type="radio" name="dup-${i}" value="${esc(it.id)}" ${g.suggested && g.suggested.id === it.id ? 'checked' : ''}> ${esc(it.name || it.id)}</label></div>`).join('')}
+      <div class="drawer-actions"><button class="ghost" data-dres="${i}">保留所选·删其余</button></div></div>`).join('') : '<div class="gov-empty">未发现重复组</div>'
+    $('dedupeBody').querySelectorAll('[data-dres]').forEach(b => b.onclick = () => {
       const i = Number(b.dataset.dres), g = groups[i]
       const sel = $('dedupeBody').querySelector(`input[name="dup-${i}"]:checked`)
       if (!sel) { toast('请先选一条'); return }
-      const rr = await api.dedupeResolve({ host: g.host, keep: sel.value, remove: g.items.filter(x => x.id !== sel.value).map(x => x.id) })
-      toast(rr.ok ? '已裁决' : ('失败：' + rr.error)); loadDedupe()
+      const remove = g.items.filter(x => x.id !== sel.value).map(x => x.id)
+      govConfirm(`确认保留「${esc(sel.value)}」，删除同域其余 ${remove.length} 条？删除的会进回收站，可恢复。`, async () => {
+        const rr = await api.dedupeResolve({ keep: sel.value, remove })
+        toast(rr.ok ? ('已裁决：保留 1 条，删除 ' + rr.removed + ' 条') : ('失败：' + rr.error)); loadDedupe(); loadTrash(); loadGovOverview()
+      })
     })
   }
   $('dedupeRefresh').onclick = loadDedupe
@@ -399,8 +580,8 @@
     const r = await api.approveBatch({ limit: 50 })
     e.target.disabled = false
     if (!r.ok) { box.textContent = '失败：' + r.error; return }
-    box.innerHTML = `测活 ${r.checked || 0} 条，通过放行 ${r.approved || 0} 条，失败 ${r.failed || 0} 条`
-    toast('批量审核完成')
+    box.innerHTML = `测活 ${r.checked || 0} 条，通过放行 ${r.approved || 0} 条，失败 ${r.failed || 0} 条，剩余待处理 ${r.remaining || 0} 条`
+    toast('批量审核完成'); loadWorkQueue(); loadGovOverview()
   }
 
   // ===== 发布 =====

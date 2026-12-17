@@ -89,6 +89,41 @@ tr:hover td { background: var(--bg); }
 .act-result { color: var(--muted); font-size: 12px; line-height: 1.7; padding-top: 4px; word-break: break-all; }
 .card h3 { margin: 0 0 14px; font-size: 15px; }
 
+/* 治理工作台 */
+.gov-funnel { display: flex; flex-direction: column; gap: 12px; }
+.gov-track { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.gov-step { display: flex; flex-direction: column; align-items: center; min-width: 72px; padding: 8px 14px; background: var(--bg); border-radius: 10px; }
+.gov-step .n { font-size: 26px; font-weight: 700; line-height: 1; }
+.gov-step .l { font-size: 12px; color: var(--muted); margin-top: 4px; }
+.gov-track .arrow { color: var(--muted); font-size: 18px; }
+.gov-bypass { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.gov-pill { display: inline-block; padding: 2px 9px; border-radius: 12px; font-size: 12px; background: var(--bg); border: 1px solid var(--border); white-space: nowrap; }
+.gov-pill.ok { color: var(--ok, #3a3); border-color: var(--ok, #3a3); }
+.gov-pill.warn { color: var(--warn, #e90); border-color: var(--warn, #e90); }
+.gov-pill.fail { color: var(--fail, #c66); border-color: var(--fail, #c66); }
+.gov-pill.gray { color: var(--muted); }
+.gov-pill.brand { color: var(--brand); border-color: var(--brand); }
+.gov-tag { font-size: 11px; padding: 1px 7px; border-radius: 10px; background: var(--bg); color: var(--warn, #e90); margin-left: 5px; }
+.gov-queue { max-height: 420px; overflow: auto; }
+.gov-row { padding: 8px 6px; border-bottom: 1px solid var(--border); cursor: pointer; }
+.gov-row:hover { background: var(--bg); }
+.gov-row-main { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.gov-row-main label { font-size: 13px; }
+.gov-row-sub { font-size: 11px; color: var(--muted); word-break: break-all; margin-top: 3px; }
+.gov-empty { padding: 18px; text-align: center; color: var(--muted); }
+.gov-feedback { font-size: 12px; line-height: 1.7; margin-top: 8px; color: var(--muted); }
+.gov-list { font-size: 12px; line-height: 1.8; }
+.gov-dedupe-group { border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin-bottom: 10px; }
+.gov-dedupe-head { margin-bottom: 6px; }
+ button.danger { background: var(--fail, #c66); }
+/* 详情抽屉 */
+.drawer-overlay { position: fixed; inset: 0; background: rgba(0,0,0,.35); display: flex; justify-content: flex-end; z-index: 50; }
+.drawer { width: min(520px, 94vw); height: 100%; overflow: auto; background: var(--panel); padding: 20px; box-shadow: -8px 0 30px rgba(0,0,0,.18); }
+.drawer-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 16px; }
+.drawer-section { border-top: 1px solid var(--border); padding-top: 14px; margin-top: 14px; }
+.drawer-section h4 { margin: 0 0 10px; font-size: 13px; }
+.drawer-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+
 /* 日志 */
 .logs { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.7; max-height: 60vh; overflow: auto; background: var(--bg); border-radius: 8px; padding: 12px; }
 .logs .lv-error { color: var(--fail); } .logs .lv-warn { color: var(--warn); } .logs .lv-info { color: var(--muted); }

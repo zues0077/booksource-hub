@@ -124,29 +124,54 @@
 
     <!-- 治理 -->
     <section class="view" id="view-governance">
-      <div class="page-head"><div><h1>治理</h1><div class="sub">回收站 / 黑名单 / 去重裁决 / 批量审核放行</div></div></div>
+      <div class="page-head"><div><h1>治理</h1><div class="sub">处置工作台 → 审核放行 → 去重裁决 → 策略与回收</div></div></div>
+
+      <!-- 状态漏斗 + 旁路计数 -->
+      <div class="card gov-funnel" id="govFunnel">加载中…</div>
+
+      <!-- 1. 处置工作台 -->
       <div class="card">
-        <h3>批量审核放行</h3>
-        <div class="toolbar"><span class="sub">对待验证(pending)的源抽样测活，通过的标为已放行并优先发布</span>
+        <h3>处置工作台 <span class="sub" style="font-weight:normal;font-size:12px">按风险排序，先处理最该处理的</span></h3>
+        <div class="toolbar"><span class="sub" id="workQueueCount"></span>
+          <select id="workQueueFilter"><option value="all">全部待办</option><option value="pending">待审核</option><option value="failed">测活失败</option><option value="duplicate">重复待裁决</option></select>
+          <button id="workQueueRefresh" class="ghost">刷新</button></div>
+        <div id="workQueue" class="gov-queue"></div>
+      </div>
+
+      <!-- 2. 审核放行 -->
+      <div class="card">
+        <h3>审核放行 <span class="sub" style="font-weight:normal;font-size:12px">抽样测活 → 确认放行；放行≠发布</span></h3>
+        <div class="toolbar"><span class="sub">对待审核(pending)源串行抽样测活，通过的标为已放行并在发布时优先排序</span>
           <button id="govApprove">批量测活放行</button></div>
-        <div id="govApproveResult" style="font-size:12px;line-height:1.7"></div>
+        <div id="govApproveResult" class="gov-feedback" role="status"></div>
       </div>
+
+      <!-- 3. 去重裁决 -->
       <div class="card">
-        <h3>重复源裁决</h3>
+        <h3>去重裁决 <span class="sub" style="font-weight:normal;font-size:12px">同域多源，人工决定保留谁</span></h3>
         <div class="toolbar"><span class="sub" id="dedupeCount"></span><button id="dedupeRefresh" class="ghost">刷新</button></div>
-        <div id="dedupeBody" style="font-size:12px;line-height:1.8"></div>
+        <div id="dedupeBody" class="gov-dedupe"></div>
+      </div>
+
+      <!-- 4. 策略与回收 -->
+      <div class="card">
+        <h3>策略 · 黑名单规则 <span class="sub" style="font-weight:normal;font-size:12px">规则型拉黑，下次采集生效</span></h3>
+        <div class="toolbar"><input id="blValue" placeholder="域名(example.com) 或 URL 模式(*/spam/*、/正则/)"><select id="blKind"><option value="domain">域名</option><option value="pattern">模式</option></select><button id="blAdd">加黑</button>
+          <input id="blTestUrl" placeholder="测试某 URL 是否命中黑名单"><button id="blTest" class="ghost">测试</button></div>
+        <div id="blList" class="gov-list"></div>
+        <div id="blTestResult" class="gov-feedback" role="status"></div>
       </div>
       <div class="card">
-        <h3>黑名单</h3>
-        <div class="toolbar"><input id="blValue" placeholder="域名(example.com) 或 URL 模式(*/spam/*、/正则/)"><select id="blKind"><option value="domain">域名</option><option value="pattern">模式</option></select><button id="blAdd">加黑</button></div>
-        <div id="blList" style="font-size:12px;line-height:1.8;margin-top:8px"></div>
-      </div>
-      <div class="card">
-        <h3>回收站</h3>
+        <h3>回收站 <span class="sub" style="font-weight:normal;font-size:12px">软删除可恢复；临时存放，定期清理</span></h3>
         <div class="toolbar"><span class="sub" id="trashCount"></span><button id="trashRefresh" class="ghost">刷新</button></div>
-        <div id="trashList" style="font-size:12px;line-height:1.8"></div>
+        <div id="trashList" class="gov-list"></div>
       </div>
     </section>
+
+    <!-- 单条治理详情抽屉 -->
+    <div id="detailOverlay" class="drawer-overlay" style="display:none">
+      <div class="drawer" id="detailDrawer"><div id="detailBody"></div></div>
+    </div>
 
     <!-- 发布 -->
     <section class="view" id="view-publish">
