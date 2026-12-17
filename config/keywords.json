@@ -1,0 +1,14 @@
+{
+  "domainSpecific": {
+    "qidian.com": ["玄鉴仙族", "季越人"],
+    "jjwxc.net": ["修真界第一营销咖", "云霄桂月"],
+    "zongheng.com": ["无敌天命", "青鸾峰上"],
+    "17k.com": ["罪恶之城", "烟雨江南"],
+    "fanqienovel.com": ["我不是戏神", "三九音域"],
+    "faloo.com": ["三国帝皇之万界征战", "无量功德"],
+    "ciweimao.com": ["我真不是邪神走狗", "万劫火"],
+    "qimao.com": ["大荒吞天诀", "铁马飞桥"]
+  },
+  "generic": ["重生", "系统", "穿越", "斗破苍穹", "剑来"],
+  "staticProbe": ["zzzzz"]
+}

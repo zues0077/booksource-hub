@@ -1,0 +1,20 @@
+# booksource-hub —— Legado 书源采集/测活/治理服务
+# 部署：把本目录拷到 NAS，飞牛 Docker → Compose → 新增项目 → 选本目录
+services:
+  booksource-hub:
+    build: .
+    image: booksource-hub:latest
+    container_name: booksource-hub
+    restart: unless-stopped
+    ports:
+      - "8736:8736"          # 8736 实测空闲（2026-12-17）
+    volumes:
+      - ./data:/data
+    environment:
+      - TZ=Asia/Shanghai
+      - PORT=8736
+      - PUBLIC_PORT=8736
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
+      - LEGADO_PASSWORD=${LEGADO_PASSWORD:-}
+      - LEGADO_BASE_URL=${LEGADO_BASE_URL:-}
+      - HTTP_PROXY=${HTTP_PROXY:-}

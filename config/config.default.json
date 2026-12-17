@@ -1,0 +1,38 @@
+{
+  "server": { "port": 8736, "publicPort": 0 },
+  "dataDir": "/data",
+  "collect": {
+    "intervalHours": 24,
+    "workers": 1,
+    "timeoutMs": 15000,
+    "proxy": "",
+    "mirror": []
+  },
+  "check": {
+    "intervalHours": 72,
+    "depth": "search",
+    "workers": 1,
+    "perDomainConcurrency": 2,
+    "respectConcurrentRate": true,
+    "timeoutMs": 15000,
+    "jsTimeoutMs": 30000,
+    "contentMinChars": 500,
+    "tocMinChapters": 10,
+    "staticListCheck": true,
+    "retryTransient": 1,
+    "jitterMs": 1500,
+    "verifiedTtlDays": 7,
+    "excludeSources": []
+  },
+  "push": {
+    "intervalHours": 1,
+    "mode": "api",
+    "legado": {
+      "baseUrl": "",
+      "password": "",
+      "onlyVerified": false
+    },
+    "publishBaseUrl": ""
+  },
+  "auth": { "user": "admin", "password": "" }
+}

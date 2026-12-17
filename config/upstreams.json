@@ -1,0 +1,48 @@
+{
+  "upstreams": [
+    {
+      "id": "tickmao",
+      "name": "tickmao 精选验证源",
+      "type": "json",
+      "url": "https://cdn.jsdelivr.net/gh/tickmao/Novel@master/sources/legado/full.json",
+      "kind": "bookSource",
+      "enabled": true,
+      "intervalHours": 24,
+      "headers": {},
+      "note": "约 397 条经固定版本引擎验证的书源"
+    },
+    {
+      "id": "feyakit-curated",
+      "name": "feyakit 全可用源",
+      "type": "json",
+      "url": "https://raw.githubusercontent.com/feyakit/idj-booksource/main/curated.json",
+      "kind": "bookSource",
+      "enabled": true,
+      "intervalHours": 24,
+      "headers": {},
+      "note": "四步验证后发布的可用源集合"
+    },
+    {
+      "id": "co1dn1ght-top600",
+      "name": "Co1dN1ght 精选 600",
+      "type": "json",
+      "url": "https://cdn.jsdelivr.net/gh/Co1dN1ght/yuedu-shuyuan@main/jingxuan-top600.json",
+      "kind": "bookSource",
+      "enabled": true,
+      "intervalHours": 24,
+      "headers": {},
+      "note": "43 个上游聚合后按保留策略筛出的精选"
+    },
+    {
+      "id": "co1dn1ght-rss",
+      "name": "Co1dN1ght RSS 订阅源",
+      "type": "json",
+      "url": "https://cdn.jsdelivr.net/gh/Co1dN1ght/yuedu-shuyuan@main/dingyue.json",
+      "kind": "rssSource",
+      "enabled": true,
+      "intervalHours": 48,
+      "headers": {},
+      "note": "约 2835 条 RssSource 订阅源"
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "name": "booksource-hub",
+  "version": "0.1.0",
+  "description": "Legado 书源/订阅/规则采集、测活、治理、推送服务（P0+P1 骨架）",
+  "private": true,
+  "license": "GPL-3.0-or-later",
+  "main": "src/server/web.js",
+  "scripts": {
+    "start": "node src/server/web.js",
+    "test": "node tests/run-tests.js"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
