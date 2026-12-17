@@ -603,6 +603,44 @@ t('category.normalizeManual：clear 由路由识别（normalize 不吞掉其它�
   assert.equal(m.clear, undefined, 'clear 不是分类字段，由路由层单独处理')
 })
 
+t('autoDedupe：同URL合并、同规则指纹合并、规则不同不合并', () => {
+  const src = (url, name, extra) => Object.assign({
+    bookSourceUrl: url, bookSourceName: name, bookSourceGroup: '小说',
+    searchUrl: 'http://x/search', ruleSearch: '[]', enabled: true, lastUpdateTime: 1
+  }, extra || {})
+  // 同 URL（URL 去尾注释后相同）
+  const r1 = dedupe.autoDedupe([
+    src('http://a.com/s', 'A1'), src('http://a.com/s##grp', 'A2'), src('http://b.com/s', 'B')
+  ])
+  assert.equal(r1.summary.byUrl >= 1, true)
+  assert.ok(r1.removeIds.some(x => x.includes('a.com')), '同 URL 应移除一条')
+  assert.equal(r1.removeIds.some(x => x.includes('b.com')), false, '不同 URL 不动')
+  // 规则指纹完全相同（不同 URL、同规则）
+  const same = () => src('http://x' + Math.random() + '.com/s', 'X', { searchUrl: 'http://same', ruleSearch: '["same"]' })
+  const r2 = dedupe.autoDedupe([same(), same(), same()])
+  assert.ok(r2.summary.byFingerprint >= 1, '应识别同规则指纹组')
+  assert.equal(r2.removeIds.length, 2, '3 条同规则应删 2 留 1')
+  // 规则不同不合并
+  const r3 = dedupe.autoDedupe([
+    src('http://d1.com', 'D1', { ruleSearch: '["r1"]' }),
+    src('http://d2.com', 'D2', { ruleSearch: '["r2"]' })
+  ])
+  assert.equal(r3.summary.groups, 0, '不同规则不应合并')
+})
+t('autoDedupe：better 保留 + 人工标注继承', () => {
+  const src = (url, extra) => Object.assign({
+    bookSourceUrl: url, bookSourceName: url, bookSourceGroup: '小说',
+    searchUrl: 'http://x', ruleSearch: '["same"]', enabled: true, lastUpdateTime: 1
+  }, extra || {})
+  const r = dedupe.autoDedupe([
+    src('http://good.com', { enabled: true, bookSourceGroup: '小说#组#注', lastUpdateTime: 100 }),
+    src('http://bad.com', { enabled: false, lastUpdateTime: 1, _meta: { manual: { approved: true, note: '人工备注', tags: ['漫画'] } } })
+  ])
+  const g = r.groups[0]
+  assert.ok(g.keep.includes('good.com'), '启用+注释多+时间新的应被保留')
+  assert.deepEqual(g.inherit, { approved: true, note: '人工备注', tags: ['漫画'] }, '被删项的人工标注应继承到保留项')
+})
+
 // 统一执行异步断言
 ;(async () => {
   for (const { name, fn } of asyncTests) {

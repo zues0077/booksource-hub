@@ -553,27 +553,53 @@
     })
   }
   $('trashRefresh').onclick = loadTrash
+  // 自动去重：入口显示待清理统计 + 上次报告；预览/执行/撤销
   async function loadDedupe() {
-    const r = await api.dedupeReview()
-    if (!r.ok) { $('dedupeBody').innerHTML = '<div class="gov-empty">' + esc(r.error || '暂无') + '</div>'; return }
-    const groups = r.groups || []
-    $('dedupeCount').textContent = `同域多源 ${groups.length} 组`
-    $('dedupeBody').innerHTML = groups.length ? groups.map((g, i) => `<div class="gov-dedupe-group">
-      <div class="gov-dedupe-head"><b>${esc(g.host)}</b> · ${g.items.length} 条 <span class="sub">建议保留：${esc(g.suggested && g.suggested.name || '')}</span></div>
-      ${g.items.map(it => `<div class="gov-row"><label><input type="radio" name="dup-${i}" value="${esc(it.id)}" ${g.suggested && g.suggested.id === it.id ? 'checked' : ''}> ${esc(it.name || it.id)}</label></div>`).join('')}
-      <div class="drawer-actions"><button class="ghost" data-dres="${i}">保留所选·删其余</button></div></div>`).join('') : '<div class="gov-empty">未发现重复组</div>'
-    $('dedupeBody').querySelectorAll('[data-dres]').forEach(b => b.onclick = () => {
-      const i = Number(b.dataset.dres), g = groups[i]
-      const sel = $('dedupeBody').querySelector(`input[name="dup-${i}"]:checked`)
-      if (!sel) { toast('请先选一条'); return }
-      const remove = g.items.filter(x => x.id !== sel.value).map(x => x.id)
-      govConfirm(`确认保留「${esc(sel.value)}」，删除同域其余 ${remove.length} 条？删除的会进回收站，可恢复。`, async () => {
-        const rr = await api.dedupeResolve({ keep: sel.value, remove })
-        toast(rr.ok ? ('已裁决：保留 1 条，删除 ' + rr.removed + ' 条') : ('失败：' + rr.error)); loadDedupe(); loadTrash(); loadGovOverview()
-      })
+    // 先拉 dryRun 报告看当前可清理量
+    const prev = await api.dedupeAuto({ dryRun: true })
+    const rep = await api.dedupeReport()
+    if (!prev.ok) { $('dedupeBody').innerHTML = '<div class="gov-empty">' + esc(prev.error || '加载失败') + '</div>'; return }
+    const s = prev.report.summary || {}
+    $('dedupeCount').textContent = `可自动合并 ${s.groups || 0} 组 / 清理 ${s.removable || 0} 条（URL ${s.byUrl || 0} 组 · 规则指纹 ${s.byFingerprint || 0} 组）`
+    let html = ''
+    const last = rep.report
+    if (last && last.at) {
+      html += `<div class="gov-report-head">上次自动去重：${new Date(last.at).toLocaleString()} · 合并 ${(last.summary || {}).groups || 0} 组 / 删除 ${last.removedCount || 0} 条（进回收站）</div>`
+    }
+    if (!s.groups) html += '<div class="gov-empty">没有完全重复的书源 ✓</div>'
+    else {
+      const sample = prev.report.groups.slice(0, 12)
+      html += sample.map(g => `<div class="gov-dedupe-group"><div class="gov-dedupe-head"><b>${esc(g.keepName || g.keep)}</b> <span class="gov-pill gray">${esc(g.reason)}</span> · ${g.remove.length} 条可合并</div>
+        <div class="gov-row-sub">保留：${esc(g.keep)} · 移除 ${g.remove.length} 条</div></div>`).join('')
+      if (prev.report.groups.length > sample.length) html += `<div class="sub">…还有 ${prev.report.groups.length - sample.length} 组，去重后见完整报告</div>`
+    }
+    $('dedupeBody').innerHTML = html
+  }
+  // 预览：把 dryRun 报告完整展开（点预览时渲染全部组）
+  $('dedupePreview').onclick = async () => {
+    const box = $('dedupeBody'); box.innerHTML = '计算中…'
+    const r = await api.dedupeAuto({ dryRun: true })
+    if (!r.ok) { box.innerHTML = '<div class="gov-empty">失败：' + esc(r.error) + '</div>'; return }
+    const gs = r.report.groups || []
+    box.innerHTML = `<div class="gov-report-head">预览：可合并 ${gs.length} 组、清理 ${(r.report.summary || {}).removable || 0} 条（未做任何改动）</div>` +
+      (gs.length ? gs.map(g => `<div class="gov-dedupe-group"><div class="gov-dedupe-head"><b>${esc(g.keepName || g.keep)}</b> <span class="gov-pill gray">${esc(g.reason)}</span></div>
+        <div class="gov-row-sub">保留 ${esc(g.keep)} → 移除：${g.remove.map(esc).join('、')}</div></div>`).join('') : '<div class="gov-empty">没有可合并的重复源</div>')
+  }
+  $('dedupeAuto').onclick = async () => {
+    const r0 = await api.dedupeAuto({ dryRun: true })
+    if (!r0.ok || !(r0.report.summary || {}).groups) { toast(r0.ok ? '没有可清理的重复源' : ('失败：' + r0.error)); return }
+    const s = r0.report.summary
+    govConfirm(`自动合并 ${s.groups} 组、删除 ${s.removable} 条内容完全重复的书源？被删项进回收站，可一键撤销。`, async () => {
+      const r = await api.dedupeAuto({ dryRun: false })
+      toast(r.ok ? (`完成：合并 ${(r.report.summary || {}).groups || 0} 组，删除 ${r.report.removedCount || 0} 条`) : ('失败：' + r.error))
+      loadDedupe(); loadTrash(); loadGovOverview(); loadWorkQueue()
     })
   }
-  $('dedupeRefresh').onclick = loadDedupe
+  $('dedupeUndo').onclick = async () => {
+    const r = await api.dedupeUndo()
+    toast(r.ok ? (`已撤销：恢复 ${r.restored} 条${r.missing ? '，' + r.missing + ' 条已不在回收站' : ''}`) : ('失败：' + r.error))
+    if (r.ok) { loadDedupe(); loadTrash(); loadGovOverview() }
+  }
   $('govApprove').onclick = async e => {
     e.target.disabled = true
     const box = $('govApproveResult'); box.textContent = '批量测活中，可能要几分钟…'

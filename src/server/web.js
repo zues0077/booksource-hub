@@ -580,6 +580,72 @@ const routes = {
     })
   },
 
+  // ---- 自动去重：URL 精确 + 规则指纹完全一致，严格判据不误删 ----
+  'POST /api/dedupe/auto': async (req) => {
+    const body = await readBody(req)
+    const dryRun = !!body.dryRun
+    const reportFn = () => {
+      const pool = store.loadPool('sources')
+      const report = dedupe.autoDedupe(pool)
+      return { report, pool }
+    }
+    if (dryRun) {
+      const { report } = reportFn()
+      return { ok: true, dryRun: true, report }
+    }
+    return withLock('write:all', async () => {
+      const { report, pool } = reportFn()
+      store.backupPool('before-auto-dedupe', cfg.collect.keepBackups)
+      const byId = new Map(pool.map(s => [s.bookSourceUrl, s]))
+      // 保留项先合并人工标注（把被删项里有、保留项没有的标注补进去）
+      for (const g of report.groups) {
+        const keep = byId.get(g.keep)
+        if (!keep) continue
+        const patch = Object.assign({}, g.inherit)
+        if (Object.keys(patch).length) poolAdmin.mark('sources', g.keep, patch)
+      }
+      // 移除项软删除进回收站，记录本批次 trashId 供撤销
+      const restored = []
+      for (const id of report.removeIds) {
+        const r = poolAdmin.softDelete('sources', id)
+        if (r.ok) restored.push(id)
+      }
+      const saved = {
+        at: Date.now(), kind: 'auto-dedupe', summary: report.summary,
+        groups: report.groups.map(g => ({ key: g.key, type: g.type, keep: g.keep, keepName: g.keepName, remove: g.remove, reason: g.reason })),
+        removeIds: restored, removedCount: restored.length
+      }
+      store.atomicWriteJson(store.dataPath('pool', 'dedupe-report.json'), saved)
+      log.pushLog({ module: '去重', level: 'info', msg: `自动去重完成：合并 ${report.summary.groups} 组，删除 ${restored.length} 条（进回收站，可撤销）` })
+      return { ok: true, dryRun: false, report: saved }
+    })
+  },
+
+  'GET /api/dedupe/report': async () => {
+    const r = store.readJson(store.dataPath('pool', 'dedupe-report.json'), null)
+    return { ok: true, report: r }
+  },
+
+  'POST /api/dedupe/undo': async () => {
+    return withLock('write:all', async () => {
+      const saved = store.readJson(store.dataPath('pool', 'dedupe-report.json'), null)
+      if (!saved || !Array.isArray(saved.removeIds)) return { ok: false, error: '没有可撤销的自动去重记录' }
+      const trash = store.readJson(store.dataPath('pool', 'trash.json'), [])
+      let restored = 0, missing = 0
+      for (const id of saved.removeIds) {
+        const rec = trash.find(t => t.id === String(id))
+        if (!rec) { missing++; continue }
+        const rr = poolAdmin.restore(rec.deletedAt)
+        if (rr.ok && rr.restored) restored++
+      }
+      if (restored) {
+        try { fs.unlinkSync(store.dataPath('pool', 'dedupe-report.json')) } catch (e) {}
+      }
+      log.pushLog({ module: '去重', level: 'info', msg: `撤销自动去重：恢复 ${restored} 条，缺失 ${missing} 条` })
+      return { ok: true, restored, missing }
+    })
+  },
+
   'POST /api/classify/suggest': async (req) => {
     const body = await readBody(req)
     let source = body.source

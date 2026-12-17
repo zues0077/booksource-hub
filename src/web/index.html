@@ -124,7 +124,7 @@
 
     <!-- 治理 -->
     <section class="view" id="view-governance">
-      <div class="page-head"><div><h1>治理</h1><div class="sub">处置工作台 → 审核放行 → 去重裁决 → 策略与回收</div></div></div>
+      <div class="page-head"><div><h1>治理</h1><div class="sub">处置工作台 → 审核放行 → 自动去重 → 策略与回收</div></div></div>
 
       <!-- 状态漏斗 + 旁路计数 -->
       <div class="card gov-funnel" id="govFunnel">加载中…</div>
@@ -146,10 +146,11 @@
         <div id="govApproveResult" class="gov-feedback" role="status"></div>
       </div>
 
-      <!-- 3. 去重裁决 -->
+      <!-- 3. 自动去重 -->
       <div class="card">
-        <h3>去重裁决 <span class="sub" style="font-weight:normal;font-size:12px">同域多源，人工决定保留谁</span></h3>
-        <div class="toolbar"><span class="sub" id="dedupeCount"></span><button id="dedupeRefresh" class="ghost">刷新</button></div>
+        <h3>自动去重 <span class="sub" style="font-weight:normal;font-size:12px">只合并 URL 或规则完全相同的；删的进回收站，可一键撤销</span></h3>
+        <div class="toolbar"><span class="sub" id="dedupeCount"></span>
+          <button id="dedupePreview" class="ghost">预览</button><button id="dedupeAuto">立即去重</button><button id="dedupeUndo" class="ghost">撤销上次</button></div>
         <div id="dedupeBody" class="gov-dedupe"></div>
       </div>
 
