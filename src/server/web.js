@@ -19,6 +19,9 @@ const ruleChecker = require('../core/ruleChecker')
 const publisher = require('../core/publisher')
 const scheduler = require('../core/scheduler')
 const parser = require('../core/parser')
+const category = require('../core/category')
+const classifier = require('../core/classifier')
+const discovery = require('../core/discovery')
 const { withLock } = require('../core/lock')
 
 const PORT = Number(process.env.PORT || 8736)
@@ -45,6 +48,7 @@ function loadConfig() {
   const cfg = deepMerge(def, user)
   // 环境变量覆盖敏感项
   if (process.env.HTTP_PROXY) cfg.collect.proxy = process.env.HTTP_PROXY
+  if (process.env.GITHUB_TOKEN) cfg.collect.githubToken = process.env.GITHUB_TOKEN
   if (process.env.LEGADO_PASSWORD) cfg.push.legado.password = process.env.LEGADO_PASSWORD
   if (process.env.ADMIN_PASSWORD) cfg.auth.password = process.env.ADMIN_PASSWORD
   if (process.env.LEGADO_BASE_URL) cfg.push.legado.baseUrl = process.env.LEGADO_BASE_URL
@@ -114,6 +118,55 @@ function isPublicPath(url, method) {
   return false
 }
 
+/** discovery 上下文：注入 net/parser/dedupe/classifier 与当前配置 */
+function discoveryCtx() {
+  return { net, parser, dedupe, classifier, config: cfg.collect }
+}
+
+/**
+ * 审核通过：把候选 target 抓回 → 解析归一 → 抽样测活 → 去重 → 入正式池。
+ * 测活失败不阻断入池，只记入结果（人工已确认，测活交给后续 checkAll）。
+ */
+async function approveCandidate(c) {
+  const timeoutMs = Number(cfg.collect.timeoutMs) || 15000
+  let items = []
+  try {
+    const res = await net.fetchWithTimeout(c.target, { headers: { 'User-Agent': net.UA, Accept: 'application/json,*/*' } }, timeoutMs)
+    if (res.ok) {
+      const text = await net.readText(res, timeoutMs)
+      const parsed = parser.parseSourceList(text)
+      items = (parsed.items || []).map(x => parser.normalizeBookSource(x, c.origin || 'discover')).filter(Boolean)
+    }
+  } catch (e) { return { ok: false, error: '抓取候选失败：' + String(e.message).slice(0, 100) } }
+  if (!items.length) return { ok: false, error: '候选未解析出有效书源' }
+
+  // 抽样测活 1 条（best-effort）
+  let healthNote = '未测'
+  if (cfg.check && cfg.check.enabled !== false) {
+    try {
+      const r = await checker.checkOne(items[0], cfg.check, null)
+      healthNote = (r && r.status) || 'checked'
+    } catch (e) { healthNote = '测活异常' }
+  }
+
+  // 与现有池去重后入池，继承分类/health
+  const pool = store.loadPool('sources')
+  const byUrl = new Map(pool.map((s, i) => [s.bookSourceUrl, i]))
+  let added = 0, updated = 0
+  for (const it of items) {
+    it._meta = it._meta || {}
+    it._meta.origin = c.origin || 'discover'
+    const idx = byUrl.get(it.bookSourceUrl)
+    if (idx === undefined) { pool.push(it); byUrl.set(it.bookSourceUrl, pool.length - 1); added++ }
+    else if (dedupe.better(pool[idx], it) === it) {
+      category.inheritManual(it, pool[idx])
+      pool[idx] = it; updated++
+    }
+  }
+  store.savePool('sources', pool)
+  return { ok: true, added, updated, healthNote, total: pool.length }
+}
+
 // ---------- 路由 ----------
 const routes = {
   'GET /api/health': async () => ({
@@ -132,7 +185,7 @@ const routes = {
     for (const s of sources) {
       const st = (s._meta && s._meta.health && s._meta.health.status) || 'pending'
       byStatus[st] = (byStatus[st] || 0) + 1
-      const cls = parser.classifySource(s)
+      const cls = category.effectiveCategory(s)
       byMedia[cls.mediaType] = (byMedia[cls.mediaType] || 0) + 1
       byAudience[cls.audience] = (byAudience[cls.audience] || 0) + 1
       for (const t of cls.tags) byTag[t] = (byTag[t] || 0) + 1
@@ -151,7 +204,7 @@ const routes = {
     if (q) arr = arr.filter(s => (s.bookSourceName || s.sourceName || '').toLowerCase().includes(q) || (s.bookSourceUrl || s.sourceUrl || '').toLowerCase().includes(q))
     if (kind === 'sources' && (type || tag || audience || status)) {
       arr = arr.filter(s => {
-        const cls = parser.classifySource(s)
+        const cls = category.effectiveCategory(s)
         const st = (s._meta && s._meta.health && s._meta.health.status) || 'pending'
         if (type && cls.mediaType !== type) return false
         if (audience && cls.audience !== audience) return false
@@ -162,16 +215,249 @@ const routes = {
     }
     const limit = Math.min(500, Number(url.searchParams.get('limit') || 100))
     const offset = Number(url.searchParams.get('offset') || 0)
-    return { ok: true, total: arr.length, items: arr.slice(offset, offset + limit) }
+    const items = arr.slice(offset, offset + limit).map(s => {
+      if (kind !== 'sources') return s
+      return Object.assign({}, s, { _effective: category.effectiveCategory(s) })
+    })
+    return { ok: true, total: arr.length, items }
+  },
+
+  // ---- 数据清理（备份轮转）----
+  'POST /api/maintenance/cleanup': async (req) => {
+    const body = await readBody(req)
+    return withLock('write:all', async () => {
+      const report = store.cleanupData({ dryRun: !!body.dryRun, keepBackups: Number(body.keepBackups) || cfg.collect.keepBackups || 5 })
+      return { ok: true, dryRun: !!body.dryRun, report }
+    })
+  },
+
+  'POST /api/token/test': async (req) => {
+    const body = await readBody(req)
+    const token = String(body.token || cfg.collect.githubToken || '').trim()
+    if (!token) return { ok: true, result: { ok: false, error: '未填写 Token' } }
+    const timeoutMs = Number(body.timeoutMs) || 10000
+    try {
+      const res = await net.fetchWithTimeout('https://api.github.com/rate_limit', {
+        headers: { 'User-Agent': net.UA, Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json' }
+      }, timeoutMs)
+      if (res.status === 401 || res.status === 403) {
+        return { ok: true, result: { ok: false, error: 'Token 无效或权限不足（HTTP ' + res.status + '）' } }
+      }
+      const j = await res.json()
+      const core = j.resources && j.resources.core
+      return { ok: true, result: { ok: true, limit: core && core.limit, remaining: core && core.remaining, reset: core && core.reset } }
+    } catch (e) {
+      return { ok: true, result: { ok: false, error: '验证请求失败：' + String(e.message).slice(0, 120) } }
+    }
+  },
+
+  // ---- 上游管理（data 覆盖层 CRUD）----
+  'GET /api/upstreams': async () => {
+    const base = loadDefaultUpstreams()
+    const ovFile = store.dataPath('upstreams.json')
+    const ov = fs.existsSync(ovFile) ? (store.readJson(ovFile, { upstreams: [] }).upstreams || []) : []
+    const ovById = new Map(ov.map(x => [x.id, x]))
+    const list = loadUpstreams().map(u => Object.assign({}, u, { _source: ovById.has(u.id) && !ovById.get(u.id)._deleted ? 'data' : 'builtin' }))
+    return { ok: true, upstreams: list, total: base.length }
+  },
+
+  'POST /api/upstreams': async (req) => {
+    const body = await readBody(req)
+    const u = body.upstream || body
+    if (!u || typeof u !== 'object' || !u.id || !String(u.id).trim()) return { ok: false, error: '缺少 id' }
+    u.id = String(u.id).trim()
+    return withLock('write:all', async () => {
+      const ovFile = store.dataPath('upstreams.json')
+      const ov = fs.existsSync(ovFile) ? (store.readJson(ovFile, { upstreams: [] }).upstreams || []) : []
+      const idx = ov.findIndex(x => x.id === u.id)
+      if (idx >= 0) ov[idx] = u; else ov.push(u)
+      saveUpstreamOverride(ov)
+      log.pushLog({ module: '上游', level: 'info', msg: '上游已保存：' + u.id })
+      return { ok: true, upstream: u }
+    })
+  },
+
+  'POST /api/upstreams/delete': async (req) => {
+    const body = await readBody(req)
+    const id = String(body.id || '').trim()
+    if (!id) return { ok: false, error: '缺少 id' }
+    return withLock('write:all', async () => {
+      const ovFile = store.dataPath('upstreams.json')
+      const ov = fs.existsSync(ovFile) ? (store.readJson(ovFile, { upstreams: [] }).upstreams || []) : []
+      const isBuiltin = loadDefaultUpstreams().some(x => x.id === id)
+      const idx = ov.findIndex(x => x.id === id)
+      if (isBuiltin) {
+        // 内置项：写一条 _deleted  tombstone 覆盖掉
+        const tomb = { id, _deleted: true }
+        if (idx >= 0) ov[idx] = tomb; else ov.push(tomb)
+      } else if (idx >= 0) ov.splice(idx, 1)
+      saveUpstreamOverride(ov)
+      log.pushLog({ module: '上游', level: 'info', msg: '上游已删除：' + id })
+      return { ok: true }
+    })
+  },
+
+  // ---- 可插拔采集器 / 候选池 ----
+  'GET /api/discover/providers': async () => {
+    return { ok: true, providers: discovery.list(), maxTier: Number(cfg.explore && cfg.explore.maxTier) || 1 }
+  },
+
+  'POST /api/discover/probe': async (req) => {
+    const body = await readBody(req)
+    const url = String(body.url || '').trim()
+    if (!url) return { ok: false, error: '缺少 url' }
+    // 单候选探测固定走 manual 适配器
+    const r = await discovery.runById('manual', discoveryCtx(), { url, timeoutMs: Number(body.timeoutMs) || 12000 })
+    return r
+  },
+
+  'POST /api/discover/run': async (req) => {
+    const body = await readBody(req)
+    const provider = String(body.provider || '').trim()
+    const opts = body.opts || {}
+    const info = discovery.list().find(x => x.id === provider)
+    if (!info) return { ok: false, error: '未知采集器：' + provider }
+    // 分级闸门：maxTier 决定能开到哪一级
+    const maxTier = Number(cfg.explore && cfg.explore.maxTier) || 1
+    if (info.tier > maxTier) return { ok: false, error: `采集器级别 T${info.tier} 超过当前上限 T${maxTier}（设置→探寻档位可调）` }
+    // GitHub 自动发现必须显式开启 + Token
+    if (provider === 'github' && !(cfg.explore && cfg.explore.autoDiscover)) {
+      return { ok: false, error: 'GitHub 自动发现默认关闭，需在设置中显式开启 autoDiscover' }
+    }
+    if (provider === 'github' && !String((cfg.collect && cfg.collect.githubToken) || '').trim()) {
+      return { ok: false, error: 'GitHub 采集需先配置 Token' }
+    }
+    return withLock('write:all', async () => {
+      return discovery.runById(provider, discoveryCtx(), opts)
+    })
+  },
+
+  'GET /api/candidates': async () => {
+    const cands = discovery.loadCandidates()
+    return { ok: true, total: cands.length, items: cands.slice().reverse() }
+  },
+
+  'POST /api/candidates/approve': async (req) => {
+    const body = await readBody(req)
+    const id = String(body.id || '').trim()
+    if (!id) return { ok: false, error: '缺少 id' }
+    return withLock('write:all', async () => {
+      const cands = discovery.loadCandidates()
+      const c = cands.find(x => x.id === id)
+      if (!c) return { ok: false, error: '候选不存在' }
+      const r = await approveCandidate(c)
+      if (!r.ok) return r
+      // 通过则标记 approved，保留记录供追溯
+      c.status = 'approved'; c.approvedAt = Date.now()
+      discovery.saveCandidates(cands)
+      log.pushLog({ module: '探寻', level: 'info', msg: `候选通过：${c.target} 入池 ${r.added} 条` })
+      return { ok: true, ...r }
+    })
+  },
+
+  'POST /api/candidates/reject': async (req) => {
+    const body = await readBody(req)
+    const id = String(body.id || '').trim()
+    if (!id) return { ok: false, error: '缺少 id' }
+    return withLock('write:all', async () => {
+      const cands = discovery.loadCandidates()
+      const c = cands.find(x => x.id === id)
+      if (!c) return { ok: false, error: '候选不存在' }
+      c.status = 'rejected'; c.rejectedAt = Date.now()
+      discovery.saveCandidates(cands)
+      return { ok: true }
+    })
+  },
+
+  // ---- 分类纠错 ----
+  // 注意：路由表为精确匹配，id 从 body 传入（URL 里直接带 http:// 会破坏路径解析）
+  'POST /api/pool/category': async (req) => {
+    const body = await readBody(req)
+    const id = String(body.id || '').trim()
+    if (!id) return { ok: false, error: '缺少 id（bookSourceUrl）' }
+    const manual = category.normalizeManual(body.manual || body)
+    return withLock('write:all', async () => {
+      const pool = store.loadPool('sources')
+      const idx = pool.findIndex(s => s.bookSourceUrl === id)
+      if (idx < 0) return { ok: false, error: '未找到书源：' + id }
+      pool[idx]._meta = pool[idx]._meta || {}
+      if (body.clear) delete pool[idx]._meta.manual
+      else pool[idx]._meta.manual = manual
+      store.savePool('sources', pool)
+      return { ok: true, category: category.effectiveCategory(pool[idx]) }
+    })
+  },
+
+  'POST /api/classify/suggest': async (req) => {
+    const body = await readBody(req)
+    let source = body.source
+    if (!source && body.id) {
+      source = store.loadPool('sources').find(s => s.bookSourceUrl === decodeURIComponent(body.id))
+    }
+    if (!source) return { ok: false, error: '未找到书源，或未传 source' }
+    const suggestion = await classifier.suggestCategory(source)
+    return { ok: true, suggestion: suggestion }
+  },
+
+  'POST /api/upstreams/test': async (req) => {
+    const body = await readBody(req)
+    const u = body.upstream || body
+    // dryRun：直接调 collectOne，不写 raw / 不入库
+    const state = { cursors: {}, lastRun: {} }
+    const r = await collector.collectOne(u, cfg.collect, state, { dryRun: true })
+    return { ok: true, result: { ok: r.ok, added: r.added || 0, error: r.error || '', unchanged: !!r.unchanged } }
+  },
+
+  'POST /api/mirror/test': async (req) => {
+    const body = await readBody(req)
+    const sample = String(body.url || 'https://cdn.jsdelivr.net/gh/tickmao/Novel@master/sources/legado/full.json').trim()
+    const mirror = body.mirror !== undefined ? body.mirror : cfg.collect.mirror
+    const timeoutMs = Number(body.timeoutMs) || 12000
+    let channels = []
+    if (typeof mirror === 'string') channels = [{ label: '直连原址', value: '' }, { label: '加速通道', value: mirror, type: 'prefix' }]
+    else if (Array.isArray(mirror)) channels = [{ label: '直连原址', value: '' }].concat(mirror.filter(m => m && m.value))
+    else channels = [{ label: '直连原址', value: '' }]
+    const results = []
+    for (const ch of channels) {
+      const t0 = Date.now()
+      const reqUrl = ch.value ? collector.applyMirror(sample, [ch]) : sample
+      const one = { label: ch.label || ch.id || '未命名', url: reqUrl.slice(0, 120), ok: false, ms: 0, items: 0, error: '' }
+      try {
+        const res = await net.fetchWithTimeout(reqUrl, { headers: { 'User-Agent': net.UA, Accept: 'application/json,*/*' } }, timeoutMs)
+        one.status = res.status
+        const text = await net.readText(res, timeoutMs)
+        const t = String(text || '').replace(/^\uFEFF/, '').trim()
+        // 正文校验：必须是合法 JSON 数组（书源列表），否则视为 200 拦截页/假活
+        try {
+          const j = JSON.parse(t)
+          if (Array.isArray(j) && j.length > 0 && (j[0].bookSourceUrl || j[0].sourceUrl)) {
+            one.ok = res.ok; one.items = j.length
+          } else one.error = '正文不是书源数组（疑似拦截页）'
+        } catch (e) { one.error = '正文非 JSON（疑似拦截页）' }
+      } catch (e) { one.error = String(e.message).slice(0, 100) }
+      one.ms = Date.now() - t0
+      results.push(one)
+    }
+    const usable = results.filter(r => r.ok).sort((a, b) => a.ms - b.ms)
+    return { ok: true, results, fastest: usable.length ? usable[0].label : '' }
+  },
+
+  'POST /api/proxy/test': async (req) => {
+    const body = await readBody(req)
+    const proxy = String(body.proxy || cfg.collect.proxy || '').trim()
+    const target = body.target ? String(body.target) : undefined
+    const timeoutMs = Number(body.timeoutMs) || 10000
+    const r = await net.testProxy(proxy, target, timeoutMs)
+    return { ok: true, result: r }
   },
 
   'POST /api/collect': async (req) => {
     const body = await readBody(req)
     return withLock('write:all', async () => {
-      store.backupPool('before-collect')
+      store.backupPool('before-collect', cfg.collect.keepBackups)
       const ups = loadUpstreams().filter(u => !body.upstreamId || u.id === body.upstreamId)
       const state = store.loadState()
-      const r = await collector.collectAll(cfg.collect, ups, state)
+      const r = await collector.collectAll(cfg.collect, ups, state, { force: !!body.force })
       const merged = mergeCollected(r.items)
       state.lastCollect = Date.now()
       store.saveState(state)
@@ -261,12 +547,17 @@ const routes = {
       const rawHost = (req && req.headers && req.headers.host) || `127.0.0.1:${PORT}`
       const host = rawHost.includes(':') && !rawHost.startsWith('[') ? rawHost : `${rawHost}:${PORT}`
       const base = `http://${host}/publish`
-      return { ok: true, manifest, urls: {
-        sources: `${base}/sources.json`,
-        rss: `${base}/rss.json`,
-        rules: `${base}/rules.json`,
-        manifest: `${base}/manifest.json`
-      } }
+      // 从 manifest.subscribe 动态生成全部订阅 URL（含按类型的分类订阅）
+      const urls = {}
+      const sub = (manifest && manifest.subscribe) || {
+        'sources.json': { label: '全部书源', url: 'sources.json' },
+        'rss.json': { label: '全部订阅', url: 'rss.json' },
+        'rules.json': { label: '替换规则', url: 'rules.json' },
+        'manifest.json': { label: '清单', url: 'manifest.json' }
+      }
+      for (const [name, info] of Object.entries(sub)) urls[name] = `${base}/${info.url}`
+      urls.manifest = `${base}/manifest.json`
+      return { ok: true, manifest, urls, subscribe: sub }
     })
   },
 
@@ -321,10 +612,30 @@ const routes = {
   })
 }
 
-function loadUpstreams() {
+/** 读取上游：config 默认（只读基线） + data/upstreams.json 覆盖层（按 id 合并，data 优先） */
+function loadDefaultUpstreams() {
   const f = path.join(CONFIG_DIR, 'upstreams.json')
   try { return JSON.parse(fs.readFileSync(f, 'utf-8')).upstreams || [] }
   catch (e) { return [] }
+}
+function loadUpstreams() {
+  const base = loadDefaultUpstreams()
+  const ovFile = store.dataPath('upstreams.json')
+  const ov = fs.existsSync(ovFile) ? store.readJson(ovFile, { upstreams: [] }) : { upstreams: [] }
+  const override = Array.isArray(ov) ? ov : (ov.upstreams || [])
+  const byId = new Map()
+  for (const u of base) byId.set(u.id, u)
+  const deleted = new Set()
+  for (const u of override) {
+    if (u._deleted) { deleted.add(u.id); byId.delete(u.id); continue }
+    byId.set(u.id, u) // data 覆盖层整条替换同 id（同 id 更新，新 id 追加）
+  }
+  return Array.from(byId.values())
+}
+
+/** 写入 data 覆盖层（整份存），供 CRUD 复用 */
+function saveUpstreamOverride(list) {
+  store.atomicWriteJson(store.dataPath('upstreams.json'), { upstreams: list })
 }
 
 // ---------- 调度器（模块级，供配置热重建） ----------
@@ -335,7 +646,7 @@ const KW_PATH = path.join(CONFIG_DIR, 'keywords.json')
 function buildSchedulerTasks() {
   return {
     collect: async () => withLock('write:all', async () => {
-      store.backupPool('scheduled-collect')
+      store.backupPool('scheduled-collect', cfg.collect.keepBackups)
       const state = store.loadState()
       const r = await collector.collectAll(cfg.collect, loadUpstreams(), state)
       mergeCollected(r.items)
@@ -419,6 +730,8 @@ function mergeCollected(items) {
         // 采到的更好 → 原位替换；继承旧测活状态（内容指纹变了会被版本保护自动重测）
         const oldMeta = pool[idx]._meta
         if (oldMeta && oldMeta.health && item._meta && !item._meta.health) item._meta.health = oldMeta.health
+        // 继承人工分类，重采不冲掉用户改过的类别
+        category.inheritManual(item, pool[idx])
         pool[idx] = item
         updatedSources++
       }

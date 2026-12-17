@@ -13,6 +13,11 @@ const ruleChecker = require('../src/core/ruleChecker')
 const schedulerLib = require('../src/core/scheduler')
 const publisher = require('../src/core/publisher')
 const net = require('../src/core/net')
+const category = require('../src/core/category')
+const classifier = require('../src/core/classifier')
+const store = require('../src/core/store')
+const discovery = require('../src/core/discovery')
+const discoveryScore = require('../src/core/discovery/score')
 const { withLock } = require('../src/core/lock')
 
 let pass = 0, fail = 0
@@ -340,6 +345,95 @@ t('classifySource 返回完整分类', () => {
   assert.equal(c.audience, 'adult')
   assert.equal(c.targetApp, 'legado3')
   assert.equal(c.rawFormat, 'legado-json')
+})
+
+console.log('梯队1 · 分类纠错:')
+t('effectiveCategory：manual 覆盖自动分类', () => {
+  const s = { _meta: { mediaType: 'text', audience: 'general', tags: ['小说'], manual: { mediaType: 'comic', audience: 'adult', tags: ['漫画'] } } }
+  const c = category.effectiveCategory(s)
+  assert.equal(c.mediaType, 'comic'); assert.equal(c.audience, 'adult')
+  assert.deepEqual(c.tags, ['漫画']); assert.equal(c.manual, true)
+})
+t('inheritManual：重采继承人工分类', () => {
+  const old = { _meta: { manual: { mediaType: 'comic' } } }
+  const fresh = { _meta: { mediaType: 'text' } }
+  category.inheritManual(fresh, old)
+  assert.equal(fresh._meta.manual.mediaType, 'comic')
+  assert.equal(fresh._meta.mediaType, 'text')
+})
+t('normalizeManual：非法值被过滤', () => {
+  const m = category.normalizeManual({ mediaType: 'hack', audience: 'xxx', tags: ['A', '', 'B'] })
+  assert.equal(m.mediaType, undefined); assert.equal(m.audience, undefined)
+  assert.deepEqual(m.tags, ['A', 'B'])
+})
+ta('classifier.suggestCategory：规则版可判定漫画/成人', async () => {
+  const r = await classifier.suggestCategory({ bookSourceName: '漫画源', bookSourceUrl: 'http://m.com', bookSourceGroup: '漫画' })
+  assert.equal(r.mediaType, 'comic')
+  const a = await classifier.suggestCategory({ bookSourceName: '成人内容', bookSourceUrl: 'http://a.com', bookSourceGroup: '成人' })
+  assert.equal(a.audience, 'adult')
+})
+
+console.log('梯队1 · 采集器框架:')
+t('discovery.list：三个适配器已注册且分级', () => {
+  const list = discovery.list()
+  const m = Object.fromEntries(list.map(x => [x.id, x]))
+  assert.equal(m.manual.tier, 1); assert.equal(m.github.tier, 2); assert.equal(m.webdir.tier, 3)
+  assert.equal(m.github.enabledByDefault, false)
+})
+t('score.scoreCandidate：内容指纹命中率高→accept', () => {
+  const items = [{ bookSourceUrl: 'http://a.com', searchUrl: 's' }, { bookSourceUrl: 'http://b.com', searchUrl: 's' }]
+  const r = discoveryScore.scoreCandidate(items, { name: '书源 legado', paths: ['a.json', 'b.json'], stars: 200, staleDays: 30 })
+  assert.ok(r.score >= 70); assert.equal(r.accept, true)
+})
+t('score.scoreCandidate：非书源内容被否决', () => {
+  const items = [{ foo: 1 }, { bar: 2 }]
+  const r = discoveryScore.scoreCandidate(items, { name: 'random' })
+  assert.equal(r.accept, false)
+})
+
+console.log('梯队1 · 分类订阅 / 留存 / 镜像:')
+t('publisher：按类型与受众产出分类订阅文件', () => {
+  const td = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'bsh-t1-'))
+  const oldDir = process.env.DATA_DIR
+  process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+  try {
+    const mk = (url, type, aud) => ({ bookSourceUrl: url, bookSourceName: 'x', bookSourceGroup: 'g', bookSourceType: type, searchUrl: 's',
+      _meta: { health: { status: 'ok' }, mediaType: ({ 0: 'text', 2: 'comic' })[type] || 'text', audience: aud || 'general', tags: [] } })
+    store.savePool('sources', [mk('http://a.com', 0, 'general'), mk('http://b.com', 2, 'general'), mk('http://c.com', 0, 'adult')])
+    store.savePool('subscriptions', []); store.savePool('rules', [])
+    const m = publisher.publishAll()
+    assert.ok(m.subscribe['sources-comic.json'], '应有漫画订阅')
+    assert.ok(m.subscribe['sources-adult.json'], '应有成人订阅')
+    assert.equal(m.files['sources-comic.json'].count, 1)
+    assert.equal(m.files['sources-adult.json'].count, 1)
+  } finally {
+    if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+    store.setDataDir(process.env.DATA_DIR || require('node:path').join(__dirname, '..', 'data'))
+  }
+})
+t('store.rotateBackups：同日多份只留最近+每日最后', () => {
+  const fs = require('node:fs'), p = require('node:path'), os = require('node:os')
+  const td = fs.mkdtempSync(p.join(os.tmpdir(), 'bsh-bk-'))
+  const oldDir = process.env.DATA_DIR
+  process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+  try {
+    for (let h = 1; h <= 8; h++) fs.writeFileSync(store.dataPath('pool', 'sources.bak-2026-12-17T0' + h + '-00-00-000Z-x.json'), '[]')
+    fs.writeFileSync(store.dataPath('pool', 'sources.bak-2026-12-16T09-00-00-000Z-x.json'), '[]')
+    const r = store.rotateBackups(3, false)
+    assert.ok(r.removed.length >= 5, '应删除旧备份')
+    const left = fs.readdirSync(store.dataPath('pool')).filter(f => f.includes('.bak-'))
+    assert.ok(left.length <= 4, '保留份数受控')
+  } finally {
+    if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+    store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))
+  }
+})
+t('collector.applyMirror：前缀/模板/替换三种通道', () => {
+  const u = 'https://raw.githubusercontent.com/a/b/main/x.json'
+  assert.equal(collector.applyMirror(u, [{ type: 'prefix', value: 'https://mirror.cdn/', enabled: true }]), 'https://mirror.cdn/' + u)
+  assert.equal(collector.applyMirror(u, [{ type: 'template', value: 'https://m.cdn/f?u={url}' }]).includes(encodeURIComponent(u)), true)
+  assert.equal(collector.applyMirror(u, [{ type: 'replace', value: 'https://raw.githubusercontent.com=>https://ghproxy.net/https://raw.githubusercontent.com' }]).startsWith('https://ghproxy.net/'), true)
+  assert.equal(collector.applyMirror(u, []), u)
 })
 
 // 统一执行异步断言

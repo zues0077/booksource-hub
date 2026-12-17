@@ -64,14 +64,51 @@ async function fetchGiteeContent(upstream, headers, timeoutMs) {
 }
 
 /**
+ * 加速通道：把原始 URL 按 mirror 配置改写成加速地址，只用于实际请求。
+ * 原 URL 仍作去重主键 / cursor 键 / 限流键，保证换通道不产生重复源。
+ * mirror 支持字符串（旧格式：单个模板，用 {url} 占位或自动拼前缀）与数组（通道对象）。
+ * 通道对象：{ id, label, type: 'prefix'|'template'|'replace', value, enabled }
+ */
+function applyMirror(url, mirror) {
+  if (!mirror) return url
+  let list = mirror
+  if (typeof mirror === 'string') list = [{ type: 'prefix', value: mirror, enabled: true }]
+  if (!Array.isArray(list)) return url
+  for (const m of list) {
+    if (!m || m.enabled === false || !m.value) continue
+    try {
+      if (m.type === 'template' || String(m.value).includes('{url}')) {
+        return String(m.value).replace(/\{url\}/g, encodeURIComponent(url))
+      }
+      if (m.type === 'replace') {
+        // value 形如 "源前缀=>目标前缀"
+        const [from, to] = String(m.value).split('=>')
+        if (from && to && url.startsWith(from)) return to + url.slice(from.length)
+      }
+      // 默认 prefix：仅 GitHub raw / jsdelivr 类拼前缀
+      if (/^https?:\/\//.test(url)) return String(m.value).replace(/\/$/, '') + '/' + url
+    } catch (e) { /* 单条通道失败继续下一条 */ }
+  }
+  return url
+}
+
+/**
  * 采集单个上游
  * @returns {Promise<{ok, added, updated, failed, items, error, sha256}>}
  */
-async function collectOne(upstream, cfg, state) {
+async function collectOne(upstream, cfg, state, opts) {
+  const dryRun = !!(opts && opts.dryRun)
   const url = String(upstream.url || '').trim()
   const isGitee = String(upstream.type || '').toLowerCase() === 'gitee'
   if (!url && !isGitee) return { ok: false, error: '上游 URL 为空', items: [] }
   const headers = Object.assign({ 'User-Agent': net.UA, Accept: 'application/json,*/*' }, upstream.headers || {})
+  // GitHub Token：仅对 GitHub 类上游/api 注入，提升 API 限额 60→5000/h
+  const token = String((cfg && cfg.githubToken) || '')
+  const isGitHub = /github|api\.github\.com/i.test(upstream.type || '') || /api\.github\.com|github\.com/i.test(url)
+  if (token && isGitHub && !isGitee) {
+    headers['Authorization'] = 'Bearer ' + token
+    headers['Accept'] = 'application/vnd.github+json'
+  }
   const timeoutMs = Number(cfg.timeoutMs) || 15000
   let text
   let respMeta = null
@@ -89,7 +126,10 @@ async function collectOne(upstream, cfg, state) {
     if (prevCur.lastModified) condHeaders['If-Modified-Since'] = prevCur.lastModified
     let res
     try {
-      res = await net.fetchWithTimeout(url, { headers: condHeaders, redirect: 'follow' }, timeoutMs)
+      // 加速通道只改实际请求 URL；去重/限流/cursor 仍用原始 url
+      const reqUrl = applyMirror(url, cfg.mirror)
+      if (reqUrl !== url) pushLog({ module: '采集', level: 'info', msg: upstream.name + ' 走加速通道: ' + reqUrl.slice(0, 80) })
+      res = await net.fetchWithTimeout(reqUrl, { headers: condHeaders, redirect: 'follow' }, timeoutMs)
     } catch (e) {
       return { ok: false, error: '网络失败: ' + String(e.message).slice(0, 80), items: [] }
     }
@@ -114,12 +154,25 @@ async function collectOne(upstream, cfg, state) {
     return { ok: true, added: 0, updated: 0, failed: 0, items: [], sha256: hash, unchanged: true }
   }
 
-  // raw 快照落盘
-  try {
-    const rawDir = store.dataPath('raw', upstream.id)
-    fs.mkdirSync(rawDir, { recursive: true })
-    fs.writeFileSync(require('node:path').join(rawDir, 'snapshot-' + Date.now() + '.json'), text, 'utf-8')
-  } catch (e) { pushLog({ module: '采集', level: 'warn', msg: 'raw 快照写入失败: ' + String(e.message).slice(0, 60) }) }
+  // raw 快照落盘（dryRun 跳过；超限只存摘要防大包 OOM）
+  if (!dryRun) {
+    try {
+      const rawDir = store.dataPath('raw', upstream.id)
+      fs.mkdirSync(rawDir, { recursive: true })
+      const maxBytes = Number(cfg.rawMaxBytes) || 20 * 1024 * 1024
+      const bytes = Buffer.byteLength(text, 'utf-8')
+      if (bytes > maxBytes) {
+        const digest = {
+          oversized: true, bytes, sha256: hash, fetchedAt: Date.now(),
+          note: '原始响应超限，仅存摘要；内容已归一入池'
+        }
+        fs.writeFileSync(require('node:path').join(rawDir, 'snapshot-' + Date.now() + '.json'), JSON.stringify(digest), 'utf-8')
+        pushLog({ module: '采集', level: 'warn', msg: upstream.name + ' raw 超限(' + (bytes / 1024 / 1024).toFixed(1) + 'MB)，只存摘要' })
+      } else {
+        fs.writeFileSync(require('node:path').join(rawDir, 'snapshot-' + Date.now() + '.json'), text, 'utf-8')
+      }
+    } catch (e) { pushLog({ module: '采集', level: 'warn', msg: 'raw 快照写入失败: ' + String(e.message).slice(0, 60) }) }
+  }
 
   // 解析
   const parsed = parser.parseSourceList(text, upstream.kind || 'bookSource')
@@ -144,10 +197,20 @@ async function collectOne(upstream, cfg, state) {
 }
 
 /** 采集全部启用上游（串行） */
-async function collectAll(cfg, upstreams, state) {
+async function collectAll(cfg, upstreams, state, opts) {
   const results = []
   const allItems = []
+  const force = !!(opts && opts.force)
   for (const up of upstreams.filter(u => u.enabled !== false)) {
+    // 单上游采集间隔：最近采集过且未到期则跳过（force 忽略）
+    const ih = Number(up.intervalHours) || 0
+    if (ih > 0 && !force) {
+      const last = (state.lastRun && state.lastRun[up.id]) || 0
+      if (last && Date.now() - last < ih * 3600 * 1000) {
+        results.push({ upstreamId: up.id, name: up.name, ok: true, added: 0, error: '', skipped: 'interval' })
+        continue
+      }
+    }
     try {
       const r = await collectOne(up, cfg, state)
       results.push({ upstreamId: up.id, name: up.name, ok: r.ok, added: r.added || 0, error: r.error || '' })
@@ -159,4 +222,4 @@ async function collectAll(cfg, upstreams, state) {
   return { results, items: allItems }
 }
 
-module.exports = { collectOne, collectAll, sha256, fetchGiteeContent, decodeGiteeContent, giteeApiUrl }
+module.exports = { collectOne, collectAll, sha256, fetchGiteeContent, decodeGiteeContent, giteeApiUrl, applyMirror }

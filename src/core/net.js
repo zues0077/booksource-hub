@@ -51,13 +51,13 @@ async function rateLimitAcquire(host) {
  * 对 https 目标用 CONNECT 建隧道；对 http 目标用绝对 URL 发给代理。
  * 返回标准 Response-like：{ ok, status, headers:{get}, json(), arrayBuffer(), text() }。
  */
-function proxyFetch(url, opts, timeoutMs) {
+function proxyFetch(url, opts, timeoutMs, proxyOverride) {
   return new Promise((resolve, reject) => {
     const http = require('node:http')
     const https = require('node:https')
     const tls = require('node:tls')
     let proxy
-    try { proxy = new URL(HTTP_PROXY_URL) } catch (e) { return reject(new Error('代理地址非法')) }
+    try { proxy = new URL(proxyOverride || HTTP_PROXY_URL) } catch (e) { return reject(new Error('代理地址非法')) }
     const target = new URL(url)
     const isHttps = target.protocol === 'https:'
     const port = Number(target.port) || (isHttps ? 443 : 80)
@@ -139,6 +139,55 @@ function proxyFetch(url, opts, timeoutMs) {
     const timer = setTimeout(() => reject(new Error('代理请求超时')), timeoutMs)
     if (timer.unref) timer.unref()
   })
+}
+
+/**
+ * 代理连通性检测：经代理探真实采集目标 + 出口 IP，并做直连对照。
+ * 与 fetchWithTimeout 不同——这里代理失败绝不静默回退直连，否则测出来是假象。
+ * @param proxyUrl 待检测的代理（http://host:port），空则用当前全局代理
+ * @param target 探测目标，默认一个真实采集目标（jsdelivr 书源文件，走代理才通）
+ * @returns {ok,status,ms,exitIp,exitCity,directOk,directMs,error}
+ */
+async function testProxy(proxyUrl, target, timeoutMs) {
+  const tmo = Number(timeoutMs) || 10000
+  const probeTarget = String(target || 'https://cdn.jsdelivr.net/gh/tickmao/Novel@master/sources/legado/full.json')
+  const px = String(proxyUrl || HTTP_PROXY_URL || '').trim()
+  const out = { ok: false, status: 0, ms: 0, exitIp: '', exitCity: '', directOk: false, directMs: 0, proxy: px }
+  if (!px) { out.error = '代理地址为空'; return out }
+
+  // 1) 经代理探目标
+  const t0 = Date.now()
+  try {
+    const res = await proxyFetch(probeTarget, { headers: { Accept: '*/*' } }, tmo, px)
+    out.status = res.status
+    out.ok = !!res.ok
+    await res.arrayBuffer().catch(() => {})
+  } catch (e) { out.error = '代理请求失败: ' + String(e.message).slice(0, 120) }
+  out.ms = Date.now() - t0
+
+  // 2) 出口 IP + 城市（经代理）
+  try {
+    const ipRes = await proxyFetch('https://ipinfo.io/json', { headers: { Accept: 'application/json' } }, tmo, px)
+    if (ipRes.ok) {
+      const j = await ipRes.json()
+      out.exitIp = j.ip || ''
+      out.exitCity = j.city || ''
+    }
+  } catch (e) { /* 出口 IP 拿不到不影响主判定 */ }
+
+  // 3) 直连对照（临时清代理走原生 fetch）
+  const d0 = Date.now()
+  try {
+    const ac = new AbortController()
+    const timer = setTimeout(() => ac.abort(), tmo)
+    try {
+      const r = await globalThis.fetch(probeTarget, { signal: ac.signal, headers: { Accept: '*/*' } })
+      out.directOk = !!r.ok
+      await r.arrayBuffer().catch(() => {})
+    } finally { clearTimeout(timer) }
+  } catch (e) { /* 直连不通是正常对照结果 */ }
+  out.directMs = Date.now() - d0
+  return out
 }
 
 /** 带超时的 fetch（AbortController），支持自定义 headers / method / body；配置代理时走隧道 */
@@ -229,5 +278,5 @@ function isPrivateIp(ip) {
 module.exports = {
   UA, sleep, normalizeHost, setRateLimit, rateLimitAcquire,
   fetchWithTimeout, readText, dohLookup, resolveHostIps, isPrivateIp,
-  setProxy, getProxy
+  setProxy, getProxy, proxyFetch, testProxy
 }

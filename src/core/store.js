@@ -47,8 +47,11 @@ function saveState(state) {
   atomicWriteJson(dataPath('state.json'), state)
 }
 
-/** 备份池子（写操作前调用） */
-function backupPool(tag = 'manual') {
+/**
+ * 备份池子（写操作前调用），写后按轮转策略清理：保留最近 keep 份 + 每天最后一份。
+ * @param keep 每个 kind 保留的最近份数，默认 5
+ */
+function backupPool(tag = 'manual', keep = 5) {
   ensureDirs()
   const stamp = new Date().toISOString().replace(/[:.]/g, '-')
   for (const kind of ['sources', 'subscriptions', 'rules']) {
@@ -57,6 +60,50 @@ function backupPool(tag = 'manual') {
       fs.copyFileSync(src, dataPath('pool', kind + '.bak-' + stamp + '-' + tag + '.json'))
     }
   }
+  return rotateBackups(keep, false)
+}
+
+/**
+ * 备份轮转：每个 kind 只留最近 keep 份 + 每天最后一份，其余删除。
+ * stamp 形如 2026-12-17T07-43-40-875Z，前 10 位即日期，字典序=时间序。
+ * @returns {removed:[], kept:[]}（dryRun=true 时只统计不删）
+ */
+function rotateBackups(keep = 5, dryRun = false) {
+  const poolDir = dataPath('pool')
+  if (!fs.existsSync(poolDir)) return { removed: [], kept: [] }
+  const keepN = Math.max(1, Number(keep) || 5)
+  const report = { removed: [], kept: [] }
+  const files = fs.readdirSync(poolDir).filter(f => /^(sources|subscriptions|rules)\.bak-/.test(f)).sort()
+  const byKind = {}
+  for (const f of files) {
+    const kind = f.split('.bak-')[0]
+    ;(byKind[kind] = byKind[kind] || []).push(f)
+  }
+  for (const [kind, list] of Object.entries(byKind)) {
+    const keepSet = new Set()
+    // 1) 每天最后一份（按日期分组，取最后一个）
+    const byDay = {}
+    for (const f of list) {
+      const day = (f.split('.bak-')[1] || '').slice(0, 10)
+      byDay[day] = f // 已排序，最后覆盖即当天最后一份
+    }
+    for (const f of Object.values(byDay)) keepSet.add(f)
+    // 2) 最近 keepN 份
+    for (const f of list.slice(-keepN)) keepSet.add(f)
+    for (const f of list) {
+      if (keepSet.has(f)) { report.kept.push(f); continue }
+      if (!dryRun) { try { fs.unlinkSync(path.join(poolDir, f)) } catch (e) {} }
+      report.removed.push(f)
+    }
+  }
+  return report
+}
+
+/** 手动清理备份/原始快照，dryRun 预览 */
+function cleanupData(opts = {}) {
+  const report = { backups: { removed: [], kept: [] }, raw: [] }
+  if (opts.backups !== false) report.backups = rotateBackups(opts.keepBackups || 5, !!opts.dryRun)
+  return report
 }
 
 /** 追加健康证据 jsonl（断点续跑依据） */
@@ -82,6 +129,6 @@ function loadedTodayIds() {
 
 module.exports = {
   setDataDir, dataPath, ensureDirs, atomicWriteJson, readJson,
-  loadPool, savePool, loadState, saveState, backupPool,
+  loadPool, savePool, loadState, saveState, backupPool, rotateBackups, cleanupData,
   appendHealthEvidence, loadedTodayIds
 }

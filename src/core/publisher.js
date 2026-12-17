@@ -22,6 +22,7 @@ const crypto = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
 const store = require('./store')
+const category = require('./category')
 const { pushLog } = require('./log')
 
 const BASE_TIME = Date.UTC(2026, 0, 1) // 保留：供 fingerprintTimestamp 兼容旧测试
@@ -141,14 +142,37 @@ function publishAll() {
 
   const ledger = loadUpdateLedger()
   const dirty = new Set()
+  const sourcePool = store.loadPool('sources')
+  const allSources = exportSources(sourcePool, ledger, dirty)
   const files = {
-    'sources.json': exportSources(store.loadPool('sources'), ledger, dirty),
+    'sources.json': allSources,
     'rss.json': exportRss(store.loadPool('subscriptions'), ledger, dirty),
     'rules.json': exportRules(store.loadPool('rules'))
   }
+
+  // 分类订阅：按采集时打好的类别（mediaType / audience）派生独立文件。
+  // 复用全量发布已分配好的 lastUpdateTime（不过账本重新分配，避免时间冲突）。
+  // 每条源可能同时属于多个分类文件（如 comic + adult），各文件都是全量的一个子集。
+  // 用 bookSourceUrl 反查有效分类；已发布数组去掉了 _meta，所以从原池建索引。
+  const catByUrl = new Map()
+  for (const s of sourcePool) catByUrl.set(s.bookSourceUrl, category.effectiveCategory(s))
+  const MEDIA = ['text', 'audio', 'comic', 'video', 'file']
+  const AUDS = ['adult', 'female']
+  for (const src of allSources) {
+    const cls = catByUrl.get(src.bookSourceUrl) || { mediaType: 'text', audience: 'general', tags: [] }
+    // 媒体类型订阅：sources-{media}.json
+    const mf = `sources-${cls.mediaType}.json`
+    ;(files[mf] = files[mf] || []).push(src)
+    // 受众订阅：sources-adult.json / sources-female.json（general 进全量即可，不单列）
+    if (AUDS.includes(cls.audience)) {
+      const af = `sources-${cls.audience}.json`
+      ;(files[af] = files[af] || []).push(src)
+    }
+  }
+
   // 清理账本里已不在池中的条目（软删除/移除的源），避免无限增长
   const liveKeys = new Set([
-    ...files['sources.json'].map(s => 'src:' + s.bookSourceUrl),
+    ...allSources.map(s => 'src:' + s.bookSourceUrl),
     ...files['rss.json'].map(s => 'rss:' + s.sourceUrl)
   ])
   for (const k of Object.keys(ledger)) if (!liveKeys.has(k)) { delete ledger[k]; dirty.add(k) }
@@ -160,15 +184,29 @@ function publishAll() {
     store.atomicWriteJson(path.join(pubDir, name), data)
     fileMeta[name] = { sha256: sha(text), size: Buffer.byteLength(text), count: data.length }
   }
+  const MEDIA_LABEL = { text: '文本', audio: '有声', comic: '漫画', video: '视频', file: '文件' }
+  const AUD_LABEL = { adult: '成人', female: '女频' }
+  const subscribe = {
+    'sources.json': { label: '全部书源', kind: 'sources', url: 'sources.json' },
+    'rss.json': { label: '全部订阅', kind: 'rss', url: 'rss.json' },
+    'rules.json': { label: '替换规则', kind: 'rules', url: 'rules.json' }
+  }
+  for (const m of MEDIA) if (files[`sources-${m}.json`]) {
+    subscribe[`sources-${m}.json`] = { label: MEDIA_LABEL[m] + '书源', kind: 'sources', mediaType: m, audience: '', url: `sources-${m}.json` }
+  }
+  for (const a of AUDS) if (files[`sources-${a}.json`]) {
+    subscribe[`sources-${a}.json`] = { label: AUD_LABEL[a] + '书源', kind: 'sources', mediaType: '', audience: a, url: `sources-${a}.json` }
+  }
   const manifest = {
-    schema_version: 1,
+    schema_version: 2,
     release_id: generatedAt.replace(/[:.]/g, '-'),
     generated_at: generatedAt,
-    subscribe_note: '手机 Legado APP 网络导入/规则订阅这些 URL；内容更新后 lastUpdateTime 递增触发自动拉取',
-    files: fileMeta
+    subscribe_note: '手机 Legado APP 网络导入/规则订阅这些 URL；内容更新后 lastUpdateTime 递增触发自动拉取。按类别订阅请选对应 URL。',
+    files: fileMeta,
+    subscribe: subscribe
   }
   store.atomicWriteJson(path.join(pubDir, 'manifest.json'), manifest)
-  pushLog({ module: '发布', level: 'info', msg: `发布完成：书源 ${fileMeta['sources.json'].count} / 订阅 ${fileMeta['rss.json'].count} / 规则 ${fileMeta['rules.json'].count}` })
+  pushLog({ module: '发布', level: 'info', msg: `发布完成：书源 ${fileMeta['sources.json'].count} / 订阅 ${fileMeta['rss.json'].count} / 规则 ${fileMeta['rules.json'].count} / 分类订阅 ${Object.keys(subscribe).length - 3} 个` })
   return manifest
 }
 

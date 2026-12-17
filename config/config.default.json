@@ -7,7 +7,17 @@
     "workers": 1,
     "timeoutMs": 30000,
     "proxy": "",
+    "githubToken": "",
+    "rawMaxBytes": 20971520,
+    "keepBackups": 5,
     "mirror": []
+  },
+  "explore": {
+    "maxTier": 1,
+    "mode": "manual",
+    "autoDiscover": false,
+    "maxCandidates": 50,
+    "negCacheTtlDays": 7
   },
   "check": {
     "intervalHours": 72,

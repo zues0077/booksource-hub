@@ -32,6 +32,22 @@
     logs: (n, level) => call('/api/logs' + (n || level ? ('?' + new URLSearchParams({ n: n || 200, level: level || '' })) : '')),
     getConfig: () => call('/api/config'),
     saveConfig: (config) => call('/api/config', { method: 'POST', body: { config: config } }),
+    testProxy: (body) => call('/api/proxy/test', { method: 'POST', body: body || {} }),
+    testToken: (body) => call('/api/token/test', { method: 'POST', body: body || {} }),
+    testMirror: (body) => call('/api/mirror/test', { method: 'POST', body: body || {} }),
+    upstreams: () => call('/api/upstreams'),
+    saveUpstream: (u) => call('/api/upstreams', { method: 'POST', body: { upstream: u } }),
+    deleteUpstream: (id) => call('/api/upstreams/delete', { method: 'POST', body: { id } }),
+    testUpstream: (u) => call('/api/upstreams/test', { method: 'POST', body: { upstream: u } }),
+    discoverProbe: (url) => call('/api/discover/probe', { method: 'POST', body: { url } }),
+    discoverProviders: () => call('/api/discover/providers'),
+    discoverRun: (provider, opts) => call('/api/discover/run', { method: 'POST', body: { provider, opts } }),
+    candidates: () => call('/api/candidates'),
+    candApprove: (id) => call('/api/candidates/approve', { method: 'POST', body: { id } }),
+    candReject: (id) => call('/api/candidates/reject', { method: 'POST', body: { id } }),
+    suggestCategory: (id) => call('/api/classify/suggest', { method: 'POST', body: { id } }),
+    setCategory: (id, manual) => call('/api/pool/category', { method: 'POST', body: { id, manual } }),
+    cleanupData: (body) => call('/api/maintenance/cleanup', { method: 'POST', body: body || {} }),
     events: function (onMsg) {
       const es = new EventSource('/api/events')
       es.onmessage = (e) => { try { onMsg(JSON.parse(e.data)) } catch (_) {} }

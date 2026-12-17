@@ -14,6 +14,8 @@
     <div class="nav-item" data-view="sources">📚 书源</div>
     <div class="nav-item" data-view="subscriptions">🔖 订阅源</div>
     <div class="nav-item" data-view="rules">🧹 规则</div>
+    <div class="nav-item" data-view="upstreams">🔌 上游</div>
+    <div class="nav-item" data-view="discover">🔍 探寻</div>
     <div class="nav-item" data-view="publish">🚀 发布</div>
     <div class="nav-item" data-view="settings">⚙️ 设置</div>
     <div class="nav-item" data-view="logs">📝 日志</div>
@@ -56,7 +58,7 @@
           <button id="srcCheck" class="ghost">测活当前页</button>
           <span class="sub" id="srcCount"></span>
         </div>
-        <table><thead><tr><th>名称</th><th>类型</th><th>分组标签</th><th>状态</th><th>延迟</th><th>来源</th></tr></thead><tbody id="srcBody"></tbody></table>
+        <table><thead><tr><th>名称</th><th>类型</th><th>分组标签</th><th>状态</th><th>延迟</th><th>来源</th><th>操作</th></tr></thead><tbody id="srcBody"></tbody></table>
         <div class="pager" id="srcPager"></div>
       </div>
     </section>
@@ -86,6 +88,36 @@
         </div>
         <table><thead><tr><th>名称</th><th>分组</th><th>正则</th><th>作用域</th><th>状态</th></tr></thead><tbody id="ruleBody"></tbody></table>
         <div class="pager" id="rulePager"></div>
+      </div>
+    </section>
+
+    <!-- 上游 -->
+    <section class="view" id="view-upstreams">
+      <div class="page-head"><div><h1>上游管理</h1><div class="sub">采集源白名单：增删改查 / 启停 / 试采（改动落 data，不动镜像）</div></div>
+        <button id="upAdd">+ 新增上游</button></div>
+      <div class="card">
+        <div class="toolbar"><span class="sub" id="upCount"></span><button id="upExport" class="ghost">导出 JSON</button></div>
+        <table><thead><tr><th>ID</th><th>名称</th><th>类型</th><th>启停</th><th>间隔(h)</th><th>来源</th><th>操作</th></tr></thead><tbody id="upBody"></tbody></table>
+      </div>
+    </section>
+
+    <!-- 探寻 -->
+    <section class="view" id="view-discover">
+      <div class="page-head"><div><h1>地址探寻</h1><div class="sub">发现候选 → 进候选池 → 抽样测活 → 人工审核 → 发布</div></div></div>
+      <div class="card">
+        <h3>采集器（分级，候选先进池不直接发布）</h3>
+        <div class="toolbar"><select id="discProvider"></select><button id="discRun">运行采集</button><span class="sub" id="discTierNote"></span></div>
+        <div id="discRunResult" style="font-size:12px;line-height:1.7"></div>
+      </div>
+      <div class="card">
+        <h3>探测单个候选</h3>
+        <div class="toolbar"><input type="text" id="discUrl" placeholder="书源 URL 或 GitHub 仓库 owner/repo"><button id="discProbe">探测</button></div>
+        <div id="discProbeResult" style="font-size:12px;line-height:1.7"></div>
+      </div>
+      <div class="card">
+        <h3>候选池</h3>
+        <div class="toolbar"><span class="sub" id="candCount"></span><button id="candRefresh" class="ghost">刷新</button></div>
+        <table><thead><tr><th>来源</th><th>评分</th><th>目标</th><th>证据</th><th>操作</th></tr></thead><tbody id="candBody"></tbody></table>
       </div>
     </section>
 

@@ -36,7 +36,7 @@
   $('themeBtn').textContent = savedTheme === 'dark' ? '☀️ 切换主题' : '🌙 切换主题'
 
   // ---------- 导航（hash 路由） ----------
-  const VIEWS = ['overview', 'sources', 'subscriptions', 'rules', 'publish', 'settings', 'logs']
+  const VIEWS = ['overview', 'sources', 'subscriptions', 'rules', 'upstreams', 'discover', 'publish', 'settings', 'logs']
   function switchView(v) {
     if (!VIEWS.includes(v)) v = 'overview'
     document.querySelectorAll('.nav-item').forEach(n => n.classList.toggle('active', n.dataset.view === v))
@@ -47,6 +47,8 @@
     if (v === 'sources') loadSources()
     if (v === 'subscriptions') loadSubs()
     if (v === 'rules') loadRules()
+    if (v === 'upstreams') loadUpstreamsView()
+    if (v === 'discover') { loadCandidates(); loadProviders() }
     if (v === 'settings') loadConfig()
     if (v === 'logs') loadLogs()
   }
@@ -154,17 +156,20 @@
   }
   function renderSourceTable(r) {
     const rows = (r.items || []).map(s => {
-      const mt = (s._meta || {})
+      const mt = s._effective || s._meta || {}
       const media = mt.mediaType || 'text'
       const tags = (mt.tags || []).map(t => `<span class="badge gray">${esc(t)}</span>`).join('')
-      const st = (mt.health || {}).status || 'pending'
-      const lat = (mt.health || {}).latencyMs || 0
+      const st = (mt.health || (s._meta && s._meta.health) || {}).status || 'pending'
+      const lat = ((s._meta && s._meta.health) || {}).latencyMs || 0
+      const manual = mt.manual ? '<span class="badge" style="background:#6a5">已改</span>' : ''
       return `<tr><td><div class="name">${esc(s.bookSourceName || '')}</div><div class="url">${esc(s.bookSourceUrl || '')}</div></td>
-        <td><span class="badge ${MEDIA_BADGE[media] || 'gray'}">${MEDIA[media] || media}</span></td>
+        <td><span class="badge ${MEDIA_BADGE[media] || 'gray'}">${MEDIA[media] || media}</span> ${manual}</td>
         <td>${tags || '<span class="sub">-</span>'}</td>
-        <td>${statusBadge(st)}</td><td class="sub">${lat ? lat + 'ms' : '-'}</td><td class="sub">${esc(mt.source || '')}</td></tr>`
+        <td>${statusBadge(st)}</td><td class="sub">${lat ? lat + 'ms' : '-'}</td><td class="sub">${esc((s._meta && s._meta.source) || '')}</td>
+        <td><button class="ghost" data-src-cat="${esc(s.bookSourceUrl || '')}">改分类</button></td></tr>`
     }).join('')
-    $('srcBody').innerHTML = rows || '<tr><td colspan="6" class="empty">暂无数据（可先在总览点「立即采集」）</td></tr>'
+    $('srcBody').innerHTML = rows || '<tr><td colspan="7" class="empty">暂无数据（可先在总览点「立即采集」）</td></tr>'
+    $('srcBody').querySelectorAll('[data-src-cat]').forEach(el => el.onclick = () => editSourceCategory(el.dataset.srcCat, r.items))
     $('srcCount').textContent = `共 ${r.total} 条，当前 ${(r.items || []).length} 条`
     const totalPages = Math.ceil(r.total / srcState.limit) || 1
     const cur = Math.floor(src.srcOffset / srcState.limit) + 1
@@ -173,6 +178,54 @@
       <button class="ghost" id="srcNext" ${(src.srcOffset + srcState.limit) >= r.total ? 'disabled' : ''}>下一页</button>`
     $('srcPrev').onclick = () => { src.srcOffset = Math.max(0, src.srcOffset - srcState.limit); loadSources() }
     $('srcNext').onclick = () => { src.srcOffset += srcState.limit; loadSources() }
+  }
+
+  // 改分类弹窗：手动覆盖 + 纠错建议（建议需人工确认才应用）
+  function editSourceCategory(id, items) {
+    const s = (items || []).find(x => x.bookSourceUrl === id) || {}
+    const eff = s._effective || {}
+    const wrap = document.createElement('div')
+    wrap.className = 'card'
+    wrap.style.cssText = 'position:fixed;top:80px;left:50%;transform:translateX(-50%);z-index:99;width:520px;background:var(--card,#fff)'
+    const mediaOpts = [['text','文本'],['audio','有声'],['comic','漫画'],['video','视频'],['file','文件']]
+    const audOpts = [['general','普通'],['female','女频'],['adult','成人']]
+    wrap.innerHTML = `<h3>改分类</h3><div class="sub" style="margin-bottom:8px">${esc(s.bookSourceName || id)}</div>
+      <div class="field"><label>媒体类型</label><select data-cf="mediaType">${mediaOpts.map(([k,l]) => `<option value="${k}" ${eff.mediaType === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+      <div class="field"><label>受众</label><select data-cf="audience">${audOpts.map(([k,l]) => `<option value="${k}" ${eff.audience === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+      <div class="field"><label>标签(逗号分隔)</label><input data-cf="tags" value="${esc((eff.tags || []).join(','))}"></div>
+      <div id="catSuggest" style="font-size:12px;margin:8px 0;color:var(--muted,#888)"></div>
+      <div style="margin-top:10px"><button id="catSave">保存</button>
+      <button id="catAi" class="ghost">纠错建议</button>
+      ${eff.manual ? '<button id="catReset" class="ghost">恢复自动</button>' : ''}
+      <button id="catCancel" class="ghost">取消</button></div>`
+    document.body.appendChild(wrap)
+    const collect = () => ({
+      mediaType: wrap.querySelector('[data-cf="mediaType"]').value,
+      audience: wrap.querySelector('[data-cf="audience"]').value,
+      tags: wrap.querySelector('[data-cf="tags"]').value
+    })
+    wrap.querySelector('#catCancel').onclick = () => wrap.remove()
+    wrap.querySelector('#catSave').onclick = async () => {
+      const rr = await api.setCategory(id, collect())
+      toast(rr.ok ? '分类已更新' : ('失败：' + rr.error)); wrap.remove(); loadSources()
+    }
+    if (wrap.querySelector('#catReset')) wrap.querySelector('#catReset').onclick = async () => {
+      const rr = await api.setCategory(id, { clear: true })
+      toast(rr.ok ? '已恢复自动分类' : ('失败：' + rr.error)); wrap.remove(); loadSources()
+    }
+    wrap.querySelector('#catAi').onclick = async () => {
+      const box = wrap.querySelector('#catSuggest'); box.textContent = '分析中…'
+      const rr = await api.suggestCategory(id)
+      if (!rr.ok) { box.textContent = '建议失败：' + rr.error; return }
+      const sg = rr.suggestion
+      box.innerHTML = `建议：${esc(sg.mediaType || '-')} / ${esc(sg.audience || '-')} / ${esc((sg.tags || []).join(',') || '-')}` +
+        ` <button id="catApply" class="ghost">采用</button>（来源：${esc(sg._source || 'rule')}）`
+      wrap.querySelector('#catApply').onclick = () => {
+        if (sg.mediaType) wrap.querySelector('[data-cf="mediaType"]').value = sg.mediaType
+        if (sg.audience) wrap.querySelector('[data-cf="audience"]').value = sg.audience
+        if (sg.tags) wrap.querySelector('[data-cf="tags"]').value = sg.tags.join(',')
+      }
+    }
   }
   // 搜索框/状态筛选（防抖）
   let srcTimer = null
@@ -258,12 +311,136 @@
     if (!r.ok) { $('pubResult').textContent = '失败：' + r.error }
     else {
       const urls = r.urls || {}
-      $('pubResult').innerHTML = `<div>发布成功：${esc((r.manifest && r.manifest.release_id) || '')}</div>
-        <div style="margin-top:10px">${Object.entries(urls).map(([k, v]) => `<div style="margin:4px 0"><b>${esc(k)}</b>: <code>${esc(v)}</code></div>`).join('')}</div>
-        <div class="sub" style="margin-top:10px">把 sources/rss/rules 的 URL 填进手机 Legado APP 的网络导入/规则订阅即可。</div>`
+      const sub = r.subscribe || {}
+      const line = (k, v) => `<div style="margin:4px 0"><b>${esc((sub[k] && sub[k].label) || k)}</b>: <code>${esc(v)}</code></div>`
+      $('pubResult').innerHTML = `<div>发布成功：${esc((r.manifest && r.manifest.release_id) || '')}　书源 ${(r.manifest && r.manifest.files && r.manifest.files['sources.json'] && r.manifest.files['sources.json'].count) || 0} 条</div>
+        <div style="margin-top:10px">${Object.entries(urls).filter(([k]) => k !== 'manifest').map(([k, v]) => line(k, v)).join('')}</div>
+        <div class="sub" style="margin-top:10px">手机 Legado APP 网络导入/规则订阅这些 URL 即可。按类型订阅请选对应分类 URL（如漫画/有声/成人），不想订某类就不订。分类在书源页「改分类」里可随时调。</div>`
       toast('发布完成')
     }
     e.target.disabled = false
+  }
+
+  // ===== 上游管理 =====
+  let upstreamCache = []
+  async function loadUpstreamsView() {
+    const r = await api.upstreams()
+    if (!r.ok) { toast('上游加载失败：' + r.error); return }
+    upstreamCache = r.upstreams || []
+    $('upCount').textContent = `共 ${upstreamCache.length} 个上游`
+    $('upBody').innerHTML = upstreamCache.map((u, i) => `<tr>
+      <td><code>${esc(u.id)}</code></td><td>${esc(u.name || '')}</td><td>${esc(u.type || '')}</td>
+      <td><input type="checkbox" data-up-en="${i}" ${u.enabled !== false ? 'checked' : ''}></td>
+      <td>${u.intervalHours || 24}</td><td>${u._source === 'data' ? '自定义' : '内置'}</td>
+      <td>
+        <button class="ghost" data-up-edit="${i}">编辑</button>
+        <button class="ghost" data-up-test="${i}">试采</button>
+        <button class="ghost" data-up-del="${i}">删除</button>
+      </td></tr>`).join('')
+    $('upBody').querySelectorAll('[data-up-en]').forEach(el => el.onchange = async () => {
+      const u = Object.assign({}, upstreamCache[Number(el.dataset.upEn)], { enabled: el.checked })
+      const rr = await api.saveUpstream(u)
+      toast(rr.ok ? '已更新启停' : ('失败：' + rr.error)); loadUpstreamsView()
+    })
+    $('upBody').querySelectorAll('[data-up-edit]').forEach(el => el.onclick = () => editUpstream(upstreamCache[Number(el.dataset.upEdit)]))
+    $('upBody').querySelectorAll('[data-up-test]').forEach(el => el.onclick = async e => {
+      const btn = e.target; btn.disabled = true; btn.textContent = '试采中…'
+      const rr = await api.testUpstream(upstreamCache[Number(el.dataset.upTest)])
+      btn.disabled = false; btn.textContent = '试采'
+      toast(rr.ok && rr.result.ok ? `试采成功，${rr.result.added} 条` : ('试采：' + (rr.result && rr.result.error || rr.error || '失败')))
+    })
+    $('upBody').querySelectorAll('[data-up-del]').forEach(el => el.onclick = async () => {
+      const u = upstreamCache[Number(el.dataset.upDel)]
+      if (!confirm('删除上游 ' + u.id + '？')) return
+      const rr = await api.deleteUpstream(u.id)
+      toast(rr.ok ? '已删除' : ('失败：' + rr.error)); loadUpstreamsView()
+    })
+  }
+  function editUpstream(u) {
+    u = u || { id: '', name: '', type: 'json', url: '', kind: 'bookSource', enabled: true, intervalHours: 24, headers: {}, note: '' }
+    const fields = [['id','ID'],['name','名称'],['type','类型(json/jsdelivr/github-api/gitee)'],['url','URL'],['kind','种类(bookSource/rssSource/replaceRule)'],['intervalHours','间隔(小时)'],['note','备注']]
+    const body = fields.map(([k,l]) => `<div class="field"><label>${l}</label><input data-uf="${k}" value="${esc(u[k] == null ? '' : u[k])}" ${k === 'id' && u.id ? 'readonly' : ''}></div>`).join('')
+    const wrap = document.createElement('div')
+    wrap.className = 'card'; wrap.style.cssText = 'position:fixed;top:80px;left:50%;transform:translateX(-50%);z-index:99;width:520px;background:var(--card,#fff)'
+    wrap.innerHTML = '<h3>' + (u.id ? '编辑上游' : '新增上游') + '</h3>' + body + '<div style="margin-top:10px"><button id="ufSave">保存</button> <button id="ufCancel" class="ghost">取消</button></div>'
+    document.body.appendChild(wrap)
+    wrap.querySelector('#ufCancel').onclick = () => wrap.remove()
+    wrap.querySelector('#ufSave').onclick = async () => {
+      const out = Object.assign({}, u)
+      wrap.querySelectorAll('[data-uf]').forEach(el => {
+        const v = el.value
+        out[el.dataset.uf] = el.dataset.uf === 'intervalHours' ? Number(v) : v
+      })
+      const rr = await api.saveUpstream(out)
+      toast(rr.ok ? '已保存' : ('失败：' + rr.error)); wrap.remove(); loadUpstreamsView()
+    }
+  }
+  $('upAdd').onclick = () => editUpstream(null)
+  $('upExport').onclick = () => {
+    const blob = new Blob([JSON.stringify({ upstreams: upstreamCache }, null, 2)], { type: 'application/json' })
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'upstreams.json'; a.click(); URL.revokeObjectURL(a.href)
+  }
+
+  // ===== 探寻 / 候选池 =====
+  async function loadCandidates() {
+    const r = await api.candidates()
+    if (!r.ok) { toast('候选池加载失败：' + r.error); return }
+    const list = r.items || []
+    $('candCount').textContent = `候选 ${list.length} 条`
+    $('candBody').innerHTML = list.length ? list.map((c, i) => `<tr>
+      <td>${esc(c.origin || '-')}${c.tier ? ' T' + c.tier : ''}</td><td>${c.score != null ? c.score : '-'}</td>
+      <td><code style="font-size:11px">${esc(c.target || c.url || '')}</code></td>
+      <td style="font-size:11px">${esc(String(c.evidence || '').slice(0, 60))}</td>
+      <td><button class="ghost" data-ca="${i}">通过</button> <button class="ghost" data-cr="${i}">拒绝</button></td>
+    </tr>`).join('') : '<tr><td colspan="5" class="sub">候选池为空。用上方探测或 GitHub 搜索添加。</td></tr>'
+    $('candBody').querySelectorAll('[data-ca]').forEach(el => el.onclick = async () => {
+      const rr = await api.candApprove(list[Number(el.dataset.ca)].id)
+      toast(rr.ok ? '已通过并入库' : ('失败：' + rr.error)); loadCandidates()
+    })
+    $('candBody').querySelectorAll('[data-cr]').forEach(el => el.onclick = async () => {
+      const rr = await api.candReject(list[Number(el.dataset.cr)].id)
+      toast(rr.ok ? '已拒绝' : ('失败：' + rr.error)); loadCandidates()
+    })
+  }
+  let providerList = []
+  async function loadProviders() {
+    const r = await api.discoverProviders ? await api.discoverProviders() : { ok: false, error: '接口未加载' }
+    if (!r.ok) { return }
+    providerList = r.providers || []
+    $('discProvider').innerHTML = providerList.map(p => `<option value="${esc(p.id)}">${esc(p.label)}（T${p.tier}${p.enabledByDefault ? ' 默认开' : ' 默认关'}）</option>`).join('')
+    $('discTierNote').textContent = `当前探寻上限 T${r.maxTier}（设置→explore.maxTier 可调）`
+  }
+  $('discRun').onclick = async () => {
+    const id = $('discProvider').value
+    const info = providerList.find(p => p.id === id) || {}
+    let opts = {}
+    if (id === 'github') {
+      const kw = prompt('搜索关键词（逗号分隔）', '书源 legado,booksource 阅读')
+      if (kw == null) return
+      opts.keywords = kw.split(/[,，]/).map(s => s.trim()).filter(Boolean)
+    } else if (id === 'webdir') {
+      const cfg = prompt('站点配置 JSON（listUrl/idRegex/detailTpl/pages）', '{"listUrl":"","idRegex":"","detailTpl":"","pages":1}')
+      if (cfg == null) return
+      try { opts = JSON.parse(cfg) } catch (e) { toast('配置不是合法 JSON'); return }
+    }
+    const box = $('discRunResult'); box.textContent = '采集中…'
+    const r = await api.discoverRun(id, opts)
+    if (!r.ok) { box.innerHTML = '<span style="color:#c66">' + esc(r.error) + '</span>'; return }
+    box.innerHTML = `采集器 ${esc(r.provider)} 完成：找到 ${r.found} 条，新增 ${r.added} / 更新 ${r.updated}（候选池共 ${r.total} 条）`
+    loadCandidates()
+  }
+  $('candRefresh').onclick = loadCandidates
+  $('discProbe').onclick = async () => {
+    const url = $('discUrl').value.trim()
+    if (!url) { toast('请输入候选地址'); return }
+    const box = $('discProbeResult'); box.textContent = '探测中…'
+    const r = await api.discoverProbe(url)
+    if (!r.ok) { box.textContent = '探测失败：' + r.error; return }
+    const c = r.candidate || {}
+    box.innerHTML = `评分 <b>${c.score != null ? c.score : '-'}</b>　判定：${c.accept ? '像书源 ✓' : '不像书源 ✗'}` +
+      (c.evidence ? `<br>${esc(String(c.evidence).slice(0, 200))}` : '') +
+      (r.added ? '<br>已加入候选池' : '')
+    loadCandidates()
   }
 
   // ===== 设置 =====
@@ -271,7 +448,14 @@
   const CFG_FIELDS = [
     { g: '采集', items: [
       ['collect.intervalHours', '采集间隔(小时)', 'number'], ['collect.timeoutMs', '采集超时(ms)', 'number'],
-      ['collect.workers', '并发数', 'number'], ['collect.proxy', '代理地址', 'text'], ['collect.mirror', '镜像列表(JSON数组)', 'json']
+      ['collect.workers', '并发数', 'number'], ['collect.proxy', '代理地址', 'text'], ['collect.mirror', '镜像/加速通道(JSON)', 'json'],
+      ['collect.githubToken', 'GitHub Token(可选)', 'password']
+    ]},
+    { g: '探寻', items: [
+      ['explore.maxTier', '探寻上限级别(0-3)', 'number'],
+      ['explore.mode', '模式(manual/semi-auto/auto)', 'text'],
+      ['explore.autoDiscover', '允许GitHub自动发现', 'bool'],
+      ['explore.maxCandidates', '单次候选上限', 'number']
     ]},
     { g: '测活', items: [
       ['check.intervalHours', '测活间隔(小时)', 'number'], ['check.depth', '测活深度(search/full)', 'text'],
@@ -305,6 +489,58 @@
       else input = `<input data-path="${path}" type="${type === 'password' ? 'text' : (type === 'number' ? 'number' : 'text')}" value="${esc(v == null ? '' : v)}">`
       return `<div class="field"><label>${label}</label>${input}</div>`
     }).join('')}</div>`).join('')
+    // 网络检测卡片：代理检测 / Token 验证（B/A 共用）
+    $('cfgGrid').innerHTML += `<div class="card"><h3>网络检测</h3>
+      <div class="field"><label>代理检测</label><button id="btnTestProxy">测试代理</button></div>
+      <div id="proxyTestResult" style="font-size:12px;line-height:1.7;color:var(--muted,#888)">未检测</div>
+      <div class="field" style="margin-top:10px"><label>GitHub Token 验证</label><button id="btnTestToken">验证 Token</button></div>
+      <div id="tokenTestResult" style="font-size:12px;line-height:1.7;color:var(--muted,#888)">未验证</div>
+      <div class="field" style="margin-top:10px"><label>备份清理</label>
+        <button id="btnPreviewClean" class="ghost">预览</button> <button id="btnDoClean" class="ghost">清理旧备份</button></div>
+      <div id="cleanResult" style="font-size:12px;line-height:1.7;color:var(--muted,#888)">仅保留最近 5 份 + 每天最后一份</div>
+      <div class="field" style="margin-top:10px"><label>加速通道测速</label><button id="btnTestMirror" class="ghost">测速</button></div>
+      <div id="mirrorTestResult" style="font-size:12px;line-height:1.7;color:var(--muted,#888)">未测速（对比直连与各通道，校验正文）</div>
+    </div>`
+    $('btnTestProxy').onclick = async () => {
+      const proxy = $('cfgGrid').querySelector('[data-path="collect.proxy"]').value.trim()
+      const box = $('proxyTestResult'); box.textContent = '检测中…'
+      const r = await api.testProxy({ proxy })
+      if (!r.ok) { box.textContent = '检测失败：' + r.error; return }
+      const x = r.result
+      box.innerHTML = `代理：<b>${x.ok ? '可用' : '不可用'}</b>　HTTP ${x.status || '-'}　耗时 ${x.ms}ms` +
+        (x.exitIp ? `<br>出口 IP：${esc(x.exitIp)}${x.exitCity ? '（' + esc(x.exitCity) + '）' : ''}` : '') +
+        `<br>直连对照：${x.directOk ? '可用' : '不可用'}（${x.directMs}ms）` +
+        (x.error ? `<br><span style="color:#c66">${esc(x.error)}</span>` : '')
+    }
+    $('btnTestToken').onclick = async () => {
+      const box = $('tokenTestResult'); box.textContent = '验证中…'
+      const r = await api.testToken({})
+      if (!r.ok) { box.textContent = '验证失败：' + r.error; return }
+      const x = r.result
+      box.innerHTML = x.ok
+        ? `Token <b>有效</b>　限额 ${x.limit || '-'}/h　剩余 ${x.remaining != null ? x.remaining : '-'}`
+        : `<span style="color:#c66">${esc(x.error || '无效')}</span>`
+    }
+    const doClean = async (dryRun) => {
+      const box = $('cleanResult'); box.textContent = dryRun ? '预览中…' : '清理中…'
+      const r = await api.cleanupData({ dryRun })
+      if (!r.ok) { box.textContent = '失败：' + r.error; return }
+      const rep = r.report.backups || { removed: [], kept: [] }
+      box.innerHTML = (dryRun ? '【预览】' : '') + `可清理 ${(rep.removed || []).length} 个旧备份，保留 ${(rep.kept || []).length} 个` +
+        ((rep.removed || []).length ? '<br>' + esc(rep.removed.slice(0, 5).join(', ')) + ((rep.removed.length > 5) ? ' …' : '') : '')
+      if (!dryRun) toast('清理完成')
+    }
+    $('btnPreviewClean').onclick = () => doClean(true)
+    $('btnDoClean').onclick = () => doClean(false)
+    $('btnTestMirror').onclick = async () => {
+      const box = $('mirrorTestResult'); box.textContent = '测速中…'
+      let mirror
+      try { mirror = JSON.parse($('cfgGrid').querySelector('[data-path="collect.mirror"]').value) } catch (e) { box.textContent = '镜像配置不是合法 JSON'; return }
+      const r = await api.testMirror({ mirror })
+      if (!r.ok) { box.textContent = '测速失败：' + r.error; return }
+      box.innerHTML = r.results.map(x => `${esc(x.label)}：<b>${x.ok ? '可用' : '不可用'}</b>　${x.ms}ms　${x.items || 0} 条` + (x.error ? '（' + esc(x.error) + '）' : '')).join('<br>')
+        + (r.fastest ? `<br>最快：<b>${esc(r.fastest)}</b>` : '')
+    }
   }
   $('saveCfg').onclick = async () => {
     const patch = {}
