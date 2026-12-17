@@ -43,6 +43,19 @@
       "intervalHours": 48,
       "headers": {},
       "note": "约 2835 条 RssSource 订阅源"
+    },
+    {
+      "id": "gitee-custom",
+      "name": "Gitee 自建书源（填 owner/repo/path 后启用）",
+      "type": "gitee",
+      "owner": "YOUR_OWNER",
+      "repo": "YOUR_REPO",
+      "path": "sources.json",
+      "kind": "bookSource",
+      "enabled": false,
+      "intervalHours": 24,
+      "headers": {},
+      "note": "走 gitee.com/api/v5 取 base64，绕开 raw.giteeusercontent.com 被劫持到百度IP的问题；path 可为目录，自动拼其中 .json/.txt"
     }
   ]
 }

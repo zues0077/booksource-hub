@@ -1,0 +1,218 @@
+'use strict'
+/**
+ * 规则求值引擎（务实子集）：JSONPath / CSS / 正则 / 混淆规则识别。
+ * 目标不是 100% 复刻 legado 规则引擎，而是覆盖大多数公开书源的搜索结果提取，
+ * 明确把「求值不了」标成 uncheckable，绝不把「引擎不支持」误判成「源死了」。
+ *
+ * legado 规则常见形态：
+ *   JSON:  $.data.books / $.books[*] / data.books
+ *   CSS:   .book-item@a.href / div.result a@text / a.name@text
+ *   XPath: //div[@class='book']/a/@href
+ *   正则:  <a href="(.*?)"> / ##regex##
+ *   JS:    @js:... / <js>...</js> / {{java.xxx}}
+ *   复合:  rule && rule2 || rule3，@ 分隔选择器，## 包正则
+ */
+
+// ---------- 取值表达式 ----------
+/** 单个 JSONPath 片段：$.data.books / $..name / books[*] */
+function jsonPath(obj, expr) {
+  if (!expr) return undefined
+  let s = String(expr).trim()
+  // 剥离 JSONPath 前缀：先识别 $.. 深度查找，再处理 $. / $
+  let deep = false
+  if (s.startsWith('$..')) { deep = true; s = s.slice(3) }
+  else if (s.startsWith('..')) { deep = true; s = s.slice(2) }
+  else s = s.replace(/^\$\.?/, '')
+  s = s.replace(/\[\*\]/g, '')
+  if (!s) return obj
+
+  if (deep) return deepFind(obj, s)
+
+  const parts = s.split(/[.\/]/).filter(Boolean)
+  let cur = obj
+  for (const p of parts) {
+    if (cur == null) return undefined
+    // 数组索引或通配符
+    if (Array.isArray(cur)) {
+      cur = cur.map(x => (x && typeof x === 'object' ? x[p] : undefined)).filter(x => x !== undefined)
+    } else if (typeof cur === 'object') {
+      cur = cur[p]
+    } else return undefined
+  }
+  return cur
+}
+
+function deepFind(obj, key) {
+  const out = []
+  function walk(o) {
+    if (o == null || typeof o !== 'object') return
+    if (Array.isArray(o)) { for (const x of o) walk(x); return }
+    if (Object.prototype.hasOwnProperty.call(o, key)) out.push(o[key])
+    for (const k of Object.keys(o)) walk(o[k])
+  }
+  walk(obj)
+  return out.length === 1 ? out[0] : out
+}
+
+/** CSS 极简选择器：.class / tag / #id / a[attr] —— 用正则从 HTML 里粗提取 */
+function cssSelect(html, expr) {
+  // 形如 ".book-name@text" / "a@href" / "div.item h3@text"
+  const at = expr.lastIndexOf('@')
+  let selector = expr, attr = 'text'
+  if (at > 0) { selector = expr.slice(0, at).trim(); attr = expr.slice(at + 1).trim() }
+  const out = []
+
+  if (attr === 'text' || attr === 'textNodes' || attr === 'texts') {
+    // 抓标签/类内部文本
+    let re
+    if (selector.startsWith('.')) re = new RegExp('<[^>]+class=["\'][^"\']*\\b' + escapeRe(selector.slice(1)) + '\\b[^"\']*["\'][^>]*>([\\s\\S]*?)<\\/[^>]+>', 'gi')
+    else if (selector.startsWith('#')) re = new RegExp('<[^>]+id=["\']' + escapeRe(selector.slice(1)) + '["\'][^>]*>([\\s\\S]*?)<\\/[^>]+>', 'gi')
+    else re = new RegExp('<' + escapeRe(selector) + '\\b[^>]*>([\\s\\S]*?)<\\/[^>]+>', 'gi')
+    let m
+    while ((m = re.exec(html)) !== null) out.push(stripTags(m[1]).trim())
+  } else {
+    // 抓属性值（href/src 等）
+    const re = new RegExp('<[^>]+' + escapeRe(attr) + '=["\']([^"\']+)["\'][^>]*>', 'gi')
+    let m
+    while ((m = re.exec(html)) !== null) out.push(m[1])
+  }
+  return out.length === 1 ? out[0] : out
+}
+
+function escapeRe(s) { return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') }
+function stripTags(s) { return String(s || '').replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&') }
+
+function isJson(text) {
+  const s = String(text || '').trim()
+  return s.startsWith('{') || s.startsWith('[')
+}
+
+/** 对一段响应套用一个规则表达式，返回值（可能是数组） */
+function evalOne(text, expr, opts = {}) {
+  if (!expr) return undefined
+  const e = String(expr).trim()
+  if (isUnsupported(e)) return { __unsupported: e }
+
+  if (isJson(text)) {
+    let obj
+    try { obj = JSON.parse(text) } catch (e2) { return undefined }
+    const v = jsonPath(obj, e)
+    if (v !== undefined) return v
+    // JSON 里也可能用 @ 取属性
+    const at = e.lastIndexOf('@')
+    if (at > 0) return jsonPath(obj, e.slice(0, at))
+    return undefined
+  }
+  // HTML：CSS / 正则
+  if (e.startsWith('##') && e.endsWith('##')) {
+    const body = e.slice(2, -2)
+    try {
+      const re = new RegExp(body, 'g')
+      const out = []
+      let m
+      while ((m = re.exec(text)) !== null) out.push(m[1] != null ? m[1] : m[0])
+      return out.length === 1 ? out[0] : out
+    } catch (err) { return undefined }
+  }
+  return cssSelect(text, e)
+}
+
+/** 是否含 legado 高级语法（需要 JS 引擎，本求值器不支持） */
+function isUnsupported(expr) {
+  const e = String(expr || '')
+  return /@js:|<js|java\.|\{\{java|webView|eval\s*\(/.test(e)
+}
+
+/** 复合规则：&& 取两者组合（简化为都求值后合并），|| 取第一个非空，否则整体当一个表达式 */
+function applyRule(text, expr, opts = {}) {
+  if (!expr) return undefined
+  const s = String(expr)
+  if (s.includes('||')) {
+    for (const part of s.split('||')) {
+      const v = evalOne(text, part, opts)
+      if (v && !(v && v.__unsupported)) return v
+    }
+    return undefined
+  }
+  if (s.includes('&&')) {
+    const vals = s.split('&&').map(p => evalOne(text, p, opts))
+    if (vals.some(v => v && v.__unsupported)) return { __unsupported: s }
+    // 简化：返回每个片段结果的笛卡尔拼装（多数用于字段拼接，这里取首个非空）
+    return vals.find(v => v !== undefined && v !== '')
+  }
+  return evalOne(text, s, opts)
+}
+
+/**
+ * 从搜索响应里提取书单
+ * @returns {{items:[{name,bookUrl,intro,...}], unsupported:boolean}}
+ */
+function extractBookList(text, ruleSearch) {
+  const rr = typeof ruleSearch === 'string' ? safeParseObj(ruleSearch) : (ruleSearch || {})
+  let listRaw = applyRule(text, rr.bookList || rr.bookListCss || rr.bookListXPath)
+  if (!listRaw || listRaw.__unsupported) return { items: [], unsupported: !!(listRaw && listRaw.__unsupported) }
+
+  let rows = Array.isArray(listRaw) ? listRaw : [listRaw]
+  // 如果 listRaw 是对象数组，直接当行；如果是 URL 数组，则每项当 bookUrl
+  const items = []
+  for (const row of rows) {
+    let name, bookUrl, intro, author
+    if (typeof row === 'string') {
+      bookUrl = row
+      name = ''
+    } else if (row && typeof row === 'object') {
+      name = pick(row, applyRuleObj(text, rr.name, row))
+      bookUrl = pick(row, applyRuleObj(text, rr.bookUrl, row))
+      intro = pick(row, applyRuleObj(text, rr.intro, row))
+      author = pick(row, applyRuleObj(text, rr.author, row))
+    }
+    if (name || bookUrl) items.push({ name: String(name || ''), bookUrl: String(bookUrl || ''), intro: String(intro || ''), author: String(author || '') })
+  }
+  return { items, unsupported: false }
+}
+
+function safeParseObj(s) { try { return JSON.parse(s) } catch (e) { return {} } }
+function applyRuleObj(text, expr, row) {
+  if (!expr) return undefined
+  const e = String(expr)
+  // 规则相对行取值：{{$.title}} / $.title / @title / 纯字段名
+  let m = e.match(/\{\{\$?\.?([^}]+)\}\}/)
+  if (m) return row[m[1].trim()]
+  if (e.startsWith('$.') || e.startsWith('$..')) return jsonPath(row, e)
+  if (e.startsWith('@')) return row[e.slice(1)]
+  if (/^[A-Za-z_][\w]*$/.test(e)) return row[e]
+  return applyRule(text, e)
+}
+function pick(row, v) {
+  if (v && v.__unsupported) return ''
+  return Array.isArray(v) ? v[0] : v
+}
+
+/** 构造搜索请求（渲染 {{key}}/{{page}}，处理 POST/header/charset） */
+function buildSearchRequest(source, keyword, page = 1) {
+  let s = String(source.searchUrl || '').trim()
+  const isJs = isUnsupported(s)
+  s = s.replace(/\{\{key\}\}/gi, encodeURIComponent(keyword))
+      .replace(/\{\{page\}\}/gi, String(page))
+  let method = 'GET', body = undefined
+  // 形如 "url,POST" 或 "url,{\"method\":\"POST\"}"
+  const comma = s.indexOf(',')
+  if (comma > 0 && /POST/i.test(s.slice(comma + 1))) {
+    method = 'POST'
+    s = s.slice(0, comma)
+    body = `key=${encodeURIComponent(keyword)}&page=${page}`
+  }
+  let headers = { 'User-Agent': 'Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 Mobile Safari/537.36' }
+  if (source.header) {
+    try {
+      const h = JSON.parse(source.header)
+      if (h && typeof h === 'object' && !h.__unsupported) headers = Object.assign(headers, h)
+    } catch (e) { /* header 是 @js: 时忽略 */ }
+  }
+  return { url: s, method, body, headers, isJs, charset: '', page }
+}
+
+module.exports = {
+  jsonPath, cssSelect, evalOne, applyRule, extractBookList,
+  buildSearchRequest, isUnsupported, isJson, stripTags, deepFind
+}

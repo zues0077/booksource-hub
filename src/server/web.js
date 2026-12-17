@@ -1,6 +1,6 @@
 'use strict'
 /**
- * booksource-hub Web/Docker 外壳（P0+P1）。
+ * booksource-hub Web/Docker 外壳（P0~P2）。
  * 纯 Node http，零 npm 依赖。core 业务模块挂到 REST 路由，日志用 SSE。
  */
 
@@ -12,6 +12,7 @@ const net = require('../core/net')
 const log = require('../core/log')
 const collector = require('../core/collector')
 const dedupe = require('../core/dedupe')
+const checker = require('../core/checker')
 
 const PORT = Number(process.env.PORT || 8736)
 const PUBLIC_PORT = Number(process.env.PUBLIC_PORT || 0)
@@ -131,6 +132,25 @@ const routes = {
     store.saveState(state)
     log.pushLog({ module: '采集', level: 'info', msg: `采集完成，新增书源 ${added}，订阅 ${subItems.length}` })
     return { ok: true, results: r.results, addedSources: added, addedSubscriptions: subItems.length }
+  },
+
+  'POST /api/check': async (req) => {
+    const body = await readBody(req)
+    let sources = store.loadPool('sources')
+    // 可指定只测某条/前 N 条（便于低频试跑）
+    if (body.id) sources = sources.filter(s => s.bookSourceUrl === body.id)
+    if (body.limit) sources = sources.slice(0, Number(body.limit))
+    const kwPath = path.join(CONFIG_DIR, 'keywords.json')
+    const kwConfig = fs.existsSync(kwPath) ? JSON.parse(fs.readFileSync(kwPath, 'utf-8')) : {}
+    let checked = 0
+    const summary = {}
+    await checker.checkAll(sources, cfg.check, kwConfig, (source, result, changed) => {
+      checked++
+      summary[result.status] = (summary[result.status] || 0) + 1
+    })
+    // checkAll 已改 sources 里的对象引用，统一落盘一次
+    store.savePool('sources', sources)
+    return { ok: true, checked, summary }
   },
 
   'POST /api/reload-config': async () => {

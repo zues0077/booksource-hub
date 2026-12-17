@@ -13,26 +13,83 @@ const { pushLog } = require('./log')
 
 function sha256(text) { return crypto.createHash('sha256').update(text).digest('hex') }
 
+/** Gitee content 响应 → 文本（单文件 base64 / 目录数组） */
+function decodeGiteeContent(j) {
+  if (Array.isArray(j)) return null // 目录，由 fetchGiteeContent 递归处理
+  const b64 = String((j && j.content) || '').replace(/\s+/g, '')
+  if (!b64) return ''
+  try { return Buffer.from(b64, 'base64').toString('utf-8') }
+  catch (e) { return '' }
+}
+
+/** 构造 Gitee API URL（便于测试与复用） */
+function giteeApiUrl(owner, repo, p) {
+  const enc = s => encodeURIComponent(String(s || ''))
+  return `https://gitee.com/api/v5/repos/${enc(owner)}/${enc(repo)}/contents/${String(p || '').replace(/^\/+/, '').split('/').map(enc).join('/')}`
+}
+
+/**
+ * Gitee 取源：raw.giteeusercontent.com 会被解析到百度 IP 导致 TLS reset，
+ * 唯一可靠路径是 gitee.com/api/v5/repos/{owner}/{repo}/contents/{path} 取 base64 解码。
+ * 支持 path 为目录（返回数组，逐个取 .json）或单文件。
+ */
+async function fetchGiteeContent(upstream, headers, timeoutMs) {
+  const owner = upstream.owner, repo = upstream.repo, p = String(upstream.path || '').replace(/^\/+/, '')
+  if (!owner || !repo) return { ok: false, error: 'Gitee 上游缺 owner/repo', text: '' }
+  const api = giteeApiUrl(owner, repo, p)
+  await net.rateLimitAcquire('gitee.com')
+  let res
+  try {
+    res = await net.fetchWithTimeout(api, { headers: Object.assign({ Accept: 'application/json' }, headers), redirect: 'follow' }, timeoutMs)
+  } catch (e) { return { ok: false, error: 'Gitee API 网络失败: ' + String(e.message).slice(0, 80), text: '' } }
+  if (!res.ok) return { ok: false, error: 'Gitee API HTTP ' + res.status, text: '' }
+
+  let j
+  try { j = await res.json() } catch (e) { return { ok: false, error: 'Gitee API 非 JSON', text: '' } }
+
+  // 目录：递归取其中 .json / .txt 文件，拼成数组文本
+  if (Array.isArray(j)) {
+    const files = j.filter(x => x.type === 'file' && /\.(json|txt)$/i.test(x.name))
+    const texts = []
+    for (const f of files) {
+      const one = await fetchGiteeContent(Object.assign({}, upstream, { path: f.path }), headers, timeoutMs)
+      if (one.ok) texts.push(one.text)
+    }
+    return { ok: true, text: '[' + texts.map(t => t.replace(/^\uFEFF/, '').trim()).filter(Boolean).join(',') + ']' }
+  }
+  // 单文件：base64 解码
+  const text = decodeGiteeContent(j)
+  if (!text) return { ok: false, error: 'Gitee 文件无 content 或解码失败', text: '' }
+  return { ok: true, text }
+}
+
 /**
  * 采集单个上游
  * @returns {Promise<{ok, added, updated, failed, items, error, sha256}>}
  */
 async function collectOne(upstream, cfg, state) {
   const url = String(upstream.url || '').trim()
-  if (!url) return { ok: false, error: '上游 URL 为空', items: [] }
+  const isGitee = String(upstream.type || '').toLowerCase() === 'gitee'
+  if (!url && !isGitee) return { ok: false, error: '上游 URL 为空', items: [] }
   const headers = Object.assign({ 'User-Agent': net.UA, Accept: 'application/json,*/*' }, upstream.headers || {})
   const timeoutMs = Number(cfg.timeoutMs) || 15000
+  let text
 
-  await net.rateLimitAcquire(url)
-  let res
-  try {
-    res = await net.fetchWithTimeout(url, { headers, redirect: 'follow' }, timeoutMs)
-  } catch (e) {
-    return { ok: false, error: '网络失败: ' + String(e.message).slice(0, 80), items: [] }
+  if (String(upstream.type || '').toLowerCase() === 'gitee') {
+    const g = await fetchGiteeContent(upstream, headers, timeoutMs)
+    if (!g.ok) return { ok: false, error: g.error, items: [] }
+    text = g.text
+  } else {
+    await net.rateLimitAcquire(url)
+    let res
+    try {
+      res = await net.fetchWithTimeout(url, { headers, redirect: 'follow' }, timeoutMs)
+    } catch (e) {
+      return { ok: false, error: '网络失败: ' + String(e.message).slice(0, 80), items: [] }
+    }
+    if (!res.ok) return { ok: false, error: 'HTTP ' + res.status, items: [] }
+    text = await net.readText(res, timeoutMs)
   }
-  if (!res.ok) return { ok: false, error: 'HTTP ' + res.status, items: [] }
-
-  const text = await net.readText(res, timeoutMs)
   const hash = sha256(text)
 
   // 增量：sha256 未变则跳过
@@ -85,4 +142,4 @@ async function collectAll(cfg, upstreams, state) {
   return { results, items: allItems }
 }
 
-module.exports = { collectOne, collectAll, sha256 }
+module.exports = { collectOne, collectAll, sha256, fetchGiteeContent, decodeGiteeContent, giteeApiUrl }

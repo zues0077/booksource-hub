@@ -2,15 +2,16 @@
 
 Legado（阅读3.0）书源 / 订阅源 / 替换规则的采集、治理、测活与推送服务。纯 Node、零 npm 依赖，Docker 部署。
 
-> 当前进度：**P0 骨架 + P1 采集解析去重**。测活引擎（P2）、推送 legado（P3）、发布订阅（P4）、定时加固（P5）按实施方案后续迭代。
+> 当前进度：**P0 骨架 + P1 采集解析去重 + P2 分层测活 + Gitee API 取源**。推送 legado（P3）、发布订阅（P4）、定时加固（P5）按实施方案后续迭代。
 
 ## 能做什么（当前版本）
 
-- 从白名单上游（tickmao / feyakit / Co1dN1ght 等公开合集）增量采集书源、RSS 订阅源。
+- 从白名单上游（tickmao / feyakit / Co1dN1ght 等公开合集）增量采集书源、RSS 订阅源；支持 **Gitee API 取源**（绕开 raw.giteeusercontent.com 被劫持到百度 IP 的坑）。
 - 统一解析多种 JSON 形态（数组 / 包装对象 / 单对象 / JSONL），归一为 legado 官方字段。
 - 按 `bookSourceUrl` 去重，保留策略：启用 > 注释全 > 分组多 > 更新新。
 - sha256 增量：上游内容没变就跳过；raw 快照落盘可追溯。
-- Web API：健康检查、统计、书源池查询、手动采集、日志 SSE。
+- **分层测活**：预检（DoH 二次确认域名真死）→ 搜索测活 → 反假活（冷门词/静态列表识别）→ 可选全链路（详情/目录/正文）。状态分 `ok/weak/blocked/dead/invalid/uncheckable`，把「测不了」单独归类，绝不误判成 dead。低频串行 + per-domain 限速 + 抖动防风控，版本指纹防旧结果覆盖。JS/Java 规则源标 uncheckable 交给后续引擎。
+- Web API：健康检查、统计、书源池查询、手动采集、手动测活、日志 SSE。
 - 数据原子写 + 采集前自动备份，断电不损坏。
 
 ## 快速开始
@@ -36,6 +37,7 @@ curl http://<NAS_IP>:8736/api/health
 | GET | `/api/stats` | 池子统计、各健康状态计数 |
 | GET | `/api/pool?kind=sources&q=&limit=&offset=` | 查书源池 |
 | POST | `/api/collect` | 手动采集（可 `{ "upstreamId": "tickmao" }` 指定单个） |
+| POST | `/api/check` | 手动测活（可 `{ "limit": 20 }` 或 `{ "id": "https://..." }` 限定范围） |
 | GET | `/api/logs?n=200&level=` | 运行日志 |
 | GET | `/api/events` | SSE 实时日志 |
 | GET | `/publish/*` | 发布产物（P4 起有内容） |
