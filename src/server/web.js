@@ -503,6 +503,7 @@ const routes = {
       // 人工覆盖后重算落库分面，保证 _meta.facets（appFamily 等）随 manual 即时生效
       pool[idx]._meta.facets = facets.inferFacets(pool[idx])
       store.savePool('sources', pool)
+      tagSubCache.clear() // 分类变更会改变动态标签订阅结果
       return { ok: true, category: category.effectiveCategory(pool[idx]) }
     })
   },
@@ -1212,7 +1213,8 @@ const server = http.createServer(async (req, res) => {
   }
 
   // 动态标签订阅 /publish/tag/<encoded标签>.json（公开，供手机 Legado 订阅任意标签）
-  // 时间戳取自已发布 sources.json，稳定不抖动；缓存 10 分钟降低开销。
+  // 时间戳取自已发布 sources.json，稳定不抖动。缓存只放 1 分钟：分类/黑名单/删除都会改变订阅结果，
+  // 且这些写操作已在各自路由里主动 clear；短 TTL 作为兜底，避免用户改完分类长时间看到旧订阅。
   if (req.method === 'GET' && url.pathname.startsWith('/publish/tag/') && url.pathname.endsWith('.json')) {
     let tag = ''
     try { tag = decodeURIComponent(url.pathname.slice('/publish/tag/'.length, -'.json'.length)) } catch (e) { tag = '' }
@@ -1220,7 +1222,7 @@ const server = http.createServer(async (req, res) => {
     const now = Date.now()
     const cached = tagSubCache.get(tag)
     let data
-    if (cached && now - cached.at < 10 * 60 * 1000) data = cached.data
+    if (cached && now - cached.at < 60 * 1000) data = cached.data
     else {
       data = publisher.exportByTag(tag)
       tagSubCache.set(tag, { at: now, data })
