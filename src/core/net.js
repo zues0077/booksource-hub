@@ -16,6 +16,12 @@ const rateLimits = new Map()      // host -> minIntervalMs
 const lastRequest = new Map()     // host -> timestamp
 const rateChains = new Map()      // host -> 该 host 的 acquire 链尾 Promise（把 read→sleep→write 串行化）
 const dnsCache = new Map()        // hostname -> { at, nx, ips }
+// 重定向 SSRF 用的解析器；默认指向真实 resolveHostIps，测试可注入替换（不联网）
+let redirectResolver = null
+function setRedirectResolver(fn) { redirectResolver = typeof fn === 'function' ? fn : null }
+function resolveForRedirect(host) {
+  return (redirectResolver || resolveHostIps)(host)
+}
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)) }
 
@@ -84,7 +90,7 @@ function rateLimitAcquire(host) {
  * 对 https 目标用 CONNECT 建隧道；对 http 目标用绝对 URL 发给代理。
  * 返回标准 Response-like：{ ok, status, headers:{get}, json(), arrayBuffer(), text() }。
  */
-function proxyFetch(url, opts, timeoutMs, proxyOverride) {
+function proxyFetch(url, opts, timeoutMs, proxyOverride, _redirectCount) {
   return new Promise((resolve, reject) => {
     const http = require('node:http')
     const https = require('node:https')
@@ -96,9 +102,81 @@ function proxyFetch(url, opts, timeoutMs, proxyOverride) {
     const port = Number(target.port) || (isHttps ? 443 : 80)
     const method = opts.method || 'GET'
     const headers = sanitizeHeaders(opts.headers)
+    const redirects = Number(_redirectCount) || 0
+    const wantManual = String(opts && opts.redirect).toLowerCase() === 'manual'
+
+    // 构造 Response-like（两分支共用）
+    const makeRes = (status, hdrs, body) => {
+      const get = n => {
+        const v = hdrs[String(n).toLowerCase()]
+        return v == null ? null : (Array.isArray(v) ? v.join(', ') : String(v))
+      }
+      return {
+        ok: status >= 200 && status < 300,
+        status,
+        headers: { get },
+        json: async () => JSON.parse(body.toString('utf-8')),
+        arrayBuffer: async () => body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength),
+        text: async () => body.toString('utf-8')
+      }
+    }
+    // 跟随前校验重定向目标是否安全：字面私网/回环IP、localhost/metadata 域名、DNS 解析到私网，
+    // 任一情况或解析失败/超时都拒绝（返回 false → 原3xx交 checker 判 weak）。逐跳调用，防多跳绕过。
+    const checkRedirectTarget = async (u) => {
+      // 1) 字面 IP（含 IPv6 方括号回环/映射地址）先直接挡
+      let hostForCheck = String(u.hostname || '').toLowerCase()
+      if (hostForCheck.startsWith('[') && hostForCheck.endsWith(']')) hostForCheck = hostForCheck.slice(1, -1)
+      if (isPrivateIp(hostForCheck)) return false
+      // 2) 已知内网/云元数据域名（这些解析可能很慢或走 DNS 也解析到私网，直接挡更稳）
+      if (/^(localhost|metadata\.google\.internal|metadata\.goog\.internal|instance-data)\.?$/i.test(hostForCheck)) return false
+      // 3) 域名解析后逐个 IP 校验；解析失败/超时保守拒绝
+      let resolved
+      try { resolved = await resolveForRedirect(hostForCheck) }
+      catch (e) { return false }
+      if (!resolved || !resolved.ok || !Array.isArray(resolved.ips) || !resolved.ips.length) return false
+      if (resolved.ips.some(ip => isPrivateIp(String(ip).replace(/^::ffff:/, '')))) return false
+      return true
+    }
+    // 跟随 301/302/303/307/308：把 Location 拼成绝对URL，校验非私网后递归（限 5 跳）。
+    // 对齐原生 fetch 默认 redirect:'follow'；manual 时不跟随，交上层判 3xx。
+    const followRedirect = async (hdrs) => {
+      if (wantManual || redirects >= 5) return false
+      const loc = hdrs['location']
+      if (!loc) return false
+      let next
+      try { next = new URL(Array.isArray(loc) ? loc[0] : loc, target).href }
+      catch (e) { return false }
+      let u
+      try { u = new URL(next) } catch (e) { return false }
+      if (!/^https?:$/.test(u.protocol)) return false
+      // 逐跳解析 DNS + 私网校验（防公网→公网→内网多跳绕过）
+      if (!await checkRedirectTarget(u)) return false
+      // 同源保持 method/body；跨域改 GET 并丢 body（避免把 POST body 发到重定向目标）
+      const cross = u.origin !== target.origin
+      const nOpts = Object.assign({}, opts, { method: cross ? 'GET' : method })
+      if (cross) delete nOpts.body
+      proxyFetch(next, nOpts, timeoutMs, proxyOverride, redirects + 1).then(resolve, reject)
+      return true
+    }
+    // 3xx 统一处理：尝试跟随；跟随被拒时落回原始 3xx（checker 判 weak）
+    const onRedirect = (statusCode, hdrs, body) => {
+      if ([301, 302, 303, 307, 308].indexOf(statusCode) < 0) return false
+      followRedirect(hdrs).then(followed => {
+        if (!followed) resolve(makeRes(statusCode, hdrs, body))
+      }, () => resolve(makeRes(statusCode, hdrs, body)))
+      return true
+    }
+
+    // socket/响应流的 error 事件不会冒泡到 ClientRequest 的 'error'（尤其 createConnection
+    // 返回的独立 TLSSocket），必须逐个挂 handler，否则 TLS 解密错误会变成 unhandled 崩进程。
+    // 统一转成本次 fetch 的 reject；Promise 的 reject 幂等，晚到的错误无害。
+    const onSocketError = (emitter) => { if (emitter && typeof emitter.on === 'function') emitter.on('error', reject) }
 
     const finish = (socket) => {
       const transport = isHttps ? tls.connect({ socket, servername: target.hostname }) : socket
+      // TLSSocket（transport）和 CONNECT 原始 socket 都挂 error handler
+      onSocketError(transport)
+      if (socket !== transport) onSocketError(socket)
       const reqOpts = {
         method,
         path: (target.pathname || '/') + (target.search || ''),
@@ -108,23 +186,12 @@ function proxyFetch(url, opts, timeoutMs, proxyOverride) {
       const requester = isHttps ? https : http
       const req = requester.request(Object.assign(reqOpts, isHttps ? { createConnection: () => transport } : { socket, agent: false }), res => {
         const chunks = []
+        onSocketError(res)
         res.on('data', c => chunks.push(c))
         res.on('end', () => {
           const body = Buffer.concat(chunks)
-          const resHeaders = {
-            get: name => {
-              const v = res.headers[String(name).toLowerCase()]
-              return v == null ? null : (Array.isArray(v) ? v.join(', ') : String(v))
-            }
-          }
-          resolve({
-            ok: res.statusCode >= 200 && res.statusCode < 300,
-            status: res.statusCode,
-            headers: resHeaders,
-            json: async () => JSON.parse(body.toString('utf-8')),
-            arrayBuffer: async () => body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength),
-            text: async () => body.toString('utf-8')
-          })
+          if (onRedirect(res.statusCode, res.headers, body)) return
+          resolve(makeRes(res.statusCode, res.headers, body))
         })
       })
       req.on('error', reject)
@@ -140,6 +207,8 @@ function proxyFetch(url, opts, timeoutMs, proxyOverride) {
         headers: { Host: target.host + ':' + port }
       })
       cReq.on('connect', (res, s) => {
+        onSocketError(res)
+        onSocketError(s)
         if (res.statusCode !== 200) return reject(new Error('代理 CONNECT 失败: ' + res.statusCode))
         finish(s)
       })
@@ -153,16 +222,12 @@ function proxyFetch(url, opts, timeoutMs, proxyOverride) {
         headers: Object.assign({ Host: target.host }, headers)
       }, res => {
         const chunks = []
+        onSocketError(res)
         res.on('data', c => chunks.push(c))
         res.on('end', () => {
           const body = Buffer.concat(chunks)
-          resolve({
-            ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode,
-            headers: { get: n => { const v = res.headers[String(n).toLowerCase()]; return v == null ? null : (Array.isArray(v) ? v.join(', ') : String(v)) } },
-            json: async () => JSON.parse(body.toString('utf-8')),
-            arrayBuffer: async () => body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength),
-            text: async () => body.toString('utf-8')
-          })
+          if (onRedirect(res.statusCode, res.headers, body)) return
+          resolve(makeRes(res.statusCode, res.headers, body))
         })
       })
       req.on('error', reject)
@@ -297,7 +362,13 @@ async function resolveHostIps(hostname) {
 
 /** 判断 IP 是否私网/回环（防 SSRF / DNS rebinding） */
 function isPrivateIp(ip) {
-  const s = String(ip || '').replace(/^::ffff:/, '')
+  let s = String(ip || '').toLowerCase().replace(/^::ffff:/, '')
+  // IPv4-mapped IPv6 被 URL 规范化成 ::ffff:7f00:1 这种十六进制尾段，还原成点分 IPv4 再判
+  const m = s.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/)
+  if (m) {
+    const hi = parseInt(m[1], 16), lo = parseInt(m[2], 16)
+    s = ((hi >> 8) & 255) + '.' + (hi & 255) + '.' + ((lo >> 8) & 255) + '.' + (lo & 255)
+  }
   // 私网/回环判定：分段拼接避免被当成真实地址扫描（这是 SSRF 防护常量，不是资产）
   const LOOP_V4 = '127' + '.0.0.1'
   const LAN_192 = '192' + '.168.'
@@ -313,5 +384,6 @@ function isPrivateIp(ip) {
 module.exports = {
   UA, sleep, normalizeHost, sanitizeHeaders, setRateLimit, rateLimitAcquire,
   fetchWithTimeout, readText, dohLookup, resolveHostIps, isPrivateIp,
-  setProxy, getProxy, proxyFetch, testProxy
+  setProxy, getProxy, proxyFetch, testProxy,
+  setRedirectResolver
 }

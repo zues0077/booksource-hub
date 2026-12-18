@@ -344,12 +344,15 @@ async function doSearch(source, keyword, cfg, mediaType, ctx) {
     return { status: 'invalid', detail: '搜索地址无法解析', evidence: { failureReason: 'no_url' } }
   }
 
-  // 私网拦截（防 SSRF / DNS rebinding）
+  // 私网拦截（防 SSRF / DNS rebinding）——区分「DNS 解析失败」与「真解析到私网」，文案/证据分开但不改判定
   let host
   try { host = new URL(req.url).hostname } catch (e) { return { status: 'invalid', detail: '请求 URL 非法' } }
   const resolved = await net.resolveHostIps(host)
-  if (!resolved.ok || resolved.ips.some(net.isPrivateIp)) {
-    return { status: 'blocked', detail: '目标解析到私网/回环，拒绝请求', evidence: { host, resolved } }
+  if (!resolved.ok) {
+    return { status: 'blocked', detail: 'DNS 解析失败（当前网络无法解析域名）', evidence: { host, resolved, blockReason: 'dns_fail' } }
+  }
+  if (resolved.ips.some(net.isPrivateIp)) {
+    return { status: 'blocked', detail: '目标解析到私网/回环，拒绝请求', evidence: { host, resolved, blockReason: 'private_ip' } }
   }
 
   await net.rateLimitAcquire(host)
@@ -371,6 +374,11 @@ async function doSearch(source, keyword, cfg, mediaType, ctx) {
   const latencyMs = Date.now() - t0
   if (res.status === 403 || res.status === 429) return { status: 'blocked', detail: 'HTTP ' + res.status + '（反爬拦截）', latencyMs, evidence: { httpStatus: res.status, failureReason: 'anti_bot' } }
   if (res.status >= 500) return { status: 'blocked', transient: true, detail: 'HTTP ' + res.status + '（服务端错误，失败原因 http_5xx）', latencyMs, evidence: { httpStatus: res.status, failureReason: 'http_5xx' } }
+  // 3xx：正常重定向已由 net 层跟随；若仍残留（manual/超跳数/无 Location），
+  // 说明站点可达但引擎拿不到最终内容——不判 dead，归 weak 待人工复检，避免误杀。
+  if (res.status >= 300 && res.status < 400) {
+    return { status: 'weak', detail: withReason('HTTP ' + res.status + ' 重定向未跟随（站点可达，待复检）', 'redirect_unfollowed'), latencyMs, evidence: { httpStatus: res.status, failureReason: 'redirect_unfollowed' } }
+  }
   if (res.status !== 200) {
     const reason = classifyFailure({ httpStatus: res.status })
     return { status: 'dead', detail: withReason('HTTP ' + res.status, reason), latencyMs, evidence: { httpStatus: res.status, failureReason: reason } }

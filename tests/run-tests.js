@@ -382,6 +382,38 @@ ta('doSearch 失败分类：403 打 anti_bot，超时打 timeout（mock）', asy
     net.resolveHostIps = orig.resolve; net.rateLimitAcquire = orig.rl; net.fetchWithTimeout = orig.fetch
   }
 })
+ta('doSearch：残留301/302不判dead，归weak(redirect_unfollowed)', async () => {
+  const orig = { resolve: net.resolveHostIps, rl: net.rateLimitAcquire, fetch: net.fetchWithTimeout }
+  net.resolveHostIps = async () => ({ ok: true, ips: ['8.8.8.8'] })
+  net.rateLimitAcquire = async () => {}
+  net.fetchWithTimeout = async () => ({ status: 301, ok: false })
+  try {
+    const r = await checker.doSearch({ bookSourceUrl: 'https://redir.example.com', searchUrl: 'https://redir.example.com/s?q={{key}}' }, 'k', { timeoutMs: 1000 }, 'text')
+    assert.equal(r.status, 'weak', '3xx 不该判 dead（会误杀可用源）')
+    assert.equal(r.evidence.failureReason, 'redirect_unfollowed')
+  } finally {
+    net.resolveHostIps = orig.resolve; net.rateLimitAcquire = orig.rl; net.fetchWithTimeout = orig.fetch
+  }
+})
+ta('doSearch：DNS失败与真私网拦截文案/evidence区分', async () => {
+  const orig = { resolve: net.resolveHostIps, privateIp: net.isPrivateIp, rl: net.rateLimitAcquire }
+  net.rateLimitAcquire = async () => {}
+  try {
+    net.resolveHostIps = async () => ({ ok: false, ips: [] })
+    const r1 = await checker.doSearch({ bookSourceUrl: 'https://dnsfail.example.com', searchUrl: 'https://dnsfail.example.com/s?q={{key}}' }, 'k', { timeoutMs: 1000 }, 'text')
+    assert.equal(r1.status, 'blocked')
+    assert.ok(r1.detail.includes('DNS 解析失败'), 'DNS失败文案应区分')
+    assert.equal(r1.evidence.blockReason, 'dns_fail')
+    net.resolveHostIps = async () => ({ ok: true, ips: ['8.8.8.8'] })
+    net.isPrivateIp = (ip) => ip === '8.8.8.8'
+    const r2 = await checker.doSearch({ bookSourceUrl: 'https://priv.example.com', searchUrl: 'https://priv.example.com/s?q={{key}}' }, 'k', { timeoutMs: 1000 }, 'text')
+    assert.equal(r2.status, 'blocked')
+    assert.ok(r2.detail.includes('私网'), '真私网文案保留')
+    assert.equal(r2.evidence.blockReason, 'private_ip')
+  } finally {
+    net.resolveHostIps = orig.resolve; net.isPrivateIp = orig.privateIp; net.rateLimitAcquire = orig.rl
+  }
+})
 // 检测逻辑补强：快扫阶段（全部走 _fastScanDeps mock，不真联网）
 ta('快扫：socket 可达直接放行（null）', async () => {
   const deps = { connect: async () => ({ ok: true, reason: '' }) }
@@ -1833,6 +1865,214 @@ ta('proxyFetch：https 路径 finish() 的伪头同样被清洗（崩溃栈回�
     assert.equal(captured[':authority'], undefined, '伪头不应进入 https.request（原崩溃点）')
     assert.equal(captured['X-Test'], 'v', '正常 header 保留')
   } finally { http.request = oHttp; https.request = oHttps; tls.connect = oTls }
+})
+
+// 修TLS崩溃：TLSSocket 的 error 事件必须被本次 fetch 捕获，不能冒泡成 uncaughtException
+ta('TLS崩溃回归：TLSSocket 抛解密错误被转为请求失败，不产生 uncaughtException', async () => {
+  const http = require('node:http')
+  const https = require('node:https')
+  const tls = require('node:tls')
+  const { EventEmitter } = require('node:events')
+  const oHttp = http.request, oHttps = https.request, oTls = tls.connect
+  let uncaught = null
+  const onUncaught = e => { uncaught = e }
+  process.on('uncaughtException', onUncaught)
+  http.request = () => ({
+    on(ev, fn) { if (ev === 'connect') this._connect = fn; return this },
+    end() { if (this._connect) setImmediate(() => this._connect({ statusCode: 200 }, new EventEmitter())) }
+  })
+  // tls.connect 返回的 TLSSocket 稍后 emit TLS 解密错误（跨机代理抖动场景）
+  tls.connect = () => {
+    const sock = new EventEmitter()
+    setImmediate(() => sock.emit('error', Object.assign(
+      new Error('ERR_SSL_DECRYPTION_FAILED_OR_BAD_RECORD_MAC (tls_get_more_records)'),
+      { code: 'ERR_SSL_DECRYPTION_FAILED_OR_BAD_RECORD_MAC' }
+    )))
+    return sock
+  }
+  https.request = () => ({ on() { return this }, write() {}, end() {} })
+  try {
+    let rejected = false
+    try {
+      await net.proxyFetch('https://tls.example.com/s?q=x', {}, 1000, 'http://proxy.example.invalid:8080')
+    } catch (e) {
+      rejected = true
+      assert.equal(e.code, 'ERR_SSL_DECRYPTION_FAILED_OR_BAD_RECORD_MAC')
+    }
+    await new Promise(r => setImmediate(r)) // 给未捕获错误冒泡的机会
+    assert.equal(rejected, true, 'TLS 错误应转为本次请求 reject')
+    assert.equal(uncaught, null, '不应产生 uncaughtException（原崩溃根因）')
+  } finally {
+    process.removeListener('uncaughtException', onUncaught)
+    http.request = oHttp; https.request = oHttps; tls.connect = oTls
+  }
+})
+ta('TLS崩溃回归：单条TLS失败不影响并发的其它请求', async () => {
+  const http = require('node:http')
+  const https = require('node:https')
+  const tls = require('node:tls')
+  const { EventEmitter } = require('node:events')
+  const oHttp = http.request, oHttps = https.request, oTls = tls.connect
+  let uncaught = null
+  const onUncaught = e => { uncaught = e }
+  process.on('uncaughtException', onUncaught)
+  http.request = () => ({
+    on(ev, fn) { if (ev === 'connect') this._connect = fn; return this },
+    end() { if (this._connect) setImmediate(() => this._connect({ statusCode: 200 }, new EventEmitter())) }
+  })
+  const socks = []
+  tls.connect = (opts) => { const s = new EventEmitter(); socks.push({ s, host: opts.servername }); return s }
+  https.request = (opts, cb) => {
+    const req = { on() { return this }, write() {}, end() {} }
+    if (cb) setImmediate(() => {
+      if (opts.host === 'bad.example.com') {
+        const ent = socks.find(x => x.host === 'bad.example.com')
+        ent.s.emit('error', Object.assign(new Error('bad mac'), { code: 'ERR_SSL_DECRYPTION_FAILED_OR_BAD_RECORD_MAC' }))
+      } else {
+        const res = { statusCode: 200, headers: {}, on(ev, fn) { if (ev === 'data') setImmediate(() => fn(Buffer.from('ok'))); if (ev === 'end') setImmediate(() => fn()); return this } }
+        cb(res)
+      }
+    })
+    return req
+  }
+  try {
+    let badRejected = false
+    const pBad = net.proxyFetch('https://bad.example.com/', {}, 1000, 'http://proxy.example.invalid:8080').catch(e => { badRejected = true; return null })
+    const pGood = net.proxyFetch('https://good.example.com/', {}, 1000, 'http://proxy.example.invalid:8080')
+    const good = await pGood
+    await pBad
+    assert.equal(badRejected, true, '坏请求应 reject')
+    assert.equal(good.status, 200, '并发好请求应正常完成')
+    assert.equal(uncaught, null, '不应有未捕获错误')
+  } finally {
+    process.removeListener('uncaughtException', onUncaught)
+    http.request = oHttp; https.request = oHttps; tls.connect = oTls
+  }
+})
+
+// 修301误判：proxyFetch 跟随重定向（全 mock，验证最终拿到 200 内容而非原始 302）
+ta('proxyFetch：302 跟随 Location 拿到最终200（不再把跳转判失败）', async () => {
+  const http = require('node:http')
+  const orig = http.request
+  net.setRedirectResolver(async () => ({ ok: true, ips: ['8.8.8.8'] }))
+  const paths = []
+  http.request = (opts, cb) => {
+    paths.push(opts.path)
+    const req = { on() { return this }, write() {}, end() {} }
+    if (cb) setImmediate(() => {
+      // 第一跳返回 302 + Location，第二跳返回 200
+      const isFirst = paths.length === 1
+      const status = isFirst ? 302 : 200
+      const hdrs = isFirst ? { location: 'http://src.example.com/final' } : {}
+      const body = isFirst ? '' : '<html>ok</html>'
+      const res = { statusCode: status, headers: hdrs, on(ev, fn) { if (ev === 'data') setImmediate(() => fn(Buffer.from(body))); if (ev === 'end') setImmediate(() => fn()); return this } }
+      cb(res)
+    })
+    return req
+  }
+  try {
+    const res = await net.proxyFetch('http://src.example.com/start?q=x', {}, 1000, 'http://proxy.example.invalid:8080')
+    assert.equal(res.status, 200, '应返回follow后的最终200')
+    assert.equal(await res.text(), '<html>ok</html>')
+    assert.equal(paths.length, 2, '应请求两次：原始URL + Location')
+    assert.ok(paths[1].includes('/final'), '第二跳应是 Location 目标')
+  } finally { http.request = orig; net.setRedirectResolver(null) }
+})
+ta('proxyFetch：redirect=manual 不跟随，原样返回302', async () => {
+  const http = require('node:http')
+  const orig = http.request
+  let calls = 0
+  http.request = (opts, cb) => {
+    calls++
+    const req = { on() { return this }, write() {}, end() {} }
+    if (cb) setImmediate(() => {
+      const res = { statusCode: 302, headers: { location: 'http://src.example.com/final' }, on(ev, fn) { if (ev === 'data') setImmediate(() => fn(Buffer.from(''))); if (ev === 'end') setImmediate(() => fn()); return this } }
+      cb(res)
+    })
+    return req
+  }
+  try {
+    const res = await net.proxyFetch('http://src.example.com/start', { redirect: 'manual' }, 1000, 'http://proxy.example.invalid:8080')
+    assert.equal(res.status, 302, 'manual 应原样返回302')
+    assert.equal(calls, 1, '不应跟随')
+  } finally { http.request = orig }
+})
+
+// 补重定向 SSRF 防护：逐跳解析 DNS，私网/解析失败一律拒绝跟随
+function mockRedirectOnce(locations) {
+  const http = require('node:http')
+  const orig = http.request
+  const calls = []
+  http.request = (opts, cb) => {
+    const n = calls.length
+    calls.push(opts)
+    const req = { on() { return this }, write() {}, end() {} }
+    if (cb) setImmediate(() => {
+      const hasNext = n < locations.length
+      const status = hasNext ? 302 : 200
+      const hdrs = hasNext ? { location: locations[n] } : {}
+      const body = hasNext ? '' : '<html>ok</html>'
+      const res = { statusCode: status, headers: hdrs, on(ev, fn) { if (ev === 'data') setImmediate(() => fn(Buffer.from(body))); if (ev === 'end') setImmediate(() => fn()); return this } }
+      cb(res)
+    })
+    return req
+  }
+  return { restore: () => { http.request = orig }, calls }
+}
+ta('SSRF：Location域名解析到私网IP→拒绝跟随，返回原302', async () => {
+  const m = mockRedirectOnce(['http://evil.example.com/'])
+  net.setRedirectResolver(async () => ({ ok: true, ips: ['192' + '.168.1.9'] }))
+  try {
+    const res = await net.proxyFetch('http://src.example.com/start', {}, 1000, 'http://proxy.example.invalid:8080')
+    assert.equal(res.status, 302, '解析到私网应拒绝跟随，返回原3xx')
+    assert.equal(m.calls.length, 1, '不应发起第二跳请求')
+  } finally { m.restore(); net.setRedirectResolver(null) }
+})
+ta('SSRF：DNS解析失败/超时→保守拒绝跟随', async () => {
+  const m = mockRedirectOnce(['http://unknown.example.com/'])
+  net.setRedirectResolver(async () => { throw new Error('resolve timeout') })
+  try {
+    const res = await net.proxyFetch('http://src.example.com/start', {}, 1000, 'http://proxy.example.invalid:8080')
+    assert.equal(res.status, 302)
+    assert.equal(m.calls.length, 1, '解析失败不跟随')
+  } finally { m.restore(); net.setRedirectResolver(null) }
+})
+ta('SSRF：多跳第二跳指向私网域名也被挡', async () => {
+  const m = mockRedirectOnce(['http://hop1.example.com/', 'http://hop2.example.com/'])
+  let n = 0
+  // 第一跳域名公网、第二跳域名私网
+  net.setRedirectResolver(async () => ({ ok: true, ips: (++n === 1) ? ['8.8.8.8'] : ['10' + '.1.2.3'] }))
+  try {
+    const res = await net.proxyFetch('http://src.example.com/start', {}, 1000, 'http://proxy.example.invalid:8080')
+    assert.equal(res.status, 302, '第二跳私网应被挡，返回第二跳的302')
+    assert.equal(m.calls.length, 2, '只跟到第二跳，不再发第三跳')
+  } finally { m.restore(); net.setRedirectResolver(null) }
+})
+ta('SSRF：localhost/metadata域名被挡（不经DNS）', async () => {
+  for (const host of ['localhost', 'metadata.google.internal']) {
+    const m = mockRedirectOnce(['http://' + host + '/latest/meta-data'])
+    let resolvedCalled = false
+    net.setRedirectResolver(async () => { resolvedCalled = true; return { ok: true, ips: ['8.8.8.8'] } })
+    try {
+      const res = await net.proxyFetch('http://src.example.com/start', {}, 1000, 'http://proxy.example.invalid:8080')
+      assert.equal(res.status, 302, host + ' 应被挡')
+      assert.equal(m.calls.length, 1, host + ' 不应跟随')
+      assert.equal(resolvedCalled, false, host + ' 应在DNS前就被域名黑名单挡住')
+    } finally { m.restore(); net.setRedirectResolver(null) }
+  }
+})
+ta('SSRF：IPv6字面量回环/映射地址被挡', async () => {
+  const v6Loop = '[' + '::1' + ']'
+  const v6Mapped = '[' + '::ffff:' + '127' + '.0.0.1' + ']'
+  for (const target of ['http://' + v6Loop + '/x', 'http://' + v6Mapped + '/x']) {
+    const m = mockRedirectOnce([target])
+    net.setRedirectResolver(async () => ({ ok: true, ips: ['8.8.8.8'] }))
+    try {
+      const res = await net.proxyFetch('http://src.example.com/start', {}, 1000, 'http://proxy.example.invalid:8080')
+      assert.equal(res.status, 302, target + ' 应被挡')
+      assert.equal(m.calls.length, 1, target + ' 不应跟随')
+    } finally { m.restore(); net.setRedirectResolver(null) }
+  }
 })
 
 // 统一执行异步断言
