@@ -1242,23 +1242,6 @@ t('facets：siteKey 可用于站点筛选', () => {
   })
 
 console.log('\n隐私防护:')
-  t('hasInternalAddressInRules：规则文本含 192.168.x 示例地址命中（订阅）', () => {
-    const s = { _kind: 'rssSource', sourceUrl: '喜欢我就导入', ruleArticles: 'web书架::http://192.168.0.100:1122/bookshelf.html' }
-    assert.equal(privacy.hasInternalAddressInRules(s, 'rssSource'), true)
-  })
-  t('hasInternalAddressInRules：10./127./localhost 均命中', () => {
-    assert.equal(privacy.hasInternalAddressInRules({ ruleArticles: 'http://10.0.0.5/x' }, 'rssSource'), true)
-    assert.equal(privacy.hasInternalAddressInRules({ searchUrl: 'http://127.0.0.1:8080/api' }), true)
-    assert.equal(privacy.hasInternalAddressInRules({ ruleContent: 'goto localhost:3000' }), true)
-  })
-  t('hasInternalAddressInRules：公网地址不误伤', () => {
-    const s = { _kind: 'rssSource', sourceUrl: 'http://example.com', ruleArticles: '列表::http://www.example.com/list 图::https://cdn.example.com/a.jpg' }
-    assert.equal(privacy.hasInternalAddressInRules(s, 'rssSource'), false)
-  })
-  t('hasInternalAddressInRules：只扫规则字段，不扫 _meta/名称', () => {
-    const s = { bookSourceName: '书架 192.168.0.100', bookSourceUrl: 'https://a.com', ruleSearch: 'x', _meta: { note: '192.168.0.1' } }
-    assert.equal(privacy.hasInternalAddressInRules(s, 'bookSource'), false)
-  })
   t('sanitizeDetail：私网 IP 脱敏为占位符，公网 IP 保留', () => {
     const raw = 'failed to connect to www.qb5.la/128.14.135.182 (port 443) from /192.168.0.100 (port 46448) after 15000ms'
     const out = privacy.sanitizeDetail(raw)

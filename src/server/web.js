@@ -25,7 +25,6 @@ const classifier = require('../core/classifier')
 const governance = require('../core/governance')
 const poolAdmin = require('../core/pool-admin')
 const blacklist = require('../core/blacklist')
-const privacy = require('../core/privacy')
 const discovery = require('../core/discovery')
 const facets = require('../core/facets')
 const { withLock } = require('../core/lock')
@@ -159,10 +158,9 @@ async function approveCandidate(c) {
   // 与现有池去重后入池，继承分类/health
   const pool = store.loadPool('sources')
   const byUrl = new Map(pool.map((s, i) => [s.bookSourceUrl, i]))
-  let added = 0, updated = 0, blocked = 0, blockedInternal = 0
+  let added = 0, updated = 0, blocked = 0
   for (const it of items) {
     if (blacklist.isBlacklisted(it.bookSourceUrl)) { blocked++; continue } // 黑名单同样拦截候选审批路径
-    if (privacy.hasInternalAddressInRules(it, it && it._kind)) { blockedInternal++; continue } // 内网示例源同样拦截
     it._meta = it._meta || {}
     it._meta.origin = c.origin || 'discover'
     const idx = byUrl.get(it.bookSourceUrl)
@@ -178,7 +176,7 @@ async function approveCandidate(c) {
     }
   }
   store.savePool('sources', pool)
-  return { ok: true, added, updated, blocked, blockedInternal, healthNote, total: pool.length }
+  return { ok: true, added, updated, blocked, healthNote, total: pool.length }
 }
 
 // ---------- 路由 ----------
@@ -953,7 +951,7 @@ const routes = {
       const merged = mergeCollected(r.items)
       state.lastCollect = Date.now()
       store.saveState(state)
-      log.pushLog({ module: '采集', level: 'info', msg: `采集完成，新增书源 ${merged.addedSources}，更新 ${merged.updatedSources || 0}，订阅 ${merged.addedSubscriptions}，规则 ${merged.addedRules}，黑名单拦 ${merged.blockedByBlacklist || 0}，内网示例源拦 ${merged.blockedByInternalAddr || 0}` })
+      log.pushLog({ module: '采集', level: 'info', msg: `采集完成，新增书源 ${merged.addedSources}，更新 ${merged.updatedSources || 0}，订阅 ${merged.addedSubscriptions}，规则 ${merged.addedRules}` })
       return { ok: true, results: r.results, ...merged }
     })
   },
@@ -1222,14 +1220,11 @@ function mergeCollected(items) {
   const pool = store.loadPool('sources')
   let addedSources = 0, updatedSources = 0
   const subItems = [], ruleItems = [], sourceItems = []
-  let blockedByBlacklist = 0, blockedByInternalAddr = 0
+  let blockedByBlacklist = 0
   for (const it of items || []) {
     // 黑名单拦截：命中的候选直接丢弃，不进任何池
     const u = (it && (it.bookSourceUrl || it.sourceUrl)) || ''
     if (u && blacklist.isBlacklisted(u)) { blockedByBlacklist++; continue }
-    // 隐私拦截：规则文本里内嵌内网/回环地址（如局域网书架示例）的源直接丢弃，不进任何池。
-    // 合法书源面向公网订阅，规则里不会硬编码 192.168.x.x / localhost 这类地址。
-    if (privacy.hasInternalAddressInRules(it, it && it._kind)) { blockedByInternalAddr++; continue }
     if (it._kind === 'rssSource') { subItems.push(it); continue }
     if (it._kind === 'replaceRule') { ruleItems.push(it); continue }
     sourceItems.push(it)
@@ -1280,7 +1275,7 @@ function mergeCollected(items) {
     for (const r of ruleItems) { const k = r.name + '|' + r.pattern; if (!seen.has(k)) { cur.push(r); seen.add(k) } }
     store.savePool('rules', cur)
   }
-  return { addedSources, updatedSources, addedSubscriptions: subItems.length, addedRules: ruleItems.length, blockedByBlacklist, blockedByInternalAddr }
+  return { addedSources, updatedSources, addedSubscriptions: subItems.length, addedRules: ruleItems.length, blockedByBlacklist }
 }
 
 // ---------- 服务器 ----------
