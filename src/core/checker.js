@@ -12,6 +12,7 @@
  */
 
 const net = require('./net')
+const { sanitizeDetail } = require('./privacy')
 const rule = require('./ruleEngine')
 const sand = require('../sandbox/sand')
 const store = require('./store')
@@ -58,7 +59,7 @@ function applyHealth(source, result, cfg) {
       lastFailAt: result.checkedAt || Date.now(),
       failCount,
       retryAfterHours: backoffHours(failCount),
-      lastFailDetail: String(result.detail || '').slice(0, 200)
+      lastFailDetail: sanitizeDetail(result.detail || '').slice(0, 200)
     })
     pushLog({ module: '测活', level: 'warn', msg: (source.bookSourceName || '') + ` 瞬时失败，保留 ${cur.status}，${backoffHours(failCount)}h 后重试` })
     return false
@@ -70,7 +71,7 @@ function applyHealth(source, result, cfg) {
     status: result.status,
     checkedAt: result.checkedAt || Date.now(),
     latencyMs: result.latencyMs || 0,
-    detail: String(result.detail || '').slice(0, 300),
+    detail: sanitizeDetail(result.detail || '').slice(0, 300),
     revision: meta.sha256 || result.revision || cur.revision,
     evidence: result.evidence || null,
     failCount: 0,
@@ -270,7 +271,7 @@ async function checkOne(source, cfg, kwConfig) {
   const isText = mediaType === 'text'
 
   const pre = await precheck(source, cfg)
-  if (pre.skip) return Object.assign(base, { status: pre.status, detail: pre.detail, evidence: pre.evidence || null })
+  if (pre.skip) return Object.assign(base, { status: pre.status, detail: sanitizeDetail(pre.detail || ''), evidence: pre.evidence || null })
 
   // 关键词：优先站点专属，否则通用
   let keywords = []
@@ -314,12 +315,13 @@ async function checkOne(source, cfg, kwConfig) {
     }
   }
 
-  pushLog({ module: '测活', level: best.status === 'ok' ? 'info' : 'warn', msg: (source.bookSourceName || source.bookSourceUrl) + ' → ' + best.status + ' (' + best.detail + ')' })
+  const safeDetail = sanitizeDetail(best.detail)
+  pushLog({ module: '测活', level: best.status === 'ok' ? 'info' : 'warn', msg: (source.bookSourceName || source.bookSourceUrl) + ' → ' + best.status + ' (' + safeDetail + ')' })
   // 关键：透传 transient 标记，否则 applyHealth 的"瞬时失败不推翻已验证结论"保护永远走不到，
   // 一次网络抖动就会把已验证的 ok 打成 dead/blocked。
   return Object.assign(base, {
     status: best.status,
-    detail: best.detail,
+    detail: safeDetail,
     latencyMs: best.latencyMs || 0,
     evidence: best.evidence || null,
     transient: !!best.transient
@@ -348,7 +350,7 @@ async function checkAll(sources, cfg, kwConfig, onResult) {
     try {
       result = await checkOne(s, cfg, kwConfig)
     } catch (e) {
-      result = { id: s.bookSourceUrl, name: s.bookSourceName, status: 'uncheckable', detail: '测活异常: ' + String(e.message).slice(0, 80), checkedAt: Date.now(), revision: (s._meta || {}).sha256 || '' }
+      result = { id: s.bookSourceUrl, name: s.bookSourceName, status: 'uncheckable', detail: sanitizeDetail('测活异常: ' + String(e.message).slice(0, 80)), checkedAt: Date.now(), revision: (s._meta || {}).sha256 || '' }
     }
     results.push(result)
     store.appendHealthEvidence(result)

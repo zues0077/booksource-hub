@@ -24,6 +24,7 @@ const poolAdmin = require('../src/core/pool-admin')
 const log = require('../src/core/log')
 const blacklist = require('../src/core/blacklist')
 const facets = require('../src/core/facets')
+const privacy = require('../src/core/privacy')
 const { withLock } = require('../src/core/lock')
 
 let pass = 0, fail = 0
@@ -1239,6 +1240,39 @@ t('facets：siteKey 可用于站点筛选', () => {
     assert.equal(c.grade, 'adult')
     assert.equal(c.audience, 'adult')
   })
+
+console.log('\n隐私防护:')
+  t('hasInternalAddressInRules：规则文本含 192.168.x 示例地址命中（订阅）', () => {
+    const s = { _kind: 'rssSource', sourceUrl: '喜欢我就导入', ruleArticles: 'web书架::http://192.168.0.100:1122/bookshelf.html' }
+    assert.equal(privacy.hasInternalAddressInRules(s, 'rssSource'), true)
+  })
+  t('hasInternalAddressInRules：10./127./localhost 均命中', () => {
+    assert.equal(privacy.hasInternalAddressInRules({ ruleArticles: 'http://10.0.0.5/x' }, 'rssSource'), true)
+    assert.equal(privacy.hasInternalAddressInRules({ searchUrl: 'http://127.0.0.1:8080/api' }), true)
+    assert.equal(privacy.hasInternalAddressInRules({ ruleContent: 'goto localhost:3000' }), true)
+  })
+  t('hasInternalAddressInRules：公网地址不误伤', () => {
+    const s = { _kind: 'rssSource', sourceUrl: 'http://example.com', ruleArticles: '列表::http://www.example.com/list 图::https://cdn.example.com/a.jpg' }
+    assert.equal(privacy.hasInternalAddressInRules(s, 'rssSource'), false)
+  })
+  t('hasInternalAddressInRules：只扫规则字段，不扫 _meta/名称', () => {
+    const s = { bookSourceName: '书架 192.168.0.100', bookSourceUrl: 'https://a.com', ruleSearch: 'x', _meta: { note: '192.168.0.1' } }
+    assert.equal(privacy.hasInternalAddressInRules(s, 'bookSource'), false)
+  })
+  t('sanitizeDetail：私网 IP 脱敏为占位符，公网 IP 保留', () => {
+    const raw = 'failed to connect to www.qb5.la/128.14.135.182 (port 443) from /192.168.0.100 (port 46448) after 15000ms'
+    const out = privacy.sanitizeDetail(raw)
+    assert.ok(out.includes('<internal-ip>'), '私网源 IP 应被替换')
+    assert.ok(out.includes('128.14.135.182'), '公网目标 IP 应保留')
+    assert.ok(!out.includes('192.168.0.100'), '原文私网 IP 不应残留')
+  })
+  t('sanitizeDetail：127./10./172./169.254 均脱敏', () => {
+    assert.ok(!privacy.sanitizeDetail('from /127.0.0.1 port 1').includes('127.0.0.1'))
+    assert.ok(!privacy.sanitizeDetail('from /10.1.2.3 port 1').includes('10.1.2.3'))
+    assert.ok(!privacy.sanitizeDetail('from /172.16.0.1 port 1').includes('172.16.0.1'))
+    assert.ok(!privacy.sanitizeDetail('from /169.254.1.1 port 1').includes('169.254.1.1'))
+  })
+
   console.log(`\n结果: ${pass} 通过 / ${fail} 失败`)
   process.exit(fail ? 1 : 0)
 })()

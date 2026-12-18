@@ -13,6 +13,7 @@
 
 const crypto = require('node:crypto')
 const net = require('./net')
+const { sanitizeDetail } = require('./privacy')
 const rule = require('./ruleEngine')
 const { pushLog } = require('./log')
 
@@ -72,7 +73,7 @@ async function checkRssOne(rssSource, cfg) {
     res = await net.fetchWithTimeout(listUrl, { headers: { 'User-Agent': net.UA }, redirect: 'follow' }, Number(cfg.timeoutMs) || 15000)
   } catch (e) {
     const msg = String(e.message || '')
-    return Object.assign(base, { status: 'dead', transient: /timeout|abort|network|ECONN/i.test(msg), detail: '列表请求失败: ' + msg.slice(0, 80), latencyMs: Date.now() - t0 })
+    return Object.assign(base, { status: 'dead', transient: /timeout|abort|network|ECONN/i.test(msg), detail: sanitizeDetail('列表请求失败: ' + msg.slice(0, 80)), latencyMs: Date.now() - t0 })
   }
   const latencyMs = Date.now() - t0
   if (res.status === 403 || res.status === 429) return Object.assign(base, { status: 'blocked', detail: 'HTTP ' + res.status + '（反爬）', latencyMs })
