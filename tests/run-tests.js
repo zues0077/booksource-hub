@@ -410,6 +410,62 @@ ta('快扫：8s 硬截止超时放行（Promise.race 兜底）', async () => {
   const r = await checker.fastScan('fast-hang.example.com', 443, { bookSourceUrl: 'https://fast-hang.example.com' }, { fastScanTimeoutMs: 60, fastScanSocketMs: 30 }, deps)
   assert.equal(r, null, '硬截止超时必须放行，不能卡死')
 })
+
+// 测活提速：DoH 已删 / 关键词默认1 / 代理环境跳快扫（全 mock 不联网）
+ta('提速：precheck 不再调用 dohLookup', async () => {
+  const orig = net.dohLookup
+  let calls = 0
+  net.dohLookup = async () => { calls++; return { ok: true } }
+  try {
+    const src = { bookSourceUrl: 'https://nodoh.example.com', searchUrl: 'https://nodoh.example.com/s?q={{key}}' }
+    const pre = await checker.precheck(src, {})
+    assert.equal(pre.status, '', '预检应正常放行')
+    assert.equal(pre.doh, undefined, '返回值不应再带 doh 字段')
+    assert.equal(calls, 0, 'precheck 不应再调用 dohLookup')
+  } finally { net.dohLookup = orig }
+})
+ta('提速：checkKeywords 默认1只用第1个词，配2用2个', async () => {
+  const orig = { doh: net.dohLookup, resolve: net.resolveHostIps, rl: net.rateLimitAcquire, fetch: net.fetchWithTimeout, getProxy: net.getProxy }
+  net.dohLookup = async () => ({ ok: true })
+  net.resolveHostIps = async () => ({ ok: true, ips: ['8.8.8.8'] })
+  net.rateLimitAcquire = async () => {}
+  net.getProxy = () => ''
+  let fetchCalls = 0
+  // 两个关键词都返回 weak（非 ok），才会跑满 kwN 个词；ok 会提前 break
+  net.fetchWithTimeout = async () => { fetchCalls++; return { status: 200, ok: true } }
+  const src = () => ({ bookSourceUrl: 'https://kw.example.com', searchUrl: 'https://kw.example.com/s?q={{key}}', ruleSearch: { bookList: '$.data.books', name: '$.name', bookUrl: '$.url' }, _meta: { mediaType: 'text' } })
+  const kwConfig = { generic: ['词甲', '词乙'] }
+  try {
+    fetchCalls = 0
+    await checker.checkOne(src(), { fastScan: false }, kwConfig)
+    assert.equal(fetchCalls, 1, '默认 checkKeywords=1 应只搜第1个词')
+    fetchCalls = 0
+    await checker.checkOne(src(), { fastScan: false, checkKeywords: 2 }, kwConfig)
+    assert.equal(fetchCalls, 2, 'checkKeywords=2 应搜2个词')
+  } finally { net.dohLookup = orig.doh; net.resolveHostIps = orig.resolve; net.rateLimitAcquire = orig.rl; net.fetchWithTimeout = orig.fetch; net.getProxy = orig.getProxy }
+})
+ta('提速：有代理跳过快扫、无代理仍跑快扫', async () => {
+  const orig = { doh: net.dohLookup, resolve: net.resolveHostIps, rl: net.rateLimitAcquire, fetch: net.fetchWithTimeout, setProxy: net.setProxy, getProxy: net.getProxy }
+  net.dohLookup = async () => ({ ok: true })
+  net.resolveHostIps = async () => ({ ok: true, ips: ['8.8.8.8'] })
+  net.rateLimitAcquire = async () => {}
+  net.fetchWithTimeout = async () => { throw new Error('abort/timeout') }
+  const src = () => ({ bookSourceUrl: 'https://px.example.com', searchUrl: 'https://px.example.com/s?q={{key}}', _meta: { mediaType: 'text' } })
+  try {
+    // 用 _fastScanDeps 注入一个记录被调用的 connect（socket 通→放行，不干扰后续搜索）
+    let socketCalls = 0
+    const deps = { connect: async () => { socketCalls++; return { ok: true, reason: '' } } }
+    net.setProxy('') // 无代理
+    await checker.checkOne(src(), { _fastScanDeps: deps }, { generic: ['重生'] })
+    assert.equal(socketCalls, 1, '无代理应跑快扫（socket 探测1次）')
+    net.setProxy('http://proxy.example.invalid:8080') // 有代理
+    socketCalls = 0
+    await checker.checkOne(src(), { _fastScanDeps: deps }, { generic: ['重生'] })
+    assert.equal(socketCalls, 0, '有代理应跳过快扫（socket 探测0次）')
+  } finally {
+    net.setProxy(''); net.dohLookup = orig.doh; net.resolveHostIps = orig.resolve; net.rateLimitAcquire = orig.rl; net.fetchWithTimeout = orig.fetch
+  }
+})
 t('退避阶梯 1/6/24/72/168', () => {
   assert.deepEqual(checker.COOL_DOWN_HOURS, [1, 6, 24, 72, 168])
   assert.equal(checker.backoffHours(1), 1)

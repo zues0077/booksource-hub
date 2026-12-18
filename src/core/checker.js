@@ -328,10 +328,8 @@ async function precheck(source, cfg) {
   if (cfg.excludeSources && cfg.excludeSources.some(x => url.includes(x))) {
     return { status: 'unsupported', detail: '按配置排除', skip: true }
   }
-  // DoH 只作佐证：NXDOMAIN 不直接判死，交给搜索阶段用真实请求复核（searchJs 时记录到 evidence）
-  let doh = null
-  try { doh = await net.dohLookup(host, 6000) } catch (e) {}
-  return { status: '', host, doh, searchJs, interactionSignal, searchable }
+  // DoH 已移除：全项目无消费点，且实测该查询拖慢测活；NXDOMAIN 直接交给搜索阶段真实请求复核。
+  return { status: '', host, searchJs, interactionSignal, searchable }
 }
 
 /** 搜索测活主步骤；mediaType 非文本时放宽"书名含关键词"判据（漫画/有声站书名未必含小说关键词） */
@@ -507,9 +505,9 @@ async function checkOne(source, cfg, kwConfig) {
   const pre = await precheck(source, cfg)
   if (pre.skip) return Object.assign(base, { status: pre.status, detail: sanitizeDetail(pre.detail || ''), evidence: pre.evidence || null })
 
-  // 快扫阶段（默认开）：先做域名层 socket 可达探测（8s 硬截止），只硬判「域名不可达」；
-  // 可达或结果不明确一律放行进完整链路。fastScan=false 可关闭（不改对外参数契约，默认行为更省时间）。
-  if (cfg && cfg.fastScan !== false && pre.host && !pre.searchJs) {
+  // 快扫 socket 用 node:net 直连、不走代理：代理环境下必超时白等 2s 且 0 拦截，故跳过。
+  // 直连环境仍跑快扫（有用）；cfg.fastScan=false 保留手动关闭开关。
+  if (cfg && cfg.fastScan !== false && !net.getProxy() && pre.host && !pre.searchJs) {
     const siteUrl = String(source.bookSourceUrl || '')
     let port = 80
     try {
@@ -538,8 +536,10 @@ async function checkOne(source, cfg, kwConfig) {
   if (!keywords.length) keywords = ((kwConfig && kwConfig.generic) || []).slice()
   if (!keywords.length) keywords = ['重生']
 
+  // 关键词数量可配置、默认1（实测 1 个词最快，状态分布不变）；最多2，break 逻辑不变（第一个 ok 就停）
+  const kwN = Math.max(1, Math.min(2, Number(cfg && cfg.checkKeywords) || 1))
   let best = null
-  for (const kw of keywords.slice(0, 2)) {
+  for (const kw of keywords.slice(0, kwN)) {
     const r = await doSearch(source, kw, cfg, mediaType, ctx)
     if (!best || STATUS_RANK[r.status] > STATUS_RANK[best.status]) best = r
     if (r.status === 'ok') break
