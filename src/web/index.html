@@ -11,13 +11,17 @@
   <aside class="side">
     <div class="brand">书源中心<small>booksource-hub</small></div>
     <div class="nav-item active" data-view="overview">📊 总览</div>
+    <div class="nav-group-title">数据管理</div>
     <div class="nav-item" data-view="sources">📚 书源</div>
     <div class="nav-item" data-view="subscriptions">🔖 订阅源</div>
     <div class="nav-item" data-view="rules">🧹 规则</div>
+    <div class="nav-group-title">内容来源</div>
     <div class="nav-item" data-view="upstreams">🔌 上游</div>
     <div class="nav-item" data-view="discover">🔍 探寻</div>
+    <div class="nav-group-title">处理与交付</div>
     <div class="nav-item" data-view="governance">🛡️ 治理</div>
     <div class="nav-item" data-view="publish">🚀 发布</div>
+    <div class="nav-group-title">系统</div>
     <div class="nav-item" data-view="settings">⚙️ 设置</div>
     <div class="nav-item" data-view="logs">📝 日志</div>
     <div class="side-foot">
@@ -35,9 +39,8 @@
         <div class="page-head" style="margin-bottom:12px"><div><h3 style="margin:0">快捷操作</h3></div></div>
         <div class="toolbar">
           <button id="btnCollect">立即采集</button>
-          <button id="btnCheck" class="ghost">测活书源</button>
-          <button id="btnPublish" class="ghost">重新发布</button>
-          <button id="btnRefresh" class="ghost">刷新统计</button>
+          <button id="btnGotoSources" class="ghost">测活书源 →</button>
+          <button id="btnGotoPublish" class="ghost">去发布页 →</button>
         </div>
         <div class="sub" id="actionResult" style="color:var(--muted);margin-top:8px"></div>
       </div>
@@ -86,6 +89,7 @@
           <button id="srcViewTable" class="ghost active">表格</button>
           <button id="srcViewSite" class="ghost">按站点分组</button>
           <button id="srcCheck" class="ghost">测活当前页</button>
+          <span id="checkLimitSlot"></span>
           <button id="btnGenSubscribe" class="ghost">🔗 生成订阅链接</button>
           <span class="sub" id="srcCount"></span>
         </div>
@@ -102,7 +106,7 @@
 
     <!-- 订阅源 -->
     <section class="view" id="view-subscriptions">
-      <div class="page-head"><div><h1>订阅源</h1><div class="sub">RssSource 订阅</div></div></div>
+      <div class="page-head"><div><h1>订阅源</h1><div class="sub">RssSource 订阅 · 这里管的是订阅规则本身，给手机用的订阅链接在「发布」页</div></div></div>
       <div class="card">
         <div class="toolbar">
           <input type="search" id="subSearch" placeholder="搜索订阅名称或 URL…">

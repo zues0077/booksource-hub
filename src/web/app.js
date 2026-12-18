@@ -119,8 +119,6 @@
       }
     } catch (e) { $('ovUpstreamHealth').textContent = '上游健康加载失败' }
   }
-  $('btnRefresh').onclick = loadOverview
-
   async function runAction(btn, fn, label) {
     btn.disabled = true; const old = btn.textContent; btn.textContent = '处理中…'
     $('actionResult').textContent = label + ' 进行中…'
@@ -132,7 +130,10 @@
     btn.disabled = false; btn.textContent = old
   }
   $('btnCollect').onclick = e => runAction(e.target, () => api.collect({}), '采集')
-  // 批量测活数量：默认 200，用户可调；总览与书源页两处入口共用，并记住上次选择
+  // 总览不再重复做测活/发布：改成跳转到对应主页，功能在书源页/发布页完整保留
+  $('btnGotoSources').onclick = () => switchView('sources')
+  $('btnGotoPublish').onclick = () => switchView('publish')
+  // 批量测活数量：默认 200，用户可调；书源页测活使用并记住上次选择
   function getCheckLimit() {
     const el = $('checkLimitInput')
     const raw = el ? el.value : localStorage.getItem('bsh-check-limit')
@@ -140,16 +141,14 @@
     return Number.isFinite(v) && v > 0 ? Math.floor(v) : 200
   }
   (function initCheckLimit() {
-    const btn = $('btnCheck')
-    if (!btn || $('checkLimitInput')) return
+    const slot = $('checkLimitSlot')
+    if (!slot || $('checkLimitInput')) return
     const wrap = document.createElement('span')
     wrap.style.cssText = 'display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap'
     wrap.innerHTML = '测活数量 <input type="number" id="checkLimitInput" min="1" step="10" value="' + esc(String(getCheckLimit())) + '" style="width:86px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:7px;padding:6px 8px" title="一次测活的书源条数"> <span class="sub" style="font-size:12px">数量越大耗时越长、对被采站压力越大，建议从小量开始</span>'
-    btn.parentNode.insertBefore(wrap, btn)
+    slot.appendChild(wrap)
     $('checkLimitInput').addEventListener('change', () => localStorage.setItem('bsh-check-limit', String(getCheckLimit())))
   })()
-  $('btnCheck').onclick = e => runAction(e.target, () => api.check({ limit: getCheckLimit() }), '测活')
-  $('btnPublish').onclick = e => runAction(e.target, () => api.publish(), '发布')
 
   // 启动
   ping()
