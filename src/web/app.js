@@ -13,35 +13,63 @@
   const MEDIA = { text: '文本', audio: '有声', comic: '漫画', video: '视频', file: '文件' }
   const MEDIA_BADGE = { text: 'gray', audio: 'brand', comic: 'brand', video: 'brand', file: 'gray' }
   const AUD_LABEL = { adult: '成人', female: '女频', liubei: '刘备', general: '普通' }
+
+  // ---------- 可用性三档：纯前端函数（展示/筛选/统计共用唯一口径）----------
+  // 底层 11 种状态一个不改；这里只把它们翻译成用户能懂的「能不能用」三档。
+  // 红线：本函数只服务前端展示/筛选/统计，绝不接进发布过滤或 /publish/* 产物。
+  const OK_STATUSES = ['ok', 'weak']
+  const MAYBE_STATUSES = ['pending', 'needs_interaction', 'unsupported', 'js_error', 'uncheckable']
+  const BAD_STATUSES = ['blocked', 'dead', 'invalid']
+  const TIER_OF_STATUS = {}
+  for (const s of OK_STATUSES) TIER_OF_STATUS[s] = 'ok'
+  for (const s of MAYBE_STATUSES) TIER_OF_STATUS[s] = 'maybe'
+  for (const s of BAD_STATUSES) TIER_OF_STATUS[s] = 'bad'
+  // 单个底层状态 → 三档（ok / maybe / bad）。未知状态按「说不准」处理，宁可让人自己看也不误判成能用。
+  function availabilityTier(status) { return TIER_OF_STATUS[status] || 'maybe' }
+
+  // 细分状态仍需保留在详情/更多筛选里，故保留原始字典（措辞按大白话调整）。
+  // static_suspect 不是真状态（池里恒为 0），仅作证据标志，不再混进筛选下拉。
   const STATUS_MAP = {
-    ok: ['正常', 'ok'], weak: ['迟缓', 'warn'], blocked: ['受限', 'warn'],
-    pending: ['未测', 'gray'], dead: ['失效', 'fail'], invalid: ['无效', 'fail'],
-    uncheckable: ['待测不出', 'gray'], unsupported: ['不支持', 'gray'],
-    js_error: ['JS错误', 'fail'], needs_interaction: ['需交互', 'warn'], static_suspect: ['疑似静态', 'warn']
+    ok: ['正常', 'ok'], weak: ['能用(慢)', 'warn'], blocked: ['访问受阻', 'fail'],
+    pending: ['还没测', 'gray'], dead: ['站点失效', 'fail'], invalid: ['规则无效', 'fail'],
+    uncheckable: ['测不出来', 'gray'], unsupported: ['暂不支持', 'gray'],
+    js_error: ['JS规则报错', 'fail'], needs_interaction: ['需登录', 'warn'], static_suspect: ['疑似静态', 'gray']
   }
-  // 默认隐藏的失效态：与 checker.js 状态体系一致；新增状态时按需同步此处
-  const INVALID_STATUSES = ['invalid', 'dead', 'blocked', 'unsupported', 'needs_interaction']
-  // 第1层「可用性」主开关：四组耗散口径对齐发布逻辑（exportSources 只发 ok/weak、exportUnverified 发 needs_interaction/unsupported）
-  // 可用=ok+weak；待验证=需登录/引擎未支持/JS错；不可用=未通过测活；全部=不按状态过滤。
-  // pending/uncheckable/static_suspect 等未定论状态只在「全部」或第3层细分状态里出现。
+  // 三档：按钮文案 / 徽章配色 / 给小白的人话解释。
   const AVAIL_GROUPS = {
-    ok: { label: '可用', statuses: ['ok', 'weak'] },
-    unverified: { label: '待验证', statuses: ['needs_interaction', 'unsupported', 'js_error'] },
-    unusable: { label: '不可用', statuses: ['blocked', 'dead', 'invalid'] },
-    all: { label: '全部', statuses: null }
+    ok: { label: '能用', cls: 'ok', hint: '系统测过，确认能搜到东西或域名可达，可直接订阅' },
+    maybe: { label: '说不准', cls: 'warn', hint: '系统没给你确定结论：要么还没测，要么要你手机登录试，要么我们这边的工具测不了它；能不能用，得你自己点开看一眼' },
+    bad: { label: '用不了', cls: 'fail', hint: '明确测出来：站点失效 / 规则无效 / 访问受阻，别订阅' }
   }
-  // 当前勾选的可用性组对应的状态并集（all=全选三组=所有状态）
+  const AVAIL_KEYS = ['ok', 'maybe', 'bad']
+  // 当前勾选的三档对应的底层状态并集（全选=所有真实状态）
   function selectedStatuses() {
     const set = new Set()
     for (const g of src.avails) {
-      if (g === 'all') { for (const k of ['ok', 'unverified', 'unusable']) for (const st of AVAIL_GROUPS[k].statuses) set.add(st) }
-      else if (AVAIL_GROUPS[g] && AVAIL_GROUPS[g].statuses) for (const st of AVAIL_GROUPS[g].statuses) set.add(st)
+      if (g === 'all') { for (const k of AVAIL_KEYS) for (const st of STATUS_BY_TIER[k]) set.add(st) }
+      else if (AVAIL_GROUPS[g]) for (const st of STATUS_BY_TIER[g]) set.add(st)
     }
     return Array.from(set)
   }
+  const STATUS_BY_TIER = {
+    ok: OK_STATUSES, maybe: MAYBE_STATUSES, bad: BAD_STATUSES
+  }
+  // 三档徽章（表格/订阅/规则统一调用这一个）
+  function availabilityBadge(status) {
+    const tier = availabilityTier(status)
+    const g = AVAIL_GROUPS[tier]
+    const raw = STATUS_MAP[status] ? STATUS_MAP[status][0] : (status || '未知')
+    const title = `${g.label}：${AVAIL_GROUPS[tier].hint}（系统原始结论：${raw}）`
+    return `<span class="badge avail-${g.cls}" title="${esc(title)}">${esc(g.label)}</span>`
+  }
+  // 细分状态徽章（详情抽屉用）：三档外壳 + 原始结论，满足"想深究的人有处可查"
   function statusBadge(st) {
-    const [label, cls] = STATUS_MAP[st] || [st || '未知', 'gray']
-    return `<span class="badge ${cls}">${esc(label)}</span>`
+    const tier = availabilityTier(st)
+    const g = AVAIL_GROUPS[tier]
+    const raw = STATUS_MAP[st] ? STATUS_MAP[st][0] : (st || '未知')
+    const title = AVAIL_GROUPS[tier].hint
+    return `<span class="badge avail-${g.cls}" title="${esc(title)}">${esc(g.label)}</span>` +
+      `<span class="badge subtle" title="系统原始结论">${esc(raw)}</span>`
   }
 
   // ---------- 主题 ----------
@@ -58,7 +86,16 @@
 
   // ---------- 导航（hash 路由） ----------
   const VIEWS = ['overview', 'sources', 'subscriptions', 'rules', 'upstreams', 'discover', 'governance', 'publish', 'settings', 'logs']
+  // 旧入口 hash 兼容：改版前的收藏/外链按此映射落到新分组入口，不失效（/publish/* 公开产物完全不受影响）
+  const LEGACY_HASH = {
+    subscriptions: 'subscriptions', rules: 'rules',
+    upstreams: 'upstreams', discover: 'discover',
+    governance: 'governance', publish: 'publish', overview: 'overview',
+    // 架构方案里的新叫法 → 实际保留的视图 id
+    home: 'overview', subscribe: 'publish', subscriptions: 'subscriptions', 'my-sub': 'publish', 'find-sources': 'discover', cleanup: 'governance'
+  }
   function switchView(v) {
+    v = LEGACY_HASH[v] || v
     if (!VIEWS.includes(v)) v = 'overview'
     document.querySelectorAll('.nav-item').forEach(n => n.classList.toggle('active', n.dataset.view === v))
     document.querySelectorAll('.view').forEach(s => s.classList.toggle('active', s.id === 'view-' + v))
@@ -170,22 +207,24 @@
     box.scrollTop = box.scrollHeight
   }
 
-  // 书源筛选：avails=第1层可用性多选组（默认只选 ok=只显可用）/ status=第3层细分状态
-  const src = { srcOffset: 0, q: '', avails: ['ok'], status: '', contentKind: '', category: '', genre: '', surface: '', site: '', viewMode: 'table' }
-  // 主开关转 excludeStatus：后端 /api/pool 的 status 只认单值，故用排除法实现「多组状态并集」。
+  // 书源筛选：avails=三档可用性多选（默认只选 ok=只显能用）/ status=细分状态（更多筛选里，显式选则覆盖三档）
+  const src = { srcOffset: 0, q: '', avails: ['ok'], status: '', contentKind: '', adultOnly: '', genre: '', surface: '', site: '', viewMode: 'table' }
+  // 三档主开关转 excludeStatus：后端 /api/pool 的 status 只认单值，故用排除法实现「多档状态并集」。
+  // 展示与筛选同源：档位来自 availabilityTier，这里就用三档映射的反向做排除，绝不另立口径。
   // 细分状态 src.status 若显式选了，则以它为准（覆盖主开关），不再叠加排除。
   function statusExclude() {
     if (src.status) return ''
     const allow = selectedStatuses()
-    if (!allow.length) return '' // 未勾任何组：不过滤（显示全部，避免空白）
-    const allStates = Object.keys(STATUS_MAP)
+    if (!allow.length) return '' // 未勾任何档：不过滤（显示全部，避免空白）
+    // 后端把「无 health 记录」当成 pending；真实状态全集必须含 pending，才能让「说不准」筛出没测过的源
+    const allStates = Object.keys(STATUS_MAP).filter(k => k !== 'static_suspect').concat('pending')
     const ex = allStates.filter(st => !allow.includes(st))
     return ex.length === allStates.length ? '' : ex.join(',') // 全选时无需排除
   }
   function filterParams() {
     const p = []
     if (src.contentKind) p.push('contentKind=' + encodeURIComponent(src.contentKind))
-    if (src.category) p.push('category=' + encodeURIComponent(src.category))
+    if (src.adultOnly) p.push('category=adult') // 成人独立开关：统一走后端 category=adult（facets.grade 唯一入口）
     if (src.genre) p.push('genre=' + encodeURIComponent(src.genre))
     if (src.surface) p.push('surface=' + encodeURIComponent(src.surface))
     if (src.site) p.push('site=' + encodeURIComponent(src.site))
@@ -198,7 +237,7 @@
     const params = { kind: 'sources', limit: srcState.limit, offset: src.srcOffset }
     if (src.q) params.q = src.q
     if (src.contentKind) params.contentKind = src.contentKind
-    if (src.category) params.category = src.category
+    if (src.adultOnly) params.category = 'adult'
     if (src.genre) params.genre = src.genre
     if (src.surface) params.surface = src.surface
     if (src.site) params.site = src.site
@@ -224,23 +263,23 @@
       const media = facets.contentKind || mt.mediaType || 'text'
       const adult = mt.grade === 'adult' || facets.grade === 'adult'
       const female = mt.female === true || facets.female === true
-      const catBadges = (adult ? '<span class="badge brand">成人</span> ' : '') + (female ? '<span class="badge" style="background:#d6a">女频</span> ' : '')
+      const catBadges = adult ? '<span class="badge brand">成人</span> ' : ''
       const genreBadges = (facets.genre || mt.genre || []).map(g => `<span class="badge gray">${esc(g)}</span>`).join('')
       const tags = (mt.tags || []).map(t => `<span class="badge gray">${esc(t)}</span>`).join('')
       const st = (mt.health || (s._meta && s._meta.health) || {}).status || 'pending'
       const lat = ((s._meta && s._meta.health) || {}).latencyMs || 0
-      const manual = mt.manual ? '<span class="badge" style="background:#6a5">已改</span>' : ''
-      const appFam = facets.appFamily || ''
-      const appBadge = appFam && appFam !== 'legado' ? `<span class="badge brand">${esc(FC_APP[appFam] || appFam)}</span> ` : ''
+      const manual = mt.manual ? '<span class="badge subtle" title="人工改过分类">已改</span>' : ''
+      // 前台只留「内容形态 + 成人标记」；题材/标签/APP家族等技术维度收进详情抽屉，数据一个不删
+      const detailTags = [genreBadges, tags].filter(Boolean).join('') || '<span class="sub">-</span>'
       return `<tr><td><div class="name">${esc(s.bookSourceName || '')}</div><div class="url">${esc(s.bookSourceUrl || '')}</div></td>
-        <td>${appBadge}<span class="badge ${MEDIA_BADGE[media] || 'gray'}">${esc(FC_KIND[media] || MEDIA[media] || media)}</span> ${catBadges}${genreBadges}${manual}</td>
-        <td>${tags || '<span class="sub">-</span>'}</td>
-        <td>${statusBadge(st)}</td><td class="sub">${lat ? lat + 'ms' : '-'}</td><td class="sub">${esc((s._meta && s._meta.source) || '')}</td>
+        <td><span class="badge ${MEDIA_BADGE[media] || 'gray'}">${esc(FC_KIND[media] || MEDIA[media] || media)}</span> ${catBadges}${manual}</td>
+        <td>${detailTags}</td>
+        <td>${availabilityBadge(st)}</td><td class="sub">${lat ? lat + 'ms' : '-'}</td><td class="sub">${esc((s._meta && s._meta.source) || '')}</td>
         <td><button class="ghost" data-src-cat="${esc(s.bookSourceUrl || '')}">改分类</button> ${govButtons('sources', s.bookSourceUrl || '', !!(s.enabled === false || (s._meta && s._meta.manual && s._meta.manual.disabled)))}</td></tr>`
     }).join('')
     // 组合筛选无结果时给明确提示，避免误以为筛选坏了
     const isAllView = src.avails.includes('all') || src.avails.length === 3
-    const emptyHint = (src.contentKind || src.category || src.genre || src.surface || src.site || src.status || src.q || !isAllView)
+    const emptyHint = (src.contentKind || src.adultOnly || src.genre || src.surface || src.site || src.status || src.q || !isAllView)
       ? '当前筛选组合无结果。可把「可用性」多选到全部，或放宽类型/站点等条件。'
       : '暂无数据（可先在总览点「立即采集」）。'
     $('srcBody').innerHTML = rows || `<tr><td colspan="7" class="empty">${esc(emptyHint)}</td></tr>`
@@ -292,32 +331,23 @@
         surfSel.value = src.surface
       }
     }
-    // 内容分类：全部 / 成人 / 女频 / 普通（按实际计数动态生成）
-    const catSel = $('fcCategory')
-    if (catSel && st.ok) {
-      const bc = st.byCategory || {}
-      const opts = [['', '内容分类']]
-      if (bc.adult > 0) opts.push(['adult', `成人 (${bc.adult})`])
-      if (bc.female > 0) opts.push(['female', `女频 (${bc.female})`])
-      if (bc.normal > 0) opts.push(['normal', `普通 (${bc.normal})`])
-      catSel.innerHTML = opts.map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('')
-      catSel.value = src.category
-    }
-    // 题材标签：由 stats.byGenre 全量键生成（将来新增题材自动出现），保留计数显示
+    // 成人改为独立开关（fcAdult），不再用旧的「内容分类」下拉；口径统一走 category=adult（facets.grade）
+    // 题材下拉：由 stats.byGenre 全量键生成（将来新增题材自动出现），保留计数显示
     const genreSel = $('fcGenre')
     if (genreSel && st.ok) {
       const bg = st.byGenre || {}
-      const opts = [['', '全部题材'], ...Object.keys(bg).filter(g => bg[g] > 0).sort((a, b) => bg[b] - bg[a]).map(g => [g, `${g} (${bg[g]})`])]
+      const opts = [['', '题材偏好（全部）'], ...Object.keys(bg).filter(g => bg[g] > 0).sort((a, b) => bg[b] - bg[a]).map(g => [g, `${g} (${bg[g]})`])]
       genreSel.innerHTML = opts.map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('')
       genreSel.value = src.genre && bg[src.genre] > 0 ? src.genre : '' // 题材已下线时回落全部，避免选中不存在的项
       if (src.genre && bg[src.genre] <= 0) src.genre = ''
     }
-    // 状态筛选：由 STATUS_MAP 生成，覆盖后端全部真实状态；有计数的显示计数
+    // 细分状态筛选：由 STATUS_MAP 生成，跳过假状态 static_suspect；有计数的显示计数
     const statusSel = $('srcStatus')
     if (statusSel) {
       const bs = (st.ok && st.byStatus) || {}
       const opts = [['', '全部状态']]
       for (const [k, v] of Object.entries(STATUS_MAP)) {
+        if (k === 'static_suspect') continue
         opts.push([k, bs[k] > 0 ? `${v[0]} (${bs[k]})` : v[0]])
       }
       statusSel.innerHTML = opts.map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('')
@@ -348,37 +378,46 @@
     if (src.viewMode === 'site') loadFacets(); else loadSources()
   }
   if ($('fcKind')) $('fcKind').onchange = e => { src.contentKind = e.target.value; applyFilter() }
-  if ($('fcCategory')) $('fcCategory').onchange = e => { src.category = e.target.value; applyFilter() }
+  if ($('fcAdult')) $('fcAdult').onchange = e => { src.adultOnly = e.target.checked ? 'adult' : ''; applyFilter() }
   if ($('fcGenre')) $('fcGenre').onchange = e => { src.genre = e.target.value; applyFilter() }
   if ($('fcSurface')) $('fcSurface').onchange = e => { src.surface = e.target.value; applyFilter() }
   if ($('fcSite')) $('fcSite').oninput = e => { src.site = e.target.value.trim(); applyFilter() }
   if ($('fcApply')) $('fcApply').onclick = applyFilter
-  // 第1层：可用性主开关（多选，勾选组取并集；同时管列表与订阅）
+  // 可用性三档主开关（多选，勾选档取并集；同时管列表与订阅）
+  const AVAIL_HINTS = {
+    ok: AVAIL_GROUPS.ok.hint,
+    maybe: AVAIL_GROUPS.maybe.hint,
+    bad: AVAIL_GROUPS.bad.hint,
+    all: '全部档位：能用 / 说不准 / 用不了 都显示。'
+  }
   function syncAvailButtons() {
-    const three = ['ok', 'unverified', 'unusable']
-    const allOn = src.avails.includes('all') || three.every(g => src.avails.includes(g))
+    const allOn = src.avails.includes('all') || AVAIL_KEYS.every(g => src.avails.includes(g))
     document.querySelectorAll('#availSwitch [data-avail]').forEach(b => {
       const g = b.dataset.avail
       b.classList.toggle('active', g === 'all' ? allOn : (src.avails.includes(g) || (allOn && g !== 'all')))
     })
+    // 人话解释跟着当前勾选走，帮小白理解三档
+    const hint = $('availHint')
+    if (hint) {
+      const keys = allOn ? ['all'] : src.avails.slice()
+      hint.textContent = keys.map(k => AVAIL_HINTS[k] || '').filter(Boolean).join(' ')
+    }
   }
   document.querySelectorAll('#availSwitch [data-avail]').forEach(btn => {
     btn.onclick = () => {
       const g = btn.dataset.avail
       if (g === 'all') {
-        // 点「全部」：未全选则全选三组，已全选则回到只选「可用」
-        const three = ['ok', 'unverified', 'unusable']
-        const allOn = src.avails.includes('all') || three.every(x => src.avails.includes(x))
+        // 点「全部」：未全选则全选三档，已全选则回到只选「能用」
+        const allOn = src.avails.includes('all') || AVAIL_KEYS.every(x => src.avails.includes(x))
         src.avails = allOn ? ['ok'] : ['all']
       } else {
-        // 具体组：从 all 展开后 toggle 自身
-        const three = ['ok', 'unverified', 'unusable']
-        let cur = src.avails.includes('all') ? three.slice() : src.avails.slice()
+        // 具体档：从 all 展开后 toggle 自身
+        let cur = src.avails.includes('all') ? AVAIL_KEYS.slice() : src.avails.slice()
         const i = cur.indexOf(g)
         if (i >= 0) cur.splice(i, 1); else cur.push(g)
         src.avails = cur
       }
-      src.status = '' // 切可用性时清掉第3层细分状态，避免口径打架
+      src.status = '' // 切可用性时清掉细分状态，避免口径打架
       const ss = $('srcStatus'); if (ss) ss.value = ''
       syncAvailButtons()
       applyFilter()
@@ -588,11 +627,12 @@
   }
 
   // ===== 治理工作台 =====
-  // 治理状态标签统一由 STATUS_MAP 派生，避免两处字典漂移（旧版含幽灵状态 cooldown）
+  // 治理细分状态标签：文案保留细分（运营要区分待审核/测活失败），但配色统一走 availabilityTier 三档
   const STATUS_LABEL = Object.fromEntries(Object.entries(STATUS_MAP).map(([k, v]) => [k, v[0]]))
+  const TIER_PILL_CLS = { ok: 'ok', maybe: 'warn', bad: 'fail' } // 三档 → gov-pill 配色（绿/黄/红）
   function statusPill(st) {
     st = st || 'pending'
-    const cls = (STATUS_MAP[st] && STATUS_MAP[st][1]) || 'gray'
+    const cls = TIER_PILL_CLS[availabilityTier(st)]
     return `<span class="gov-pill ${cls}">${esc(STATUS_LABEL[st] || st)}</span>`
   }
   function govConfirm(msg, onYes) {
@@ -682,21 +722,39 @@
     const e = item._effective || {}
     const name = item.bookSourceName || item.sourceName || item.name || item.pattern || '(未命名)'
     const url = item.bookSourceUrl || item.sourceUrl || item.pattern || ''
-    const st = (item._meta && item._meta.health && item._meta.health.status) || (item._meta && item._meta.rssHealth && item._meta.rssHealth.status) || 'pending'
+    const st = (item._meta && item._meta.health && item._meta.health.status) || (item._meta && item._meta.rssHealth && item._meta.rssHealth.status) || (item._meta && item._meta.ruleHealth && item._meta.ruleHealth.status) || 'pending'
     const id = url
+    const f = (item._effective && item._effective.facets) || (item._meta && item._meta.facets) || {}
+    const tier = availabilityTier(st)
+    const tierHint = AVAIL_GROUPS[tier].hint
+    const rawLabel = STATUS_MAP[st] ? STATUS_MAP[st][0] : (st || '未知')
+    // 技术维度：从筛选栏收进来，数据原样展示，普通用户不必在筛选里看到
+    const techTags = kind === 'sources' ? `
+      <div class="drawer-section tech-tags"><h4>技术标签 <span class="sub" style="font-weight:normal;font-size:11px">（普通用户可忽略）</span></h4>
+        <div class="tech-grid">
+          <div><span>接入家族</span><b>${esc(f.appFamily || '自动')}</b></div>
+          <div><span>页面形态</span><b>${esc((f.surface || []).join('、') || '-')}</b></div>
+          <div><span>访问方式</span><b>${esc((f.access || []).join('、') || '-')}</b></div>
+          <div><span>用途</span><b>${esc((f.purpose || []).join('、') || '-')}</b></div>
+          <div><span>受众</span><b>${esc(f.audience || e.audience || '-')}</b></div>
+          <div><span>原始格式</span><b>${esc(f.rawFormat || '-')}</b></div>
+        </div>
+        <div class="sub" style="margin-top:8px">系统原始结论：<b>${esc(rawLabel)}</b>（${esc(st)}）· 测活时间 ${((item._meta && item._meta.health && item._meta.health.checkedAt) || 0) ? new Date(item._meta.health.checkedAt).toLocaleString() : '未测'}</div>
+      </div>` : ''
     $('detailBody').innerHTML = `
       <div class="drawer-head"><div><h3 style="margin:0">${esc(name)}</h3><div class="gov-row-sub">${esc(url)}</div></div><button class="ghost" id="dtClose">关闭</button></div>
-      <div class="drawer-section"><h4>当前状态</h4>
-        <div>${statusPill(st)}
+      <div class="drawer-section"><h4>能不能用</h4>
+        <div class="tier-line">${availabilityBadge(st)}
           ${e.approved ? '<span class="gov-pill ok">已放行</span>' : ''}
           ${e.disabled ? '<span class="gov-pill gray">已停用</span>' : ''}
           ${e.blacklisted ? '<span class="gov-pill fail">已拉黑</span>' : ''}
           ${e.resolved ? '<span class="gov-pill gray">去重已裁决</span>' : ''}
           ${e.manual ? '<span class="gov-pill brand">人工分类</span>' : ''}
         </div>
-        ${e.markedAt ? `<div class="sub" style="margin-top:6px">最近人工改动：${new Date(e.markedAt).toLocaleString()}</div>` : ''}
+        <div class="sub" style="margin-top:6px">${esc(tierHint)}</div>
         <div class="sub" style="margin-top:4px">分类：${esc(e.mediaType || 'text')} / ${esc(e.audience || 'general')}${e.tags && e.tags.length ? ' · ' + esc(e.tags.join(',')) : ''}</div>
       </div>
+      ${techTags}
       ${kind === 'sources' ? `<div class="drawer-section"><h4>人工分类</h4>
         <div class="field"><label>内容形态</label><select id="dtMedia">${['text','audio','comic','video','file'].map(v => `<option value="${v}" ${((e.facets && e.facets.contentKind) || e.mediaType || 'text') === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
         <div class="field"><label>内容分类</label><select id="dtCat">${[['normal','普通'],['adult','成人'],['female','女频']].map(([k,l]) => `<option value="${k}" ${((e.grade === 'adult' || (e.facets && e.facets.grade === 'adult')) ? 'adult' : (e.female || (e.facets && e.facets.female)) ? 'female' : 'normal') === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
@@ -776,7 +834,7 @@
         const b = $('dtCatResult'); b.textContent = r.ok ? '已恢复自动分类' : ('失败：' + r.error); if (r.ok) refresh()
       }
       $('dtSuggest').onclick = async () => {
-        const r = await api.classifySuggest({ id })
+        const r = await api.suggestCategory(id) // 传字符串 id（bookSourceUrl），bridge 会包 body:{id}；旧 api.classifySuggest({id}) 方法不存在且参数形状错误
         const b = $('dtCatResult')
         if (!r.ok) { b.textContent = '建议失败：' + r.error; return }
         const s = r.suggestion || {}
@@ -915,7 +973,20 @@
     toast('批量审核完成'); loadWorkQueue(); loadGovOverview()
   }
 
-  // ===== 发布 =====
+  // ===== 我的订阅（发布页）：只换展示，URL 和产物内容一律不改 =====
+  // 主推订阅链接 = 发布产物 sources.json（默认只 ok/weak）。优先用发布 API 返回的真实 URL，
+  // 未发布时用 location.origin 兜底拼同一条固定路径，保证手机拿到的路径/文件名一字不差。
+  let heroSubUrl = window.location.origin + '/publish/sources.json'
+  function renderHeroSubUrl() {
+    if ($('heroSubUrl')) $('heroSubUrl').textContent = heroSubUrl
+  }
+  renderHeroSubUrl()
+  if ($('heroCopy')) $('heroCopy').onclick = async () => {
+    try { await navigator.clipboard.writeText(heroSubUrl); toast('订阅链接已复制') }
+    catch (_) { toast('复制失败，请手动复制：' + heroSubUrl) }
+  }
+  if ($('heroQr')) $('heroQr').onclick = () => showQr(heroSubUrl, '确认能用书源')
+
   $('pubBtn').onclick = async e => {
     e.target.disabled = true
     const r = await api.publish()
@@ -924,6 +995,8 @@
       const urls = r.urls || {}
       const sub = r.subscribe || {}
       const line = (k, v) => `<div class="sub-row"><b>${esc((sub[k] && sub[k].label) || k)}</b>: <code>${esc(v)}</code> <button class="ghost qr-btn" data-qrurl="${esc(v)}" data-qrlabel="${esc((sub[k] && sub[k].label) || k)}" title="显示二维码">二维码</button></div>`
+      // 把发布 API 返回的真实「全部书源」URL 同步到主推区（sources.json = 默认 ok/weak 的确认能用订阅）
+      if (urls['sources.json']) { heroSubUrl = urls['sources.json']; renderHeroSubUrl() }
       $('pubResult').innerHTML = `<div>发布成功：${esc((r.manifest && r.manifest.release_id) || '')}　书源 ${(r.manifest && r.manifest.files && r.manifest.files['sources.json'] && r.manifest.files['sources.json'].count) || 0} 条</div>
         <div style="margin-top:10px">${Object.entries(urls).filter(([k]) => k !== 'manifest').map(([k, v]) => line(k, v)).join('')}</div>
         <div class="sub" style="margin-top:10px">手机 Legado APP 网络导入/规则订阅这些 URL 即可。按类型订阅请选对应分类 URL（如漫画/有声/成人），不想订某类就不订。分类在书源页「改分类」里可随时调。点每行「二维码」按钮可弹出大图供手机扫码。</div>`
@@ -990,15 +1063,18 @@
   $('qrOverlay').onclick = e => { if (e.target === $('qrOverlay')) closeQr() }
 
   // ===== 生成订阅链接：把书源页当前筛选条件拼成 /publish/filter.json 订阅 =====
-  // 拒绝订阅：细分状态选了不可用态，或勾选集合含「不可用」组（含「全部」=含不可用组）。
+  // 红线：订阅 URL 与产物内容一个字节不改。前端白名单沿用发布侧现状（ok/weak + 三种待验证态），
+  // 新归入「说不准」的 pending/uncheckable 只为展示/排查用，绝不进订阅链接。
+  const SUBSCRIBABLE_FRONT = ['ok', 'weak', 'needs_interaction', 'unsupported', 'js_error']
+  // 拒绝订阅：细分状态属「用不了」档，或勾选集合含「用不了」档
   function subScopeAllowed() {
-    if (src.status && ['blocked', 'dead', 'invalid'].includes(src.status)) return false
-    return !selectedStatuses().some(st => ['blocked', 'dead', 'invalid'].includes(st))
+    if (src.status && availabilityTier(src.status) === 'bad') return false
+    return !selectedStatuses().some(st => availabilityTier(st) === 'bad')
   }
   function buildSubscribeUrl() {
     const p = new URLSearchParams()
     if (src.contentKind) p.set('contentKind', src.contentKind)
-    if (src.category) p.set('category', src.category)
+    if (src.adultOnly) p.set('category', 'adult')
     if (src.genre) p.set('genre', src.genre)
     if (src.surface) p.set('surface', src.surface)
     if (src.site) p.set('site', src.site)
@@ -1006,7 +1082,7 @@
     // status 用白名单并集（可用+待验证），走订阅参数而非 excludeStatus；细分状态优先
     if (src.status) p.set('status', src.status)
     else {
-      const allow = selectedStatuses().filter(st => !['blocked', 'dead', 'invalid'].includes(st))
+      const allow = selectedStatuses().filter(st => SUBSCRIBABLE_FRONT.includes(st))
       if (allow.length) p.set('status', allow.join(','))
     }
     p.set('scope', 'published') // scope 参数后端已忽略(按池当前状态现算)；真正决定能订哪些的是 status 白名单
