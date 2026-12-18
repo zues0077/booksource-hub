@@ -11,6 +11,7 @@ const collector = require('../src/core/collector')
 const rssChecker = require('../src/core/rssChecker')
 const ruleChecker = require('../src/core/ruleChecker')
 const schedulerLib = require('../src/core/scheduler')
+const checkPlan = require('../src/core/checkPlan')
 const publisher = require('../src/core/publisher')
 const net = require('../src/core/net')
 const category = require('../src/core/category')
@@ -303,6 +304,74 @@ t('调度器 reconfigure 存在且可热重建', () => {
   assert.ok(sch.state.collect)
   sch.reconfigure({ collect: async () => { ran++ } }, { collect: 48 })
   sch.stop()
+})
+t('scheduler 注册 autoCheck 任务状态', () => {
+  const sch = schedulerLib.createScheduler({}, {})
+  assert.ok(sch.state.autoCheck, 'autoCheck 应有独立调度状态')
+  assert.ok((function () {
+    sch.start({ autoCheck: async () => {} }, { autoCheck: 8 })
+    sch.stop()
+    return true
+  })(), 'autoCheck 应可被调度与停止')
+})
+
+console.log('checkPlan:')
+function mkSource(id, status, checkedAt, extra) {
+  return { bookSourceUrl: id, _meta: { health: Object.assign({ status, checkedAt: checkedAt || 0 }, extra || {}) } }
+}
+t('dueKind：pending 立即到期，未过期 ok 不测', () => {
+  const now = 1700000000000
+  assert.equal(checkPlan.dueKind(mkSource('a', 'pending', 0), {}, now), 'pending')
+  assert.equal(checkPlan.dueKind(mkSource('b', 'ok', now - 2 * 86400000), {}, now), null, '2天前的 ok 未到 7 天')
+  assert.equal(checkPlan.dueKind(mkSource('c', 'ok', now - 8 * 86400000), {}, now), 'expiredOk', '8天前的 ok 已过期')
+  assert.equal(checkPlan.dueKind(mkSource('d', 'weak', now - 4 * 86400000), {}, now), 'expiredWeak', 'weak 3 天过期')
+})
+t('dueKind：退避未到期跳过，到期复查', () => {
+  const now = 1700000000000
+  const notDue = mkSource('a', 'weak', now - 10 * 86400000, { failCount: 1, lastFailAt: now - 3600000, retryAfterHours: 6 })
+  assert.equal(checkPlan.dueKind(notDue, {}, now), null, '退避 6h 未到，跳过')
+  const due = mkSource('b', 'weak', now - 10 * 86400000, { failCount: 1, lastFailAt: now - 7 * 3600000, retryAfterHours: 6 })
+  assert.equal(checkPlan.dueKind(due, {}, now), 'retry', '退避已到，复查')
+})
+t('dueKind：引擎测不了的状态不参与轮测', () => {
+  const now = 1700000000000
+  for (const st of ['needs_interaction', 'unsupported', 'js_error', 'uncheckable', 'blocked']) {
+    assert.equal(checkPlan.dueKind(mkSource('x', st, 0), {}, now), null, st + ' 应跳过')
+  }
+})
+t('dueKind：领取冷却 nextCheckAt 未到不重复领', () => {
+  const now = 1700000000000
+  const claimed = mkSource('a', 'pending', 0, { nextCheckAt: now + 3600000 })
+  assert.equal(checkPlan.dueKind(claimed, {}, now), null)
+  const expired = mkSource('b', 'pending', 0, { nextCheckAt: now - 1 })
+  assert.equal(checkPlan.dueKind(expired, {}, now), 'pending')
+})
+t('selectCheckTargets：批次上限 + 配额 + 不超量', () => {
+  const now = 1700000000000
+  const pool = []
+  for (let i = 0; i < 100; i++) pool.push(mkSource('p' + i, 'pending', 0))
+  for (let i = 0; i < 50; i++) pool.push(mkSource('o' + i, 'ok', now - 8 * 86400000))
+  const cfg = { batchSize: 30, pendingSteadyThreshold: 50 } // pending 100 > 50 → 清理期
+  const picked = checkPlan.selectCheckTargets(pool, cfg, now)
+  assert.equal(picked.length, 30, '恰好取满一批')
+  assert.equal(new Set(picked.map(s => s.bookSourceUrl)).size, 30, '不重复')
+  const pend = picked.filter(s => s._meta.health.status === 'pending').length
+  assert.ok(pend >= 20, '清理期 pending 应占约 70%')
+})
+t('selectCheckTargets：稳态切换复检优先', () => {
+  const now = 1700000000000
+  const pool = []
+  for (let i = 0; i < 5; i++) pool.push(mkSource('p' + i, 'pending', 0))
+  for (let i = 0; i < 100; i++) pool.push(mkSource('o' + i, 'ok', now - 8 * 86400000))
+  const picked = checkPlan.selectCheckTargets(pool, { batchSize: 20, pendingSteadyThreshold: 200 }, now)
+  const expired = picked.filter(s => s._meta.health.status === 'ok').length
+  assert.ok(expired >= 12, '稳态期复检应占约 60%')
+})
+t('markClaimed：领取后写 nextCheckAt 且计数正确', () => {
+  const now = 1700000000000
+  const items = [mkSource('a', 'pending', 0), mkSource('b', 'pending', 0)]
+  assert.equal(checkPlan.markClaimed(items, now), 2)
+  assert.ok(items.every(s => s._meta.health.nextCheckAt === now + 24 * 3600000))
 })
 
 console.log('publisher:')

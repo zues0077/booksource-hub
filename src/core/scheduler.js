@@ -17,7 +17,7 @@ function createScheduler(store, cfg, opts) {
   const timers = new Map()
   const tasks = {}
   const intervals = {}
-  const OFFSET = { collect: 0, check: 6, checkRss: 12, publish: 3 } // 错峰分钟
+  const OFFSET = { collect: 0, check: 6, checkRss: 12, publish: 3, autoCheck: 45 } // 错峰分钟
   const BACKOFF = [1, 6, 24, 72, 168]
 
   function loadPersist() {
@@ -38,7 +38,7 @@ function createScheduler(store, cfg, opts) {
 
   const persisted = loadPersist()
   const state = {}
-  for (const name of ['collect', 'check', 'checkRss', 'publish']) {
+  for (const name of ['collect', 'check', 'checkRss', 'publish', 'autoCheck']) {
     const p = persisted[name] || {}
     state[name] = {
       lastRun: Number(p.lastRun) || 0,

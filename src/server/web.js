@@ -14,6 +14,7 @@ const log = require('../core/log')
 const collector = require('../core/collector')
 const dedupe = require('../core/dedupe')
 const checker = require('../core/checker')
+const checkPlan = require('../core/checkPlan')
 const rssChecker = require('../core/rssChecker')
 const ruleChecker = require('../core/ruleChecker')
 const publisher = require('../core/publisher')
@@ -1114,6 +1115,23 @@ function buildSchedulerTasks() {
       await checker.checkAll(pool, cfg.check, kw)
       store.savePool('sources', pool)
     }),
+    // 分批自动测活：checkPlan 选源+领取 → checkAll 实测 → 保存完整池。
+    // 双层开关由 applyScheduler/intervals 控制；这里用 force 跳过 checkAll 当日去重（TTL/退避已在 checkPlan 判定）。
+    autoCheck: async () => withLock('write:all', async () => {
+      const ac = cfg.check.autoCheck || {}
+      const pool = store.loadPool('sources')
+      const targets = checkPlan.selectCheckTargets(pool, ac, Date.now())
+      if (!targets.length) { log.pushLog({ module: '自动测活', level: 'info', msg: '本批无到期源，跳过' }); return }
+      checkPlan.markClaimed(targets, Date.now())
+      const kw = fs.existsSync(KW_PATH) ? JSON.parse(fs.readFileSync(KW_PATH, 'utf-8')) : {}
+      const checkCfg = Object.assign({}, cfg.check, { force: true })
+      const summary = {}
+      await checker.checkAll(targets, checkCfg, kw, (source, result) => {
+        summary[result.status] = (summary[result.status] || 0) + 1
+      })
+      store.savePool('sources', pool)
+      log.pushLog({ module: '自动测活', level: 'info', msg: `本批 ${targets.length} 条：${JSON.stringify(summary)}` })
+    }),
     checkRss: async () => withLock('write:all', async () => {
       const pool = store.loadPool('subscriptions')
       for (const s of pool) {
@@ -1129,9 +1147,11 @@ function buildSchedulerTasks() {
 }
 
 function buildSchedulerIntervals() {
+  const ac = cfg.check.autoCheck || {}
   return {
     collect: cfg.collect.intervalHours,
     check: cfg.check.intervalHours,
+    autoCheck: ac.enabled ? (Number(ac.intervalHours) || 8) : 0, // 双层开关：autoCheck.enabled 关则不调度
     checkRss: cfg.scheduler.checkRssIntervalHours,
     publish: cfg.scheduler.publishIntervalHours
   }

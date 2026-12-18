@@ -1003,6 +1003,12 @@
       ['check.jitterMs', '源间抖动(ms)', 'number'], ['check.verifiedTtlDays', '已验证有效期(天)', 'number'],
       ['check.staticListCheck', '静态列表探测', 'bool']
     ]},
+    { g: '自动分批测活', items: [
+      ['check.autoCheck.enabled', '启用自动分批测活', 'bool'],
+      ['check.autoCheck.batchSize', '每批条数', 'number'],
+      ['check.autoCheck.intervalHours', '批间隔(小时)', 'number'],
+      ['check.autoCheck.pendingSteadyThreshold', '稳态阈值(未测少于此转复检优先)', 'number']
+    ]},
     { g: '调度', items: [
       ['scheduler.enabled', '启用定时调度', 'bool'], ['scheduler.publishIntervalHours', '发布间隔(小时)', 'number'],
       ['scheduler.checkRssIntervalHours', '订阅测活间隔(小时)', 'number']
