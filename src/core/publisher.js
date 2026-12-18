@@ -33,6 +33,10 @@ const { pushLog } = require('./log')
 
 const BASE_TIME = Date.UTC(2026, 0, 1) // 保留：供 fingerprintTimestamp 兼容旧测试
 
+// 自定义筛选订阅的硬门槛：只有池对象当前仍为验证有效态（ok/weak）才允许订阅。
+// published 快照可能过期（源发布后重测变无效但未重发布），故一切以池当前 status 为准。
+const VERIFIED_OK = new Set(['ok', 'weak'])
+
 function sha(s) { return crypto.createHash('sha256').update(String(s || '')).digest('hex') }
 
 /** 稳定序列化：对象键排序，避免等价内容因键顺序不同产生不同指纹 */
@@ -490,6 +494,10 @@ function exportByFilter(params) {
     const cls = category.effectiveCategory(s)
     const fm = (s._meta && s._meta.facets) || cls.facets || facets.inferFacets(s)
     const st = (s._meta && s._meta.health && s._meta.health.status) || 'pending'
+    // 硬门槛：以池当前状态为准，只有验证有效态(ok/weak)才允许订阅。
+    // published 快照可能过期（源发布后重测变 invalid/needs_interaction/blocked 未重发布），
+    // 若只看 f.status 会把这些过期无效源筛出来——这里一律拦掉，死源不可订阅。
+    if (!VERIFIED_OK.has(st)) return false
     if (f.q && !((s.bookSourceName || s.sourceName || '').toLowerCase().includes(f.q) || (s.bookSourceUrl || s.sourceUrl || '').toLowerCase().includes(f.q))) return false
     if ((f.type || f.contentKind)) {
       if (f.type && fm.contentKind !== f.type && cls.mediaType !== f.type) return false

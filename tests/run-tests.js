@@ -2474,6 +2474,45 @@ console.log('\n隐私防护:')
       store.setDataDir(process.env.DATA_DIR || require('node:path').join(__dirname, '..', 'data'))
     }
   })
+  t('exportByFilter：发布后重测变无效的过期源（invalid/blocked/needs_interaction）不可订阅', () => {
+    const td = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'bsh-filter-'))
+    const oldDir = process.env.DATA_DIR
+    process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+    try {
+      const mk = (url, status) => ({ bookSourceUrl: url, bookSourceName: '源-' + url, bookSourceGroup: 'g', bookSourceType: 0, searchUrl: 's', enabled: true,
+        _meta: { health: { status }, tags: [], facets: { contentKind: 'text', surface: ['web'], appFamily: 'legado' } } })
+      // 三条都以 ok 发布进 sources.json（快照含它们）
+      const pool = [
+        mk('http://stale-invalid.example.com/a', 'ok'),
+        mk('http://stale-blocked.example.com/b', 'ok'),
+        mk('http://stale-interact.example.com/c', 'ok'),
+        mk('http://still-ok.example.com/d', 'ok')
+      ]
+      store.savePool('sources', pool)
+      store.savePool('subscriptions', []); store.savePool('rules', [])
+      publisher.publishAll() // 此时快照 4 条都是 ok/weak
+      // 模拟发布后重测：前三条变无效，但未重发布（sources.json 快照仍是旧的，仍含它们）
+      pool[0]._meta.health.status = 'invalid'
+      pool[1]._meta.health.status = 'blocked'
+      pool[2]._meta.health.status = 'needs_interaction'
+      store.savePool('sources', pool)
+      const snap = store.readJson(store.dataPath('publish', 'sources.json'), [])
+      assert.equal(snap.length, 4, '快照仍是发布时的 4 条（过期）')
+      // 核心：即使快照里还在，当前无效态的源一律不可订阅
+      assert.equal(publisher.exportByFilter({ status: 'invalid' }).length, 0, '过期 invalid 源不可订阅')
+      assert.equal(publisher.exportByFilter({ status: 'blocked' }).length, 0, '过期 blocked 源不可订阅')
+      assert.equal(publisher.exportByFilter({ status: 'needs_interaction' }).length, 0, '过期 needs_interaction 源不可订阅')
+      assert.equal(publisher.exportByFilter({ scope: 'all', status: 'blocked,dead,invalid', limit: 2000 }).length, 0, 'scope=all 组合参数也发不出过期无效源')
+      const all = publisher.exportByFilter({})
+      assert.equal(all.length, 1, '无 status 时只返回仍有效的那条')
+      assert.ok(!all.some(o => o.bookSourceUrl.includes('stale')), '不含任何过期失效源')
+      assert.equal(all[0].bookSourceUrl, 'http://still-ok.example.com/d')
+      for (const o of all) assert.ok(!('_meta' in o), '输出不含 _meta')
+    } finally {
+      if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+      store.setDataDir(process.env.DATA_DIR || require('node:path').join(__dirname, '..', 'data'))
+    }
+  })
   t('exportByFilter：type/contentKind/category/genre/surface/site/tag/app/q 各维度', () => {
     const td = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'bsh-filter-'))
     const oldDir = process.env.DATA_DIR
