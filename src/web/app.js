@@ -30,6 +30,15 @@
     unusable: { label: '不可用', statuses: ['blocked', 'dead', 'invalid'] },
     all: { label: '全部', statuses: null }
   }
+  // 当前勾选的可用性组对应的状态并集（all=全选三组=所有状态）
+  function selectedStatuses() {
+    const set = new Set()
+    for (const g of src.avails) {
+      if (g === 'all') { for (const k of ['ok', 'unverified', 'unusable']) for (const st of AVAIL_GROUPS[k].statuses) set.add(st) }
+      else if (AVAIL_GROUPS[g] && AVAIL_GROUPS[g].statuses) for (const st of AVAIL_GROUPS[g].statuses) set.add(st)
+    }
+    return Array.from(set)
+  }
   function statusBadge(st) {
     const [label, cls] = STATUS_MAP[st] || [st || '未知', 'gray']
     return `<span class="badge ${cls}">${esc(label)}</span>`
@@ -161,15 +170,17 @@
     box.scrollTop = box.scrollHeight
   }
 
-  // 书源筛选：avail=第1层可用性主开关（默认 ok=只显可用）/ status=第3层细分状态
-  const src = { srcOffset: 0, q: '', avail: 'ok', status: '', contentKind: '', category: '', genre: '', surface: '', site: '', viewMode: 'table' }
-  // 主开关转 excludeStatus：后端 /api/pool 的 status 只认单值，故用排除法实现「一组多状态」。
+  // 书源筛选：avails=第1层可用性多选组（默认只选 ok=只显可用）/ status=第3层细分状态
+  const src = { srcOffset: 0, q: '', avails: ['ok'], status: '', contentKind: '', category: '', genre: '', surface: '', site: '', viewMode: 'table' }
+  // 主开关转 excludeStatus：后端 /api/pool 的 status 只认单值，故用排除法实现「多组状态并集」。
   // 细分状态 src.status 若显式选了，则以它为准（覆盖主开关），不再叠加排除。
   function statusExclude() {
     if (src.status) return ''
-    const allow = AVAIL_GROUPS[src.avail] && AVAIL_GROUPS[src.avail].statuses
-    if (!allow) return '' // 全部：不过滤
-    return Object.keys(STATUS_MAP).filter(st => !allow.includes(st)).join(',')
+    const allow = selectedStatuses()
+    if (!allow.length) return '' // 未勾任何组：不过滤（显示全部，避免空白）
+    const allStates = Object.keys(STATUS_MAP)
+    const ex = allStates.filter(st => !allow.includes(st))
+    return ex.length === allStates.length ? '' : ex.join(',') // 全选时无需排除
   }
   function filterParams() {
     const p = []
@@ -228,8 +239,9 @@
         <td><button class="ghost" data-src-cat="${esc(s.bookSourceUrl || '')}">改分类</button> ${govButtons('sources', s.bookSourceUrl || '', !!(s.enabled === false || (s._meta && s._meta.manual && s._meta.manual.disabled)))}</td></tr>`
     }).join('')
     // 组合筛选无结果时给明确提示，避免误以为筛选坏了
-    const emptyHint = (src.contentKind || src.category || src.genre || src.surface || src.site || src.status || src.q || src.avail !== 'all')
-      ? '当前筛选组合无结果。可把「可用性」切到全部，或放宽类型/站点等条件。'
+    const isAllView = src.avails.includes('all') || src.avails.length === 3
+    const emptyHint = (src.contentKind || src.category || src.genre || src.surface || src.site || src.status || src.q || !isAllView)
+      ? '当前筛选组合无结果。可把「可用性」多选到全部，或放宽类型/站点等条件。'
       : '暂无数据（可先在总览点「立即采集」）。'
     $('srcBody').innerHTML = rows || `<tr><td colspan="7" class="empty">${esc(emptyHint)}</td></tr>`
     $('srcBody').querySelectorAll('[data-src-cat]').forEach(el => el.onclick = () => editSourceCategory(el.dataset.srcCat, r.items))
@@ -341,16 +353,38 @@
   if ($('fcSurface')) $('fcSurface').onchange = e => { src.surface = e.target.value; applyFilter() }
   if ($('fcSite')) $('fcSite').oninput = e => { src.site = e.target.value.trim(); applyFilter() }
   if ($('fcApply')) $('fcApply').onclick = applyFilter
-  // 第1层：可用性主开关（四组互斥，切换后重置分页并刷新）
+  // 第1层：可用性主开关（多选，勾选组取并集；同时管列表与订阅）
+  function syncAvailButtons() {
+    const three = ['ok', 'unverified', 'unusable']
+    const allOn = src.avails.includes('all') || three.every(g => src.avails.includes(g))
+    document.querySelectorAll('#availSwitch [data-avail]').forEach(b => {
+      const g = b.dataset.avail
+      b.classList.toggle('active', g === 'all' ? allOn : (src.avails.includes(g) || (allOn && g !== 'all')))
+    })
+  }
   document.querySelectorAll('#availSwitch [data-avail]').forEach(btn => {
     btn.onclick = () => {
-      src.avail = btn.dataset.avail
-      src.status = '' // 切主开关时清掉第3层细分状态，避免口径打架
+      const g = btn.dataset.avail
+      if (g === 'all') {
+        // 点「全部」：未全选则全选三组，已全选则回到只选「可用」
+        const three = ['ok', 'unverified', 'unusable']
+        const allOn = src.avails.includes('all') || three.every(x => src.avails.includes(x))
+        src.avails = allOn ? ['ok'] : ['all']
+      } else {
+        // 具体组：从 all 展开后 toggle 自身
+        const three = ['ok', 'unverified', 'unusable']
+        let cur = src.avails.includes('all') ? three.slice() : src.avails.slice()
+        const i = cur.indexOf(g)
+        if (i >= 0) cur.splice(i, 1); else cur.push(g)
+        src.avails = cur
+      }
+      src.status = '' // 切可用性时清掉第3层细分状态，避免口径打架
       const ss = $('srcStatus'); if (ss) ss.value = ''
-      document.querySelectorAll('#availSwitch [data-avail]').forEach(b => b.classList.toggle('active', b === btn))
+      syncAvailButtons()
       applyFilter()
     }
   })
+  syncAvailButtons()
   // 第3层：更多筛选折叠
   if ($('fcMoreToggle')) $('fcMoreToggle').onclick = () => {
     const box = $('fcMore')
@@ -956,10 +990,10 @@
   $('qrOverlay').onclick = e => { if (e.target === $('qrOverlay')) closeQr() }
 
   // ===== 生成订阅链接：把书源页当前筛选条件拼成 /publish/filter.json 订阅 =====
-  // 只允许订阅验证有效源：待验证/不可用分组、以及细分状态选了非 ok/weak 时，在入口就拦截。
+  // 拒绝订阅：细分状态选了不可用态，或勾选集合含「不可用」组（含「全部」=含不可用组）。
   function subScopeAllowed() {
-    if (src.status) return src.status === 'ok' || src.status === 'weak' // 细分状态显式选了，必须是有效态
-    return src.avail === 'ok' || src.avail === 'all' // 主开关：可用/全部放行，待验证/不可用拦截
+    if (src.status && ['blocked', 'dead', 'invalid'].includes(src.status)) return false
+    return !selectedStatuses().some(st => ['blocked', 'dead', 'invalid'].includes(st))
   }
   function buildSubscribeUrl() {
     const p = new URLSearchParams()
@@ -969,14 +1003,17 @@
     if (src.surface) p.set('surface', src.surface)
     if (src.site) p.set('site', src.site)
     if (src.q) p.set('q', src.q)
-    // status：细分状态优先；否则按第1层可用性主开关映射；「全部」不传
+    // status 用白名单并集（可用+待验证），走订阅参数而非 excludeStatus；细分状态优先
     if (src.status) p.set('status', src.status)
-    else if (AVAIL_GROUPS[src.avail] && AVAIL_GROUPS[src.avail].statuses) p.set('status', AVAIL_GROUPS[src.avail].statuses.join(','))
-    p.set('scope', 'published') // 固定只发已发布的有效源；后端会保证只有 ok/weak 有结果
+    else {
+      const allow = selectedStatuses().filter(st => !['blocked', 'dead', 'invalid'].includes(st))
+      if (allow.length) p.set('status', allow.join(','))
+    }
+    p.set('scope', 'published') // scope 参数后端已忽略(按池当前状态现算)；真正决定能订哪些的是 status 白名单
     return window.location.origin + '/publish/filter.json?' + p.toString()
   }
   async function openSubscribeLink() {
-    if (!subScopeAllowed()) { toast('待验证/不可用的源不提供订阅，只有验证有效的源才能订阅'); return }
+    if (!subScopeAllowed()) { toast('不可用源不提供订阅'); return }
     const overlay = $('subLinkOverlay')
     if (!overlay) return
     const url = buildSubscribeUrl()
@@ -992,7 +1029,7 @@
       const res = await fetch(url, { headers: { 'Accept': 'application/json' } })
       const data = await res.json()
       const n = Array.isArray(data) ? data.length : 0
-      $('subLinkCount').textContent = `当前条件命中 ${n} 条（仅验证有效源）。`
+      $('subLinkCount').textContent = `当前条件命中 ${n} 条。`
     } catch (e) { $('subLinkCount').textContent = '命中条数统计失败：' + (e && e.message || e) }
   }
   function closeSubLink() { const o = $('subLinkOverlay'); if (o) o.style.display = 'none' }

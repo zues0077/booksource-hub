@@ -33,9 +33,10 @@ const { pushLog } = require('./log')
 
 const BASE_TIME = Date.UTC(2026, 0, 1) // 保留：供 fingerprintTimestamp 兼容旧测试
 
-// 自定义筛选订阅的硬门槛：只有池对象当前仍为验证有效态（ok/weak）才允许订阅。
-// published 快照可能过期（源发布后重测变无效但未重发布），故一切以池当前 status 为准。
-const VERIFIED_OK = new Set(['ok', 'weak'])
+// 自定义筛选订阅的硬门槛：按池当前状态，可订阅 = 验证有效(ok/weak) + 待验证(needs_interaction/unsupported/js_error)。
+// 用户拍板：待验证源在手机 Legado 能用（服务端测活器跑不了 JS/交互），放开让用户自行验证；
+// 但不可用三态(blocked/dead/invalid)及未测/其他态仍不可订阅。快照可能过期，一切以池当前 status 为准。
+const SUBSCRIBABLE = new Set(['ok', 'weak', 'needs_interaction', 'unsupported', 'js_error'])
 
 function sha(s) { return crypto.createHash('sha256').update(String(s || '')).digest('hex') }
 
@@ -456,12 +457,14 @@ function exportByTag(tag) {
 }
 
 /**
- * 自定义筛选订阅：只从「已发布」书源 sources.json 按参数实时筛选，返回标准订阅 JSON 数组。
+ * 自定义筛选订阅：从池按参数实时筛选，返回标准订阅 JSON 数组。
  * 供 GET /publish/filter.json?<参数> 使用（公开，手机 Legado 可扫码/订阅）。
  *
- * 安全口径（用户明确要求）：待验证/不可用源一律不可订阅，只有验证有效（ok/weak）的已发布源可订阅。
- * 因此无论传什么 scope/status，都只从 sources.json 取数——scope 参数保留但忽略其值，
- * 兼容旧链接（如 ?scope=all&status=blocked 会自然返回空，正符合死源不可订阅）。
+ * 安全口径（用户拍板）：可订阅 = 验证有效(ok/weak) + 待验证(needs_interaction/unsupported/js_error)；
+ * 不可用三态(blocked/dead/invalid)及未测/其他态一律不可订阅。以池当前 status 为准（快照可能过期）。
+ * 默认行为：不传 status 时仍只返回 ok/weak（兼容旧链接/旧测试）；显式传待验证态才放开。
+ * 数据源从池现算（待验证源、js_error 不在固定快照里），输出逐条剔 _meta；治理停用/拉黑、
+ * 纯发现型源一并排除。scope 参数保留但忽略其值（兼容旧链接）。
  *
  * 筛选口径与 GET /api/pool 保持一致（effectiveCategory + facets），但 tag 用 sourceTags()
  * 口径（与动态标签订阅一致），避免两处标签含义漂移。
@@ -484,26 +487,30 @@ function exportByFilter(params) {
     tag: str('tag'),
     app: str('app').toLowerCase(),
     q: str('q').toLowerCase()
-    // scope 参数保留但忽略其值（兼容旧链接）：只允许订阅已发布有效源，详见函数注释
+    // scope 参数保留但忽略其值（兼容旧链接）：按池当前状态现算，详见函数注释
   }
   const limitRaw = Number(str('limit'))
   const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(2000, Math.floor(limitRaw)) : 2000
 
   // 判定口径：s 必须是带 _meta 的池对象（health/facets 都在 _meta 上）
   function match(s) {
+    // 安全排除：治理停用/拉黑（enabled:false 等）不漏出；纯发现型源单独订阅，不混入筛选订阅。
+    if (governance.isExcludedFromPublish(s)) return false
+    if (facets.isDiscoveryOnly(s)) return false
     const cls = category.effectiveCategory(s)
     const fm = (s._meta && s._meta.facets) || cls.facets || facets.inferFacets(s)
     const st = (s._meta && s._meta.health && s._meta.health.status) || 'pending'
-    // 硬门槛：以池当前状态为准，只有验证有效态(ok/weak)才允许订阅。
-    // published 快照可能过期（源发布后重测变 invalid/needs_interaction/blocked 未重发布），
-    // 若只看 f.status 会把这些过期无效源筛出来——这里一律拦掉，死源不可订阅。
-    if (!VERIFIED_OK.has(st)) return false
+    // 硬门槛：以池当前状态为准。可订阅白名单天然挡住 blocked/dead/invalid 等不可用态。
+    if (!SUBSCRIBABLE.has(st)) return false
     if (f.q && !((s.bookSourceName || s.sourceName || '').toLowerCase().includes(f.q) || (s.bookSourceUrl || s.sourceUrl || '').toLowerCase().includes(f.q))) return false
     if ((f.type || f.contentKind)) {
       if (f.type && fm.contentKind !== f.type && cls.mediaType !== f.type) return false
       if (f.contentKind && fm.contentKind !== f.contentKind) return false
     }
-    if (f.status.length && !f.status.includes(st)) return false
+    // 默认（未传 status）：仍只返回 ok/weak，兼容旧链接；显式传 status 才放开待验证态。
+    if (f.status.length === 0) {
+      if (st !== 'ok' && st !== 'weak') return false
+    } else if (!f.status.includes(st)) return false
     // 内容分类：adult/female 可重叠；normal=两者皆否
     if (f.category) {
       const adult = cls.grade === 'adult' || fm.grade === 'adult'
@@ -528,16 +535,13 @@ function exportByFilter(params) {
     return true
   }
 
-  // 安全口径：只从已发布 sources.json（exportSources 产物，仅 ok/weak 验证有效源）取数，
-  // 绝不放行任何未发布/待验/死源；status 也只在这个有效源范围内生效。
+  // 从池现算：待验证源和 js_error 不在任何固定快照里，必须按池当前状态取。
+  // match 已保证：治理排除/纯发现型剔除、只含可订阅态、默认只 ok/weak。输出逐条剔 _meta。
   const pool = store.loadPool('sources')
-  const published = store.readJson(store.dataPath('publish', 'sources.json'), [])
-  const byUrl = new Map()
-  for (const s of pool) byUrl.set(s.bookSourceUrl, s)
-  // published 产物本身不含 _meta，直接返回即可（无 _meta 可泄露）；match 用池对象判定标签等 _meta 维度。
-  const out = (Array.isArray(published) ? published : []).filter(o => {
-    const s = byUrl.get(o.bookSourceUrl)
-    return s && match(s)
+  const out = pool.filter(match).map(s => {
+    const o = {}
+    for (const k of Object.keys(s)) if (k !== '_meta') o[k] = s[k]
+    return o
   })
   return out.slice(0, limit)
 }

@@ -2435,7 +2435,7 @@ console.log('\n隐私防护:')
   delete process.env.BSH_NO_LISTEN
 
   console.log('自定义筛选订阅 /publish/filter.json:')
-  t('exportByFilter：永远只发已发布 ok/weak，scope=all 与死源 status 一律发不出', () => {
+  t('exportByFilter：默认只发 ok/weak，死源 status 发不出，scope=all 忽略', () => {
     const td = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'bsh-filter-'))
     const oldDir = process.env.DATA_DIR
     process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
@@ -2447,16 +2447,17 @@ console.log('\n隐私防护:')
         mk('http://www.qidian.com/b', 'weak', '起点较弱'),
         mk('http://dead.example.com/c', 'dead', '已失效源'),
         mk('http://blocked.example.com/d', 'blocked', '被封源'),
-        mk('http://pending.example.com/e', 'pending', '未测源')
+        mk('http://pending.example.com/e', 'pending', '未测源'),
+        mk('http://interact.example.com/f', 'needs_interaction', '需交互源')
       ])
       store.savePool('subscriptions', []); store.savePool('rules', [])
       publisher.publishAll()
       const all = publisher.exportByFilter({})
-      assert.equal(all.length, 2, '默认只发已发布 2 条 ok/weak')
-      assert.ok(!all.some(o => o.bookSourceUrl.includes('dead')), 'published 绝不含 dead')
+      assert.equal(all.length, 2, '默认只发 2 条 ok/weak，不含待验证源')
+      assert.ok(!all.some(o => o.bookSourceUrl.includes('dead') || o.bookSourceUrl.includes('interact')), '默认不含死源/待验证源')
       const okWeak = publisher.exportByFilter({ status: 'ok,weak' })
       assert.equal(okWeak.length, 2, 'status 逗号多选')
-      // 死源/未测 status 在已发布范围内都为空
+      // 不可用/未测 status 都为空
       assert.equal(publisher.exportByFilter({ status: 'dead' }).length, 0, 'status=dead 为空')
       assert.equal(publisher.exportByFilter({ status: 'blocked' }).length, 0, 'status=blocked 为空')
       assert.equal(publisher.exportByFilter({ status: 'invalid' }).length, 0, 'status=invalid 为空')
@@ -2465,49 +2466,58 @@ console.log('\n隐私防护:')
       const allScope = publisher.exportByFilter({ scope: 'all', status: 'dead' })
       assert.equal(allScope.length, 0, 'scope=all 被忽略，status=dead 返回空')
       const allScopeNoStatus = publisher.exportByFilter({ scope: 'all' })
-      assert.equal(allScopeNoStatus.length, 2, 'scope=all 仍只返回已发布 ok/weak')
-      assert.ok(!allScopeNoStatus.some(o => o.bookSourceUrl.includes('dead') || o.bookSourceUrl.includes('blocked') || o.bookSourceUrl.includes('pending')), 'scope=all 不含任何死源/未测源')
-      // 输出对象不含 _meta（已发布产物本身就不含）
+      assert.equal(allScopeNoStatus.length, 2, 'scope=all 仍只返回 ok/weak')
+      assert.ok(!allScopeNoStatus.some(o => o.bookSourceUrl.includes('dead') || o.bookSourceUrl.includes('blocked') || o.bookSourceUrl.includes('pending') || o.bookSourceUrl.includes('interact')), 'scope=all 不含死源/待验证源')
+      // 输出对象不含 _meta（从池现算逐条剔除）
       for (const o of allScopeNoStatus) assert.ok(!('_meta' in o), '输出不含 _meta')
     } finally {
       if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
       store.setDataDir(process.env.DATA_DIR || require('node:path').join(__dirname, '..', 'data'))
     }
   })
-  t('exportByFilter：发布后重测变无效的过期源（invalid/blocked/needs_interaction）不可订阅', () => {
+  t('exportByFilter：待验证三态可订阅，不可用仍不可订，治理/发现型排除', () => {
     const td = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'bsh-filter-'))
     const oldDir = process.env.DATA_DIR
     process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
     try {
-      const mk = (url, status) => ({ bookSourceUrl: url, bookSourceName: '源-' + url, bookSourceGroup: 'g', bookSourceType: 0, searchUrl: 's', enabled: true,
-        _meta: { health: { status }, tags: [], facets: { contentKind: 'text', surface: ['web'], appFamily: 'legado' } } })
-      // 三条都以 ok 发布进 sources.json（快照含它们）
+      const mk = (url, status, extra) => Object.assign({ bookSourceUrl: url, bookSourceName: '源-' + url, bookSourceGroup: 'g', bookSourceType: 0, searchUrl: 's', enabled: true,
+        _meta: { health: { status }, tags: [], facets: { contentKind: 'text', surface: ['web'], appFamily: 'legado' } } }, extra || {})
       const pool = [
-        mk('http://stale-invalid.example.com/a', 'ok'),
-        mk('http://stale-blocked.example.com/b', 'ok'),
-        mk('http://stale-interact.example.com/c', 'ok'),
-        mk('http://still-ok.example.com/d', 'ok')
+        mk('http://ok.example.com/a', 'ok'),
+        mk('http://weak.example.com/b', 'weak'),
+        mk('http://interact.example.com/c', 'needs_interaction'),
+        mk('http://unsup.example.com/d', 'unsupported'),
+        mk('http://jserr.example.com/e', 'js_error'),
+        mk('http://invalid.example.com/f', 'invalid'),
+        mk('http://blocked.example.com/g', 'blocked'),
+        mk('http://dead.example.com/h', 'dead'),
+        mk('http://pending.example.com/i', 'pending'),
+        mk('http://disabled.example.com/j', 'needs_interaction', { enabled: false }),
+        mk('http://discovery.example.com/k', 'needs_interaction', { searchUrl: '', exploreUrl: 'http://x.com/list', ruleExplore: { bookList: '.item' } })
       ]
       store.savePool('sources', pool)
       store.savePool('subscriptions', []); store.savePool('rules', [])
-      publisher.publishAll() // 此时快照 4 条都是 ok/weak
-      // 模拟发布后重测：前三条变无效，但未重发布（sources.json 快照仍是旧的，仍含它们）
-      pool[0]._meta.health.status = 'invalid'
-      pool[1]._meta.health.status = 'blocked'
-      pool[2]._meta.health.status = 'needs_interaction'
-      store.savePool('sources', pool)
-      const snap = store.readJson(store.dataPath('publish', 'sources.json'), [])
-      assert.equal(snap.length, 4, '快照仍是发布时的 4 条（过期）')
-      // 核心：即使快照里还在，当前无效态的源一律不可订阅
-      assert.equal(publisher.exportByFilter({ status: 'invalid' }).length, 0, '过期 invalid 源不可订阅')
-      assert.equal(publisher.exportByFilter({ status: 'blocked' }).length, 0, '过期 blocked 源不可订阅')
-      assert.equal(publisher.exportByFilter({ status: 'needs_interaction' }).length, 0, '过期 needs_interaction 源不可订阅')
-      assert.equal(publisher.exportByFilter({ scope: 'all', status: 'blocked,dead,invalid', limit: 2000 }).length, 0, 'scope=all 组合参数也发不出过期无效源')
-      const all = publisher.exportByFilter({})
-      assert.equal(all.length, 1, '无 status 时只返回仍有效的那条')
-      assert.ok(!all.some(o => o.bookSourceUrl.includes('stale')), '不含任何过期失效源')
-      assert.equal(all[0].bookSourceUrl, 'http://still-ok.example.com/d')
-      for (const o of all) assert.ok(!('_meta' in o), '输出不含 _meta')
+      // 待验证三态各自可订阅，且输出无 _meta
+      for (const [st, frag] of [['needs_interaction', 'interact'], ['unsupported', 'unsup'], ['js_error', 'jserr']]) {
+        const r = publisher.exportByFilter({ status: st })
+        assert.equal(r.length, 1, 'status=' + st + ' 可订阅')
+        assert.ok(r[0].bookSourceUrl.includes(frag))
+        assert.ok(!('_meta' in r[0]), '输出不含 _meta')
+      }
+      // 三态并集、五组一起
+      assert.equal(publisher.exportByFilter({ status: 'needs_interaction,unsupported,js_error' }).length, 3, '待验证三态并集')
+      assert.equal(publisher.exportByFilter({ status: 'ok,weak,needs_interaction,unsupported,js_error' }).length, 5, '可用+待验证五组')
+      // 不可用三态即使放开多选仍返回 0
+      assert.equal(publisher.exportByFilter({ status: 'blocked,dead,invalid' }).length, 0, '不可用三态仍不可订阅')
+      assert.equal(publisher.exportByFilter({ scope: 'all', status: 'blocked,dead,invalid', limit: 2000 }).length, 0, 'scope=all 组合参数也发不出不可用源')
+      assert.equal(publisher.exportByFilter({ status: 'pending' }).length, 0, 'pending 不可订阅')
+      // 默认 {} 只 ok/weak，不含待验证源
+      const def = publisher.exportByFilter({})
+      assert.deepEqual(def.map(o => o.bookSourceUrl).sort(), ['http://ok.example.com/a', 'http://weak.example.com/b'], '默认只 ok/weak')
+      // 安全排除：治理停用(enabled:false)的待验证源、纯发现型源都不漏出
+      const allSub = publisher.exportByFilter({ status: 'ok,weak,needs_interaction,unsupported,js_error' }).map(o => o.bookSourceUrl)
+      assert.ok(!allSub.some(u => u.includes('disabled')), '治理停用的源不漏出')
+      assert.ok(!allSub.some(u => u.includes('discovery')), '纯发现型源不混入筛选订阅')
     } finally {
       if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
       store.setDataDir(process.env.DATA_DIR || require('node:path').join(__dirname, '..', 'data'))
