@@ -317,7 +317,8 @@ t('scheduler 注册 autoCheck 任务状态', () => {
 
 console.log('checkPlan:')
 function mkSource(id, status, checkedAt, extra) {
-  return { bookSourceUrl: id, _meta: { health: Object.assign({ status, checkedAt: checkedAt || 0 }, extra || {}) } }
+  const url = /^https?:\/\//.test(id) ? id : 'https://' + id + '.com'
+  return { bookSourceUrl: url, _meta: { health: Object.assign({ status, checkedAt: checkedAt || 0 }, extra || {}) } }
 }
 t('dueKind：pending 立即到期，未过期 ok 不测', () => {
   const now = 1700000000000
@@ -372,6 +373,50 @@ t('markClaimed：领取后写 nextCheckAt 且计数正确', () => {
   const items = [mkSource('a', 'pending', 0), mkSource('b', 'pending', 0)]
   assert.equal(checkPlan.markClaimed(items, now), 2)
   assert.ok(items.every(s => s._meta.health.nextCheckAt === now + 24 * 3600000))
+})
+t('markClaimed：冷却时间可配；每日计数跨天归零', () => {
+  const now = 1700000000000
+  const items = [mkSource('a', 'pending', 0)]
+  checkPlan.markClaimed(items, now, 12 * 3600000)
+  assert.equal(items[0]._meta.health.nextCheckAt, now + 12 * 3600000, '冷却应按配置生效')
+  assert.equal(items[0]._meta.health.claimCount, 1)
+  // 同一批再领一次 → 当天计数累加
+  checkPlan.markClaimed(items, now + 1000, 12 * 3600000)
+  assert.equal(items[0]._meta.health.claimCount, 2)
+  // 跨天 → 归零重计
+  const tomorrow = now + 25 * 3600000
+  checkPlan.markClaimed(items, tomorrow, 12 * 3600000)
+  assert.equal(items[0]._meta.health.claimCount, 1, '跨天应归零')
+})
+t('dueKind：扁平 TTL 配置生效', () => {
+  const now = 1700000000000
+  const cfg = { okTtlDays: 1, weakTtlDays: 10 }
+  assert.equal(checkPlan.dueKind(mkSource('a', 'ok', now - 2 * 86400000), cfg, now), 'expiredOk', 'ok 配置1天,2天前应过期')
+  assert.equal(checkPlan.dueKind(mkSource('b', 'weak', now - 2 * 86400000), cfg, now), null, 'weak 配置10天,2天前不过期')
+})
+t('selectCheckTargets：单域每批上限生效', () => {
+  const now = 1700000000000
+  const pool = []
+  // 同一域名 a.com 下 50 条 pending
+  for (let i = 0; i < 50; i++) pool.push(mkSource('https://a.com/p' + i, 'pending', 0))
+  // 另一域名 b.com 下 50 条
+  for (let i = 0; i < 50; i++) pool.push(mkSource('https://b.com/p' + i, 'pending', 0))
+  const picked = checkPlan.selectCheckTargets(pool, { batchSize: 40, maxPerDomainPerBatch: 5, pendingSteadyThreshold: 50 }, now)
+  const aCount = picked.filter(s => s.bookSourceUrl.includes('a.com')).length
+  const bCount = picked.filter(s => s.bookSourceUrl.includes('b.com')).length
+  assert.ok(aCount <= 5, 'a.com 单批不超过5')
+  assert.ok(bCount <= 5, 'b.com 单批不超过5')
+  assert.ok(picked.length <= 10, '两域合计不超过10(受每域上限约束)')
+})
+t('selectCheckTargets：单域每日上限生效', () => {
+  const now = 1700000000000
+  const pool = []
+  const dk = checkPlan.dayKey(now)
+  for (let i = 0; i < 50; i++) pool.push(mkSource('https://c.com/p' + i, 'pending', 0, { claimDay: dk, claimCount: 3 }))
+  for (let i = 0; i < 50; i++) pool.push(mkSource('https://d.com/p' + i, 'pending', 0))
+  const picked = checkPlan.selectCheckTargets(pool, { batchSize: 40, maxPerDomainPerBatch: 20, maxPerDomainPerDay: 4, pendingSteadyThreshold: 50 }, now)
+  const cCount = picked.filter(s => s.bookSourceUrl.includes('c.com')).length
+  assert.ok(cCount <= 1, 'c.com 今日已领3,上限4,本批最多再领1')
 })
 
 console.log('publisher:')

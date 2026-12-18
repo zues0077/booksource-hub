@@ -1122,7 +1122,8 @@ function buildSchedulerTasks() {
       const pool = store.loadPool('sources')
       const targets = checkPlan.selectCheckTargets(pool, ac, Date.now())
       if (!targets.length) { log.pushLog({ module: '自动测活', level: 'info', msg: '本批无到期源，跳过' }); return }
-      checkPlan.markClaimed(targets, Date.now())
+      const cooldownMs = (Number(ac.claimCooldownHours) > 0 ? Number(ac.claimCooldownHours) : 24) * 3600000
+      checkPlan.markClaimed(targets, Date.now(), cooldownMs)
       const kw = fs.existsSync(KW_PATH) ? JSON.parse(fs.readFileSync(KW_PATH, 'utf-8')) : {}
       const checkCfg = Object.assign({}, cfg.check, { force: true })
       const summary = {}

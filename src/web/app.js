@@ -1007,7 +1007,18 @@
       ['check.autoCheck.enabled', '启用自动分批测活', 'bool'],
       ['check.autoCheck.batchSize', '每批条数', 'number'],
       ['check.autoCheck.intervalHours', '批间隔(小时)', 'number'],
-      ['check.autoCheck.pendingSteadyThreshold', '稳态阈值(未测少于此转复检优先)', 'number']
+      ['check.autoCheck.okTtlDays', '正常源复检周期(天)', 'number'],
+      ['check.autoCheck.weakTtlDays', '偏弱源复检周期(天)', 'number'],
+      ['check.autoCheck.deadTtlDays', '失效源墓碑探测周期(天)', 'number'],
+      ['check.autoCheck.invalidTtlDays', '无效源墓碑探测周期(天)', 'number'],
+      ['check.autoCheck.claimCooldownHours', '领取冷却(小时,防重复)', 'number'],
+      ['check.autoCheck.maxPerDomainPerBatch', '单域每批上限(条)', 'number'],
+      ['check.autoCheck.maxPerDomainPerDay', '单域每日上限(条)', 'number'],
+      ['check.autoCheck.pendingSteadyThreshold', '稳态阈值(未测少于此转复检优先)', 'number'],
+      ['check.autoCheck.cleanPending', '清理期未测占比(0-1)', 'number', { step: '0.05' }],
+      ['check.autoCheck.cleanExpired', '清理期复检占比(0-1)', 'number', { step: '0.05' }],
+      ['check.autoCheck.steadyPending', '稳态期未测占比(0-1)', 'number', { step: '0.05' }],
+      ['check.autoCheck.steadyExpired', '稳态期复检占比(0-1)', 'number', { step: '0.05' }]
     ]},
     { g: '调度', items: [
       ['scheduler.enabled', '启用定时调度', 'bool'], ['scheduler.publishIntervalHours', '发布间隔(小时)', 'number'],
@@ -1032,7 +1043,7 @@
       let input
       if (type === 'bool') input = `<select data-path="${path}"><option value="true" ${v ? 'selected' : ''}>开</option><option value="false" ${!v ? 'selected' : ''}>关</option></select>`
       else if (type === 'json') input = `<textarea data-path="${path}" rows="2">${esc(JSON.stringify(v || []))}</textarea>`
-      else input = `<input data-path="${path}" type="${type === 'password' ? 'text' : (type === 'number' ? 'number' : 'text')}" value="${esc(v == null ? '' : v)}">`
+      else input = `<input data-path="${path}" type="${type === 'password' ? 'text' : (type === 'number' ? 'number' : 'text')}" ${(meta && meta.step) ? 'step="' + meta.step + '"' : ''} value="${esc(v == null ? '' : v)}">`
       // 就地测试：设置项自带动作时，按钮 + 结果区紧跟输入框
       const act = meta && meta.act ? `<div class="field-act"><button type="button" class="${meta.ghost ? 'ghost' : ''}" data-act="${meta.act}">${meta.label}</button><span class="act-result" id="act-${meta.act}">${esc(meta.hint || '')}</span></div>` : ''
       return `<div class="field"><label>${label}</label>${input}${act}</div>`

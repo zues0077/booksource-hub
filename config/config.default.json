@@ -41,12 +41,18 @@
       "enabled": false,
       "batchSize": 150,
       "intervalHours": 8,
+      "okTtlDays": 7,
+      "weakTtlDays": 3,
+      "deadTtlDays": 30,
+      "invalidTtlDays": 30,
+      "claimCooldownHours": 24,
+      "maxPerDomainPerBatch": 12,
+      "maxPerDomainPerDay": 40,
       "pendingSteadyThreshold": 200,
-      "ttlDays": { "ok": 7, "weak": 3, "dead": 30, "invalid": 30 },
-      "quota": {
-        "cleanPending": 0.7, "cleanExpired": 0.2,
-        "steadyPending": 0.2, "steadyExpired": 0.6
-      }
+      "cleanPending": 0.7,
+      "cleanExpired": 0.2,
+      "steadyPending": 0.2,
+      "steadyExpired": 0.6
     }
   },
   "push": {
