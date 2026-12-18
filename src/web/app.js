@@ -114,7 +114,23 @@
     btn.disabled = false; btn.textContent = old
   }
   $('btnCollect').onclick = e => runAction(e.target, () => api.collect({}), '采集')
-  $('btnCheck').onclick = e => runAction(e.target, () => api.check({ limit: 20 }), '测活')
+  // 批量测活数量：默认 200，用户可调；总览与书源页两处入口共用，并记住上次选择
+  function getCheckLimit() {
+    const el = $('checkLimitInput')
+    const raw = el ? el.value : localStorage.getItem('bsh-check-limit')
+    const v = Number(raw)
+    return Number.isFinite(v) && v > 0 ? Math.floor(v) : 200
+  }
+  (function initCheckLimit() {
+    const btn = $('btnCheck')
+    if (!btn || $('checkLimitInput')) return
+    const wrap = document.createElement('span')
+    wrap.style.cssText = 'display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap'
+    wrap.innerHTML = '测活数量 <input type="number" id="checkLimitInput" min="1" step="10" value="' + esc(String(getCheckLimit())) + '" style="width:86px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:7px;padding:6px 8px" title="一次测活的书源条数"> <span class="sub" style="font-size:12px">数量越大耗时越长、对被采站压力越大，建议从小量开始</span>'
+    btn.parentNode.insertBefore(wrap, btn)
+    $('checkLimitInput').addEventListener('change', () => localStorage.setItem('bsh-check-limit', String(getCheckLimit())))
+  })()
+  $('btnCheck').onclick = e => runAction(e.target, () => api.check({ limit: getCheckLimit() }), '测活')
   $('btnPublish').onclick = e => runAction(e.target, () => api.publish(), '发布')
 
   // 启动
@@ -435,8 +451,9 @@
     }
   }
   $('srcCheck').onclick = async e => {
-    e.target.disabled = true; toast('开始测活当前页（前 20 条）…')
-    const r = await api.check({ limit: 20 })
+    const n = getCheckLimit()
+    e.target.disabled = true; toast(`开始测活 ${n} 条书源…`)
+    const r = await api.check({ limit: n })
     toast(r.ok ? `测活完成：${JSON.stringify(r.summary || {})}` : ('失败：' + r.error))
     e.target.disabled = false; loadSources(); loadOverview()
   }

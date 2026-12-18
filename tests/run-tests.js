@@ -240,7 +240,7 @@ ta('checkOne 透传 transient（超时不误杀）', async () => {
   net.fetchWithTimeout = async () => { const e = new Error('abort/timeout'); throw e }
   try {
     const src = { bookSourceUrl: 'https://test-transient.com', bookSourceName: 'T', searchUrl: 'https://test-transient.com/search?q={{key}}', _meta: { sha256: 'H', mediaType: 'text' } }
-    const r = await checker.checkOne(src, { timeoutMs: 1000 }, { generic: ['重生'] })
+    const r = await checker.checkOne(src, { timeoutMs: 1000, fastScan: false }, { generic: ['重生'] })
     assert.equal(r.transient, true, 'checkOne 返回值必须带 transient=true')
     const after = { bookSourceName: 'T', _meta: { sha256: 'H', health: { status: 'ok', revision: 'H', checkedAt: 1 } } }
     checker.applyHealth(after, r, {})
@@ -266,7 +266,7 @@ ta('needs_interaction 收紧：有 loginUrl + 可测URL 搜到结果判 ok（moc
       ruleSearch: { bookList: '$.data.books', name: '$.name', bookUrl: '$.url' },
       _meta: { sha256: 'H', mediaType: 'text' }
     }
-    const r = await checker.checkOne(src, { timeoutMs: 1000 }, { generic: ['重生'] })
+    const r = await checker.checkOne(src, { timeoutMs: 1000, fastScan: false }, { generic: ['重生'] })
     assert.equal(r.status, 'ok', '登录只影响正文，搜索有结果应判 ok')
     assert.equal(r.evidence.resultCount, 1)
   } finally {
@@ -288,7 +288,7 @@ ta('needs_interaction 收紧：有 loginUrl 但搜索空结果才 needs_interact
       ruleSearch: { bookList: '$.data.books', name: '$.name', bookUrl: '$.url' },
       _meta: { sha256: 'H', mediaType: 'text' }
     }
-    const r = await checker.checkOne(src, { timeoutMs: 1000 }, { generic: ['重生'] })
+    const r = await checker.checkOne(src, { timeoutMs: 1000, fastScan: false }, { generic: ['重生'] })
     assert.equal(r.status, 'needs_interaction', '搜索空结果 + 登录信号才 needs_interaction')
     assert.equal(r.evidence.failureReason, 'needs_interaction')
   } finally {
@@ -328,6 +328,71 @@ ta('doSearch 失败分类：403 打 anti_bot，超时打 timeout（mock）', asy
   } finally {
     net.resolveHostIps = orig.resolve; net.rateLimitAcquire = orig.rl; net.fetchWithTimeout = orig.fetch
   }
+})
+// 检测逻辑补强：快扫阶段（全部走 _fastScanDeps mock，不真联网）
+ta('快扫：socket 可达直接放行（null）', async () => {
+  const deps = { connect: async () => ({ ok: true, reason: '' }) }
+  const r = await checker.fastScan('fast-alive.example.com', 443, { bookSourceUrl: 'https://fast-alive.example.com' }, {}, deps)
+  assert.equal(r, null, 'socket 通应放行，不硬判')
+})
+ta('快扫：socket+HTTP兜底均明确不可达才标 dead+dns（非代理）', async () => {
+  const deps = {
+    connect: async () => ({ ok: false, reason: 'ENOTFOUND' }),
+    getProxy: () => '',
+    fetchWithTimeout: async () => { const e = new Error('getaddrinfo ENOTFOUND'); throw e }
+  }
+  const r = await checker.fastScan('fast-dead.example.com', 443, { bookSourceUrl: 'https://fast-dead.example.com', searchUrl: 'https://fast-dead.example.com/s?q={{key}}' }, {}, deps)
+  assert.ok(r, 'socket 与 HTTP 兜底都明确不可达应硬判')
+  assert.equal(r.status, 'dead')
+  assert.equal(r.evidence.failureReason, 'dns')
+  assert.equal(r.evidence.stage, 'fast_scan')
+})
+ta('快扫：非代理 socket 失败但 HTTP 兜底可达→放行不误杀（修端口误杀）', async () => {
+  // 场景：主页443 socket 拒绝，但 searchUrl 走8080实际可用——不能误判 dead
+  const deps = {
+    connect: async () => ({ ok: false, reason: 'ECONNREFUSED' }),
+    getProxy: () => '',
+    fetchWithTimeout: async () => ({ status: 200, ok: true }),
+    readText: async () => '<html>alive</html>'
+  }
+  const r = await checker.fastScan('home.example.com', 443, {
+    bookSourceUrl: 'https://home.example.com',
+    searchUrl: 'http://home.example.com:8080/s?q={{key}}'
+  }, {}, deps)
+  assert.equal(r, null, 'socket失败但searchUrl HTTP兜底可达应放行，不误杀可用源')
+})
+ta('快扫：非代理 socket 失败、HTTP 兜底403也算活着→放行', async () => {
+  const deps = {
+    connect: async () => ({ ok: false, reason: 'ECONNREFUSED' }),
+    getProxy: () => '',
+    fetchWithTimeout: async () => ({ status: 403, ok: false }),
+    readText: async () => 'blocked'
+  }
+  const r = await checker.fastScan('home403.example.com', 443, {
+    bookSourceUrl: 'https://home403.example.com',
+    searchUrl: 'http://home403.example.com:8080/s?q={{key}}'
+  }, {}, deps)
+  assert.equal(r, null, 'HTTP兜底拿到403说明域名活，交完整链路按anti_bot分类')
+})
+ta('快扫：socket 超时放行（不误伤慢源）', async () => {
+  const deps = { connect: async () => ({ ok: false, reason: 'timeout' }) }
+  const r = await checker.fastScan('fast-slow.example.com', 443, { bookSourceUrl: 'https://fast-slow.example.com' }, {}, deps)
+  assert.equal(r, null, 'socket 超时不算硬失败，放行')
+})
+ta('快扫：HTTP 兜底拿到 403 也算域名活，放行进完整链路分类', async () => {
+  const deps = {
+    connect: async () => ({ ok: false, reason: 'ECONNREFUSED' }),
+    getProxy: () => 'http://proxy.example.invalid:8080',
+    fetchWithTimeout: async () => ({ status: 403, ok: false }),
+    readText: async () => 'blocked'
+  }
+  const r = await checker.fastScan('fast-proxy.example.com', 443, { bookSourceUrl: 'https://fast-proxy.example.com' }, {}, deps)
+  assert.equal(r, null, '代理环境下 HTTP 拿到响应即域名活，403 交完整链路按 anti_bot 分类')
+})
+ta('快扫：8s 硬截止超时放行（Promise.race 兜底）', async () => {
+  const deps = { connect: () => new Promise(() => {}) } // 永不 resolve
+  const r = await checker.fastScan('fast-hang.example.com', 443, { bookSourceUrl: 'https://fast-hang.example.com' }, { fastScanTimeoutMs: 60, fastScanSocketMs: 30 }, deps)
+  assert.equal(r, null, '硬截止超时必须放行，不能卡死')
 })
 t('退避阶梯 1/6/24/72/168', () => {
   assert.deepEqual(checker.COOL_DOWN_HOURS, [1, 6, 24, 72, 168])
@@ -450,11 +515,13 @@ t('dueKind：退避未到期跳过，到期复查', () => {
   const due = mkSource('b', 'weak', now - 10 * 86400000, { failCount: 1, lastFailAt: now - 7 * 3600000, retryAfterHours: 6 })
   assert.equal(checkPlan.dueKind(due, {}, now), 'retry', '退避已到，复查')
 })
-t('dueKind：引擎测不了的状态不参与轮测', () => {
+t('dueKind：引擎能力边界状态不参与轮测（blocked 已放出进复检）', () => {
   const now = 1700000000000
-  for (const st of ['needs_interaction', 'unsupported', 'js_error', 'uncheckable', 'blocked']) {
+  for (const st of ['needs_interaction', 'unsupported', 'js_error', 'uncheckable']) {
     assert.equal(checkPlan.dueKind(mkSource('x', st, 0), {}, now), null, st + ' 应跳过')
   }
+  // blocked 不再是能力边界：到期后应进复检
+  assert.equal(checkPlan.dueKind(mkSource('x', 'blocked', now - 8 * 86400000), {}, now), 'expiredBlocked')
 })
 t('dueKind：领取冷却 nextCheckAt 未到不重复领', () => {
   const now = 1700000000000
@@ -483,6 +550,28 @@ t('selectCheckTargets：稳态切换复检优先', () => {
   const picked = checkPlan.selectCheckTargets(pool, { batchSize: 20, pendingSteadyThreshold: 200 }, now)
   const expired = picked.filter(s => s._meta.health.status === 'ok').length
   assert.ok(expired >= 12, '稳态期复检应占约 60%')
+})
+// 失效源固化分级复检：weak/blocked > ok > dead/invalid，pending 仍最前
+t('selectCheckTargets：复检优先级 weak/blocked > ok > dead/invalid', () => {
+  const now = 1700000000000
+  const old = now - 40 * 86400000 // 远超各 TTL，全部到期
+  const pool = [
+    mkSource('tomb', 'dead', old), mkSource('ok1', 'ok', old),
+    mkSource('weak1', 'weak', old), mkSource('block1', 'blocked', old)
+  ]
+  const picked = checkPlan.selectCheckTargets(pool, { batchSize: 4, pendingSteadyThreshold: 200 }, now)
+  assert.equal(picked.length, 4)
+  const statuses = picked.map(s => s._meta.health.status)
+  assert.ok(statuses.indexOf('weak') < statuses.indexOf('ok'), 'weak 应排在 ok 前')
+  assert.ok(statuses.indexOf('blocked') < statuses.indexOf('ok'), 'blocked 应排在 ok 前')
+  assert.ok(statuses.indexOf('ok') < statuses.indexOf('dead'), 'ok 应排在 dead(墓碑) 前')
+})
+t('selectCheckTargets：pending 未测源仍排最前（FIFO）', () => {
+  const now = 1700000000000
+  const old = now - 40 * 86400000
+  const pool = [mkSource('dead1', 'dead', old), mkSource('weak1', 'weak', old), mkSource('pending1', 'pending', 0)]
+  const picked = checkPlan.selectCheckTargets(pool, { batchSize: 3, pendingSteadyThreshold: 200 }, now)
+  assert.equal(picked[0]._meta.health.status, 'pending', 'pending 应排第一')
 })
 t('markClaimed：领取后写 nextCheckAt 且计数正确', () => {
   const now = 1700000000000

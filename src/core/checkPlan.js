@@ -12,6 +12,7 @@ const facets = require('./facets')
 
 const DEFAULTS = {
   okTtlDays: 7, weakTtlDays: 3, deadTtlDays: 30, invalidTtlDays: 30,
+  // blocked 复用 weak 的短期复检（最可能自愈/稍修即用），不新增配置参数
   claimCooldownHours: 24,
   maxPerDomainPerBatch: 12,
   maxPerDomainPerDay: 40,
@@ -20,8 +21,8 @@ const DEFAULTS = {
   steadyPending: 0.2, steadyExpired: 0.6
 }
 const DAY_MS = 86400000
-// 不参与常规轮测：引擎能力边界类
-const SKIP_STATUSES = new Set(['needs_interaction', 'unsupported', 'js_error', 'uncheckable', 'blocked'])
+// 不参与常规轮测：引擎能力边界类（blocked 不是能力边界，是"最可能自愈"的复检对象，已移出）
+const SKIP_STATUSES = new Set(['needs_interaction', 'unsupported', 'js_error', 'uncheckable'])
 
 function health(s) { return (s && s._meta && s._meta.health) || {} }
 function num(v, d) { const n = Number(v); return Number.isFinite(n) ? n : d }
@@ -36,7 +37,7 @@ function claimedToday(s, now) {
 
 /**
  * 判定一条源此刻是否该测、属于哪一层。
- * @returns {null|'pending'|'retry'|'expiredOk'|'expiredWeak'|'tombstone'} null=本轮不测
+ * @returns {null|'pending'|'retry'|'expiredOk'|'expiredWeak'|'expiredBlocked'|'tombstone'} null=本轮不测
  */
 function dueKind(s, cfg, now) {
   now = Number(now) || Date.now()
@@ -57,10 +58,16 @@ function dueKind(s, cfg, now) {
 
   if (st === 'pending') return 'pending'
   if (SKIP_STATUSES.has(st)) return null
-  if (st === 'ok' || st === 'weak') {
+  if (st === 'ok' || st === 'weak' || st === 'blocked') {
     const checkedAt = Number(h.checkedAt) || 0
-    const days = ttlOf(st, st === 'ok' ? DEFAULTS.okTtlDays : DEFAULTS.weakTtlDays)
-    if (!checkedAt || now - checkedAt >= days * DAY_MS) return st === 'ok' ? 'expiredOk' : 'expiredWeak'
+    // blocked 复用 weak 的短期 TTL（self-heal 最可能），不新增配置参数
+    const ttlKey = st === 'ok' ? 'ok' : 'weak'
+    const defDays = st === 'ok' ? DEFAULTS.okTtlDays : DEFAULTS.weakTtlDays
+    const days = ttlOf(ttlKey, defDays)
+    if (!checkedAt || now - checkedAt >= days * DAY_MS) {
+      if (st === 'ok') return 'expiredOk'
+      return st === 'weak' ? 'expiredWeak' : 'expiredBlocked'
+    }
     return null
   }
   if (st === 'dead' || st === 'invalid') {
@@ -84,7 +91,7 @@ function selectCheckTargets(pool, cfg, now) {
   const batchSize = Math.max(1, num(cfg.batchSize, 150))
   const maxBatch = num(cfg.maxPerDomainPerBatch, DEFAULTS.maxPerDomainPerBatch)
   const maxDay = num(cfg.maxPerDomainPerDay, DEFAULTS.maxPerDomainPerDay)
-  const groups = { pending: [], retry: [], expiredOk: [], expiredWeak: [], tombstone: [] }
+  const groups = { pending: [], retry: [], expiredBlocked: [], expiredWeak: [], expiredOk: [], tombstone: [] }
   for (const s of pool || []) {
     const k = dueKind(s, cfg, now)
     if (k) groups[k].push(s)
@@ -122,14 +129,22 @@ function selectCheckTargets(pool, cfg, now) {
     const chosen = new Set(picked)
     for (let i = arr.length - 1; i >= 0; i--) if (chosen.has(arr[i])) arr.splice(i, 1)
   }
-  // 先按比例取三类，再用剩余名额补齐（避免某类不足时批次不满）
+  // 先按比例取 pending + 复检三类，再用剩余名额补齐（避免某类不足时批次不满）。
+  // 复检优先级（用户拍板）：weak/blocked（最可能自愈或稍修即用）> ok（防悄悄失效）> dead/invalid（墓碑，低频扫）。
+  // pending 未测源仍排最前（同层 checkedAt 升序 = 先进先出），这条不动。
   take(groups.pending, wantPending)
-  take(groups.expiredOk, wantExpired)
+  // 复检三类共享 wantExpired 配额（不是每类各取一份），避免突破复检比例
+  let expiredBudget = wantExpired
+  for (const k of ['expiredBlocked', 'expiredWeak', 'expiredOk']) {
+    if (expiredBudget <= 0) break
+    const before = picked.length
+    take(groups[k], expiredBudget)
+    expiredBudget -= (picked.length - before)
+  }
   take(groups.retry, batchSize - picked.length) // 退避到期优先补位
-  take(groups.expiredWeak, batchSize - picked.length)
+  for (const k of ['expiredBlocked', 'expiredWeak', 'expiredOk']) take(groups[k], batchSize - picked.length)
   take(groups.pending, batchSize - picked.length)
-  take(groups.expiredOk, batchSize - picked.length)
-  take(groups.tombstone, batchSize - picked.length)
+  take(groups.tombstone, batchSize - picked.length) // 墓碑最后、低频扫
   return picked.slice(0, batchSize)
 }
 

@@ -13,8 +13,8 @@
 
 const net = require('./net')
 const { sanitizeDetail } = require('./privacy')
-const { isPureJsSearchUrl } = require('./ruleEngine')
 const rule = require('./ruleEngine')
+const { isPureJsSearchUrl } = require('./ruleEngine')
 const sand = require('../sandbox/sand')
 const store = require('./store')
 const { pushLog } = require('./log')
@@ -118,6 +118,133 @@ async function jsDomainFallback(source, cfg, host, url) {
     status: 'weak',
     detail: '纯 JS 源：域名可达但引擎无法执行 JS，站点存活待人工校验',
     evidence: { failureReason: 'js_engine_capability', jsPure: true, domainReachable: true }
+  }
+}
+
+/**
+ * 快扫阶段（方案 Top5 第5条）：域名层 socket 可达探测，抄 Legado isDomainReachable 的 2s/1.6s。
+ * 设计铁律——快扫只做「域名不可达」的硬判，绝不因 HTTP 异常一刀切判死：
+ *  - socket 通 → 直接放行，进完整链路；
+ *  - socket 不通 → 走一次带书源 header 的 HTTP GET 兜底（代理环境 socket 常被拦）；
+ *  - 仅「明确不可达」（DNS 失败 / 连接拒绝）才硬判失败并给 failureReason；
+ *  - 超时、403/429/5xx、挑战页等【一律放行】进完整链路按既有分类处理，不误伤。
+ * 8s 硬截止：整体用 Promise.race 限时，超时即放行（宁可慢判，不可误杀）。
+ * deps 是可注入的网络 seam（单测用它 mock，不真联网）：{ connect, fetchWithTimeout, readText, getProxy, isPrivateIp }。
+ */
+function depsFrom(deps) {
+  const d = deps || {}
+  return {
+    connect: d.connect,
+    __connectInjected: typeof d.connect === 'function',
+    fetchWithTimeout: d.fetchWithTimeout || net.fetchWithTimeout,
+    readText: d.readText || net.readText,
+    getProxy: d.getProxy || net.getProxy,
+    isPrivateIp: d.isPrivateIp || net.isPrivateIp
+  }
+}
+
+/**
+ * 单次裸 TCP 探测；返回 {ok, hard} —— hard=true 表示明确不可达（DNS失败/连接拒绝），
+ * timeout 不算 hard（可能只是被限速/代理拦），交给 HTTP 兜底或完整链路。
+ */
+async function tcpProbe(host, port, timeoutMs, d) {
+  const reason = await (typeof d.connect === 'function' && d.__connectInjected
+    ? d.connect(host, port, timeoutMs)
+    : new Promise((resolve) => {
+      let settled = false
+      const done = (r) => { if (!settled) { settled = true; resolve(r) } }
+      try {
+        const netmod = require('node:net')
+        const socket = netmod.connect({ host, port, timeout: timeoutMs })
+        socket.once('connect', () => { try { socket.destroy() } catch (e) {} done({ ok: true, reason: '' }) })
+        socket.once('error', (e) => { try { socket.destroy() } catch (x) {} done({ ok: false, reason: String(e && e.code || e.message || '') }) })
+        socket.once('timeout', () => { try { socket.destroy() } catch (x) {} done({ ok: false, reason: 'timeout' }) })
+      } catch (e) { done({ ok: false, reason: String(e && e.code || e.message || '') }) }
+    }))
+  const hard = /ENOTFOUND|EAI_AGAIN|EADDRNOTAVAIL|ENETUNREACH|EHOSTUNREACH|ECONNREFUSED/i.test(reason.reason)
+  return { ok: reason.ok, hard, reason: reason.reason }
+}
+
+/**
+ * 快扫主函数。返回 null=放行进完整链路；非 null=硬失败结果（含 status/evidence.failureReason）。
+ * host/port 由调用方从 searchUrl 或 bookSourceUrl 解析好传入。
+ */
+async function fastScan(host, port, source, cfg, deps) {
+  const d = depsFrom(deps)
+  const socketMs = Math.min(2000, Math.max(200, Number(cfg && cfg.fastScanSocketMs) || 2000))
+  const hardMs = Math.min(8000, Math.max(socketMs + 100, Number(cfg && cfg.fastScanTimeoutMs) || 8000))
+  const deadline = Date.now() + hardMs
+
+  const run = async () => {
+    // 私网/回环直接拒绝（SSRF 防护口径与 doSearch 一致）
+    if (d.isPrivateIp(host)) return { status: 'blocked', detail: '快扫：目标解析到私网/回环，拒绝', evidence: { failureReason: 'private_host', stage: 'fast_scan' } }
+
+    let probe = await tcpProbe(host, port, socketMs, d)
+    if (probe.ok) return null // socket 通 → 域名活，放行
+
+    // socket 不通：若为明确不可达先记下；HTTP 兜底（代理环境 socket 常被拦）
+    // 明确不可达细分：DNS 类 → dns，连接拒绝/路由不可达 → network
+    const hardReason = probe.hard ? (/ENOTFOUND|EAI_AGAIN|NXDOMAIN|getaddrinfo/i.test(probe.reason) ? 'dns' : 'network') : ''
+    if (probe.reason === 'timeout') return null // 超时不算硬失败，放行（可能被限速/代理拦）
+
+    const proxy = d.getProxy()
+    if (proxy) {
+      // 代理环境：net.fetchWithTimeout 已按全局代理自动走隧道，无需改全局状态（workers 并发下避免竞态）。
+      // 仅明确不可达(DNS/连接拒绝)才硬判；拿到任何 HTTP 响应(含4xx/5xx)都算域名活 → 放行给完整链路分类。
+      const url = (source && (source.bookSourceUrl || source.searchUrl)) || ''
+      const r = await httpAlive(url, source, Math.min(3000, Math.max(100, deadline - Date.now())), d)
+      if (r === 'alive') return null
+      if (r === 'hard') return { status: 'dead', transient: true, detail: withReason('快扫：域名不可达（HTTP 兜底）', hardReason || 'dns'), evidence: { failureReason: hardReason || 'dns', stage: 'fast_scan' } }
+      return null // timeout / http 异常 / 无 URL → 放行
+    }
+    if (hardReason) {
+      // 非代理环境：socket 失败可能是「主页端口≠搜索端口」造成的误杀（如主页443拒绝、搜索走8080）。
+      // 先走一次 HTTP GET 兜底，探测 searchUrl/exploreUrl 的实际可达性：
+      //   alive(含403/429/5xx) → 域名活着，放行给完整链路按既有分类处理；
+      //   unknown(超时/无合法URL) → 无法确认不可达，同样放行，绝不误杀；
+      //   只有 HTTP 兜底也明确不可达(hard) → 才判 dead。
+      const src = source || {}
+      const probeUrl = [src.searchUrl, src.exploreUrl, src.bookSourceUrl]
+        .find(u => /^https?:\/\//i.test(String(u || ''))) || ''
+      const r = await httpAlive(probeUrl, src, Math.min(3000, Math.max(100, deadline - Date.now())), d)
+      if (r === 'hard') {
+        return { status: 'dead', transient: true, detail: withReason('快扫：域名不可达（socket+HTTP 兜底均失败）', hardReason), evidence: { failureReason: hardReason, stage: 'fast_scan' } }
+      }
+      return null // alive / unknown → 放行，不误杀
+    }
+    return null
+  }
+
+  let timer
+  try {
+    return await Promise.race([
+      run(),
+      new Promise((resolve) => { timer = setTimeout(() => resolve(null), hardMs) }) // 硬截止超时 → 放行
+    ])
+  } catch (e) { return null } // 快扫自身异常一律放行，绝不误伤
+  finally { if (timer) clearTimeout(timer) }
+}
+
+/** HTTP 兜底探测的细化：alive=拿到明确响应(含HTTP异常，放行)；hard=明确DNS/连接失败；其它放行 */
+async function httpAlive(url, source, tmo, d) {
+  if (!/^https?:\/\//i.test(String(url || ''))) return 'unknown'
+  let headers = { 'User-Agent': 'Mozilla/5.0 (Linux; Android 12)' }
+  try {
+    const h = JSON.parse((source && source.header) || '{}')
+    if (h && typeof h === 'object') headers = Object.assign(headers, h)
+  } catch (e) { /* header 非法用默认 UA */ }
+  try {
+    const res = await d.fetchWithTimeout(url, { method: 'GET', headers, redirect: 'follow' }, tmo)
+    if (res) {
+      // 任何 HTTP 响应（含 4xx/5xx/挑战页）都说明域名可达 → 放行给完整链路分类
+      if (d.readText) { try { await d.readText(res, tmo) } catch (e) {} }
+      return 'alive'
+    }
+    return 'unknown'
+  } catch (e) {
+    const msg = String(e && e.message || e || '')
+    if (/ENOTFOUND|getaddrinfo|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ECONNREFUSED/i.test(msg)) return 'hard'
+    return 'unknown' // timeout / 其它 → 放行
   }
 }
 
@@ -380,6 +507,25 @@ async function checkOne(source, cfg, kwConfig) {
   const pre = await precheck(source, cfg)
   if (pre.skip) return Object.assign(base, { status: pre.status, detail: sanitizeDetail(pre.detail || ''), evidence: pre.evidence || null })
 
+  // 快扫阶段（默认开）：先做域名层 socket 可达探测（8s 硬截止），只硬判「域名不可达」；
+  // 可达或结果不明确一律放行进完整链路。fastScan=false 可关闭（不改对外参数契约，默认行为更省时间）。
+  if (cfg && cfg.fastScan !== false && pre.host && !pre.searchJs) {
+    const siteUrl = String(source.bookSourceUrl || '')
+    let port = 80
+    try {
+      const u = new URL(siteUrl.includes('://') ? siteUrl : 'https://' + siteUrl)
+      port = Number(u.port) || (u.protocol === 'https:' ? 443 : 80)
+    } catch (e) {}
+    const scanned = await fastScan(pre.host, port, source, cfg, (cfg && cfg._fastScanDeps) || null)
+    if (scanned) {
+      scanned.checkedAt = base.checkedAt
+      scanned.revision = revision
+      scanned.id = base.id
+      scanned.name = base.name
+      return scanned
+    }
+  }
+
   // doSearch 上下文：JS 兜底用的 host/url + needs_interaction 收紧用的交互信号
   const ctx = { host: pre.host || '', url: source.bookSourceUrl || '', interactionSignal: !!pre.interactionSignal }
 
@@ -438,14 +584,20 @@ async function checkOne(source, cfg, kwConfig) {
   })
 }
 
-/** 批量测活（低频串行 + 断点续跑）；onResult 回调用于实时回写 */
+/**
+ * 批量测活（低频串行 + 断点续跑）；onResult 回调用于实时回写。
+ * workers 并发：默认 1（串行，保守起步，不改对外参数契约）；
+ * workers>1 时仅并发跑 checkOne 的"网络等待"部分，源间抖动仍逐个串、per-domain 限速由 net 层把控。
+ */
 async function checkAll(sources, cfg, kwConfig, onResult) {
   const force = !!(cfg && cfg.force)
   const done = force ? new Set() : store.loadedTodayIds()
   const results = []
   const exclude = cfg.excludeSources || []
   const now = Date.now()
-  for (const s of sources) {
+  const workers = Math.min(8, Math.max(1, Number(cfg && cfg.workers) || 1))
+  const queue = []
+  for (const s of sources || []) {
     if (done.has(s.bookSourceUrl)) continue
     if (exclude.some(x => (s.bookSourceUrl || '').includes(x))) continue
     // 退避期内跳过：瞬时失败后按 retryAfterHours 等待，避免每次全量都重测刚失败的源。
@@ -456,6 +608,10 @@ async function checkAll(sources, cfg, kwConfig, onResult) {
         if (now - Number(h.lastFailAt) < Number(h.retryAfterHours) * 3600 * 1000) continue
       }
     }
+    queue.push(s)
+  }
+
+  const processOne = async (s) => {
     let result
     try {
       result = await checkOne(s, cfg, kwConfig)
@@ -471,7 +627,18 @@ async function checkAll(sources, cfg, kwConfig, onResult) {
     // 源间抖动 + sleep，防风控
     if (cfg.jitterMs) await new Promise(r => setTimeout(r, jitter(0, cfg.jitterMs)))
   }
+
+  if (workers <= 1) {
+    for (const s of queue) await processOne(s)
+  } else {
+    let cursor = 0
+    const runners = []
+    for (let i = 0; i < Math.min(workers, queue.length); i++) {
+      runners.push((async () => { while (cursor < queue.length) { const s = queue[cursor++]; await processOne(s) } })())
+    }
+    await Promise.all(runners)
+  }
   return results
 }
 
-module.exports = { checkOne, checkAll, applyHealth, detectStaticList, backoffHours, precheck, doSearch, fullChainCheck, resolveMediaType, classifyFailure, jsDomainFallback, STATUS_RANK, VERIFIED, COOL_DOWN_HOURS }
+module.exports = { checkOne, checkAll, applyHealth, detectStaticList, backoffHours, precheck, doSearch, fullChainCheck, resolveMediaType, classifyFailure, jsDomainFallback, fastScan, tcpProbe, STATUS_RANK, VERIFIED, COOL_DOWN_HOURS }
