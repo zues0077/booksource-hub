@@ -22,6 +22,30 @@ function setRedirectResolver(fn) { redirectResolver = typeof fn === 'function' ?
 function resolveForRedirect(host) {
   return (redirectResolver || resolveHostIps)(host)
 }
+// DNS 硬超时（上层提前返回，避免测活线程干等 getaddrinfo 5 秒）；测试可注入 lookup
+const DNS_TIMEOUT_MS = 1500
+let dnsLookupOverride = null
+function setDnsLookup(fn) { dnsLookupOverride = typeof fn === 'function' ? fn : null }
+
+// 代理失败诊断标记（仅记录，不改任何判定）：fetchWithTimeout 回退直连时把原因挂到结果对象上
+const PROXY_FAILURE = Symbol('proxyFailure')
+function getProxyFailure(res) { return (res && typeof res === 'object') ? (res[PROXY_FAILURE] || null) : null }
+function classifyProxyFailure(e) {
+  const msg = String((e && e.message) || e || '')
+  const code = String((e && e.code) || '').toUpperCase()
+  if (/ERR_SSL|DECRYPTION|BAD_RECORD|CERT|SSL|TLS/i.test(msg) || /^ERR_SSL|^ERR_TLS/.test(code)) return 'proxyTlsBroken'
+  if (/超时|TIMEOUT|ETIMEDOUT/i.test(msg) || code === 'ETIMEDOUT') return 'proxyTimeout'
+  const cm = msg.match(/CONNECT\s*失败\s*:\s*(\d{3})/)
+  if (cm) {
+    const s = cm[1]
+    if (s === '407') return 'proxyAuth407'
+    if (s === '403') return 'proxyHttp403'
+    if (s === '502' || s === '503') return 'proxyHttp5xx'
+    return 'proxyConnectFail'
+  }
+  if (/ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|socket hang up/i.test(msg) || /^ECONN/.test(code)) return 'proxyConnectFail'
+  return 'proxyOther'
+}
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)) }
 
@@ -290,10 +314,12 @@ async function testProxy(proxyUrl, target, timeoutMs) {
 
 /** 带超时的 fetch（AbortController），支持自定义 headers / method / body；配置代理时走隧道 */
 async function fetchWithTimeout(url, opts = {}, timeoutMs = 15000) {
+  let proxyFailure = null
   if (HTTP_PROXY_URL) {
     try { return await proxyFetch(url, opts, timeoutMs) }
     catch (e) {
-      // 代理失败时回退直连（保证内网/直连可达目标仍可用）
+      // 代理失败时回退直连（保证内网/直连可达目标仍可用），但记下原因供诊断，不改判定
+      proxyFailure = classifyProxyFailure(e)
     }
   }
   const ac = new AbortController()
@@ -302,6 +328,7 @@ async function fetchWithTimeout(url, opts = {}, timeoutMs = 15000) {
     // 直连路径同样清洗书源 header，防伪头/非法 token 让原生 fetch 抛错崩溃
     const opts2 = opts.headers ? Object.assign({}, opts, { headers: sanitizeHeaders(opts.headers) }) : opts
     const res = await globalThis.fetch(url, Object.assign({ signal: ac.signal }, opts2))
+    if (proxyFailure) { try { Object.defineProperty(res, PROXY_FAILURE, { value: proxyFailure, enumerable: false }) } catch (e) {} }
     return res
   } finally {
     clearTimeout(t)
@@ -347,16 +374,26 @@ async function dohLookup(hostname, timeoutMs = 6000) {
   return result
 }
 
-/** 解析主机全部 A/AAAA（供私网/回环拦截用） */
+/** 解析主机全部 A/AAAA（供私网/回环拦截用）；带 1.5s 硬超时 + 错误分类 */
 async function resolveHostIps(hostname) {
   const h = String(hostname || '').trim().toLowerCase()
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h) || h.indexOf(':') !== -1) return { ok: true, ips: [h] }
+  const lookup = dnsLookupOverride || (() => require('node:dns').promises.lookup(h, { all: true }))
+  let timer = null
   try {
-    const dns = require('node:dns')
-    const list = await dns.promises.lookup(h, { all: true })
+    const timeout = new Promise((_, rej) => { timer = setTimeout(() => {
+      const e = new Error('dns lookup timeout'); e.code = 'ETIMEOUT'; rej(e)
+    }, DNS_TIMEOUT_MS) })
+    const list = await Promise.race([Promise.resolve().then(lookup), timeout])
     return { ok: true, ips: list.map(x => x.address) }
   } catch (e) {
-    return { ok: false, ips: [] }
+    const code = String((e && e.code) || '').toUpperCase()
+    // ENOTFOUND/NXDOMAIN = 域名不存在；EAI_AGAIN/ETIMEOUT = 查询超时/临时失败
+    const reason = /ENOTFOUND|NXDOMAIN|EAI_NOTFOUND/.test(code) ? 'dns_no_such_host'
+      : /EAI_AGAIN|ETIMEOUT|ETRYAGAIN/.test(code) ? 'dns_timeout' : 'dns_error'
+    return { ok: false, ips: [], reason }
+  } finally {
+    if (timer) clearTimeout(timer)
   }
 }
 
@@ -385,5 +422,6 @@ module.exports = {
   UA, sleep, normalizeHost, sanitizeHeaders, setRateLimit, rateLimitAcquire,
   fetchWithTimeout, readText, dohLookup, resolveHostIps, isPrivateIp,
   setProxy, getProxy, proxyFetch, testProxy,
-  setRedirectResolver
+  setRedirectResolver, setDnsLookup, DNS_TIMEOUT_MS,
+  getProxyFailure, classifyProxyFailure
 }

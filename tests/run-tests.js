@@ -1950,6 +1950,66 @@ ta('TLS崩溃回归：单条TLS失败不影响并发的其它请求', async () =
   }
 })
 
+// DNS硬超时 + 代理失败细分（全mock不联网）
+ta('DNS硬超时：lookup卡住→1.5s内返回dns_timeout，不干等', async () => {
+  net.setDnsLookup(() => new Promise(() => {})) // 永不 resolve
+  const t0 = Date.now()
+  try {
+    const r = await net.resolveHostIps('slow.example.com')
+    const ms = Date.now() - t0
+    assert.equal(r.ok, false)
+    assert.equal(r.reason, 'dns_timeout')
+    assert.deepEqual(r.ips, [])
+    assert.ok(ms < 3000, '应在1.5s左右提前返回，不干等5s（实际 ' + ms + 'ms）')
+  } finally { net.setDnsLookup(null) }
+})
+ta('DNS错误分类：ENOTFOUND→dns_no_such_host，EAI_AGAIN→dns_timeout', async () => {
+  try {
+    net.setDnsLookup(() => { const e = new Error('getaddrinfo ENOTFOUND'); e.code = 'ENOTFOUND'; throw e })
+    const r1 = await net.resolveHostIps('missing.example.com')
+    assert.equal(r1.reason, 'dns_no_such_host')
+    net.setDnsLookup(() => { const e = new Error('getaddrinfo EAI_AGAIN'); e.code = 'EAI_AGAIN'; throw e })
+    const r2 = await net.resolveHostIps('temp.example.com')
+    assert.equal(r2.reason, 'dns_timeout')
+  } finally { net.setDnsLookup(null) }
+})
+ta('代理失败细分：代理403回退直连成功→带标记但内容/状态不变', async () => {
+  const http = require('node:http')
+  const origGet = net.getProxy
+  const origFetch = globalThis.fetch
+  const oHttp = http.request
+  // CONNECT 返回 403 → proxyFetch reject('代理 CONNECT 失败: 403') → 回退直连
+  http.request = () => ({
+    on(ev, fn) { if (ev === 'connect') this._connect = fn; return this },
+    end() { if (this._connect) setImmediate(() => this._connect({ statusCode: 403 }, {})) }
+  })
+  net.setProxy('http://proxy.example.invalid:8080')
+  globalThis.fetch = async () => ({ status: 200, ok: true })
+  try {
+    const res = await net.fetchWithTimeout('https://aikan.example.com/s?q=x', {}, 1000)
+    assert.equal(res.status, 200, '判定/状态不变')
+    assert.equal(net.getProxyFailure(res), 'proxyHttp403')
+  } finally {
+    globalThis.fetch = origFetch
+    net.setProxy(origGet())
+    http.request = oHttp
+  }
+})
+ta('代理失败细分：正常路径无代理失败标记', async () => {
+  const origGet = net.getProxy
+  const origFetch = globalThis.fetch
+  net.setProxy('') // 无代理
+  globalThis.fetch = async () => ({ status: 200, ok: true })
+  try {
+    const res = await net.fetchWithTimeout('http://ok.example.com/', {}, 1000)
+    assert.equal(res.status, 200)
+    assert.equal(net.getProxyFailure(res), null, '无代理不应有失败标记')
+  } finally {
+    globalThis.fetch = origFetch
+    net.setProxy(origGet())
+  }
+})
+
 // 修301误判：proxyFetch 跟随重定向（全 mock，验证最终拿到 200 内容而非原始 302）
 ta('proxyFetch：302 跟随 Location 拿到最终200（不再把跳转判失败）', async () => {
   const http = require('node:http')
