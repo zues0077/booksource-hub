@@ -19,6 +19,25 @@ const dnsCache = new Map()        // hostname -> { at, nx, ips }
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)) }
 
+/**
+ * 清洗书源 header（可能来自浏览器抓包，含 HTTP/2 伪头 :authority/:method/... 或非法 token 键名）。
+ * Node 的 setHeader / 原生 fetch 对这些会抛 ERR_INVALID_HTTP_TOKEN 导致进程崩溃，必须在传给
+ * http.request / fetch 前过滤掉。正常 header 键名与值完全不变（不误伤）。
+ */
+const HTTP_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
+function sanitizeHeaders(headers) {
+  if (!headers || typeof headers !== 'object' || Array.isArray(headers)) return {}
+  const out = {}
+  for (const k of Object.keys(headers)) {
+    const v = headers[k]
+    if (v == null) continue                    // 剔除 undefined/null
+    if (k.startsWith(':')) continue            // HTTP/2 伪头 :authority/:method/:path/:scheme
+    if (!HTTP_TOKEN_RE.test(k)) continue       // 非法 token 字符（空格/括号/控制字符等）
+    out[k] = v
+  }
+  return out
+}
+
 function normalizeHost(urlOrHost) {
   try {
     const u = String(urlOrHost).includes('://') ? new URL(urlOrHost) : new URL('http://' + urlOrHost)
@@ -76,7 +95,7 @@ function proxyFetch(url, opts, timeoutMs, proxyOverride) {
     const isHttps = target.protocol === 'https:'
     const port = Number(target.port) || (isHttps ? 443 : 80)
     const method = opts.method || 'GET'
-    const headers = Object.assign({}, opts.headers || {})
+    const headers = sanitizeHeaders(opts.headers)
 
     const finish = (socket) => {
       const transport = isHttps ? tls.connect({ socket, servername: target.hostname }) : socket
@@ -215,7 +234,9 @@ async function fetchWithTimeout(url, opts = {}, timeoutMs = 15000) {
   const ac = new AbortController()
   const t = setTimeout(() => { try { ac.abort() } catch (e) {} }, timeoutMs)
   try {
-    const res = await globalThis.fetch(url, Object.assign({ signal: ac.signal }, opts))
+    // 直连路径同样清洗书源 header，防伪头/非法 token 让原生 fetch 抛错崩溃
+    const opts2 = opts.headers ? Object.assign({}, opts, { headers: sanitizeHeaders(opts.headers) }) : opts
+    const res = await globalThis.fetch(url, Object.assign({ signal: ac.signal }, opts2))
     return res
   } finally {
     clearTimeout(t)
@@ -290,7 +311,7 @@ function isPrivateIp(ip) {
 }
 
 module.exports = {
-  UA, sleep, normalizeHost, setRateLimit, rateLimitAcquire,
+  UA, sleep, normalizeHost, sanitizeHeaders, setRateLimit, rateLimitAcquire,
   fetchWithTimeout, readText, dohLookup, resolveHostIps, isPrivateIp,
   setProxy, getProxy, proxyFetch, testProxy
 }

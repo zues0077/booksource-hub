@@ -211,6 +211,22 @@ t('classifyFailure：HTTP 与反爬挑战分类', () => {
   assert.equal(checker.classifyFailure({ httpStatus: 503 }), 'http_5xx')
   assert.equal(checker.classifyFailure({ page: '<title>Just a moment...</title>' }), 'anti_bot')
 })
+// P0 崩溃修复：书源 header 伪头清洗（不误伤正常 header）
+t('sanitizeHeaders：过滤伪头/非法token/null，正常header原样保留', () => {
+  const out = net.sanitizeHeaders({
+    ':authority': 'a.com', ':method': 'GET', ':path': '/', ':scheme': 'https',
+    'User-Agent': 'Mozilla/5.0', 'X-Custom': 'v',
+    'bad header': 'x', 'bad(key)': 'y',
+    'X-Null': null, 'X-Undef': undefined
+  })
+  assert.equal(out[':authority'], undefined, '伪头应被过滤')
+  assert.equal(out['bad header'], undefined, '含空格的非法键名应被过滤')
+  assert.equal(out['bad(key)'], undefined, '含括号的非法键名应被过滤')
+  assert.equal(out['X-Null'], undefined, 'null 值剔除')
+  assert.equal(out['X-Undef'], undefined, 'undefined 值剔除')
+  assert.equal(out['User-Agent'], 'Mozilla/5.0', '正常 header 原样保留')
+  assert.equal(out['X-Custom'], 'v', '正常 header 原样保留')
+})
 t('版本保护：过期结果被丢弃', () => {
   const src = { bookSourceName: 'X', _meta: { sha256: 'NEW', health: { status: 'dead', revision: 'OLD', checkedAt: 0 } } }
   const changed = checker.applyHealth(src, { status: 'ok', revision: 'OLD', detail: 'stale', checkedAt: 1 }, {})
@@ -1549,6 +1565,68 @@ ta('net：不同 host 的 acquire 互不阻塞', async () => {
   const elapsed = Date.now() - t0
   assert.ok(elapsed < 300, `不同 host 不应互相等待，实际 ${elapsed}ms`)
   await p1 // 收尾，避免悬空 promise
+})
+
+// P0 崩溃修复回归：书源 header 含 HTTP/2 伪头时 proxyFetch 不抛错、伪头被过滤
+ta('proxyFetch：带 :authority 伪头的书源 header 不崩溃且被清洗（http 路径）', async () => {
+  const http = require('node:http')
+  const orig = http.request
+  let captured = null
+  http.request = (opts, cb) => {
+    captured = opts.headers
+    const req = { on() { return this }, write() {}, end() {} }
+    // 模拟响应：next tick 回调 res，再触发 data/end
+    if (cb) setImmediate(() => {
+      const res = { statusCode: 200, headers: {}, on(ev, fn) { if (ev === 'data') setImmediate(() => fn(Buffer.from('ok'))); if (ev === 'end') setImmediate(() => fn()); return this } }
+      cb(res)
+    })
+    return req
+  }
+  try {
+    const res = await net.proxyFetch('http://src.example.com/s?q=x', {
+      headers: { ':authority': 'src.example.com', ':method': 'GET', 'User-Agent': 'Mozilla/5.0' }
+    }, 1000, 'http://proxy.example.invalid:8080')
+    assert.equal(res.status, 200)
+    assert.ok(captured, '应捕获到最终 headers')
+    assert.equal(captured[':authority'], undefined, '伪头不应进入 http.request')
+    assert.equal(captured['User-Agent'], 'Mozilla/5.0', '正常 header 保留')
+  } finally { http.request = orig }
+})
+ta('proxyFetch：https 路径 finish() 的伪头同样被清洗（崩溃栈回归）', async () => {
+  const http = require('node:http')
+  const https = require('node:https')
+  const tls = require('node:tls')
+  const oHttp = http.request, oHttps = https.request, oTls = tls.connect
+  let captured = null
+  // CONNECT 请求 mock：end() 时触发 connect 回调
+  http.request = () => {
+    const cReq = {
+      on(ev, fn) { if (ev === 'connect') this._connect = fn; return this },
+      end() { if (this._connect) setImmediate(() => this._connect({ statusCode: 200 }, {})) }
+    }
+    return cReq
+  }
+  // tls.connect mock：避免用假 socket 触发内部 JSStreamSocket 崩溃
+  tls.connect = (opts) => opts.socket
+  // finish() 里的 https.request mock：捕获 headers
+  https.request = (opts, cb) => {
+    captured = opts.headers
+    const req = { on() { return this }, write() {}, end() {} }
+    if (cb) setImmediate(() => {
+      const res = { statusCode: 200, headers: {}, on(ev, fn) { if (ev === 'data') setImmediate(() => fn(Buffer.from('ok'))); if (ev === 'end') setImmediate(() => fn()); return this } }
+      cb(res)
+    })
+    return req
+  }
+  try {
+    const res = await net.proxyFetch('https://src.example.com/s?q=x', {
+      headers: { ':authority': 'src.example.com', ':scheme': 'https', 'X-Test': 'v' }
+    }, 1000, 'http://proxy.example.invalid:8080')
+    assert.equal(res.status, 200)
+    assert.ok(captured, '应捕获到 finish() 最终 headers')
+    assert.equal(captured[':authority'], undefined, '伪头不应进入 https.request（原崩溃点）')
+    assert.equal(captured['X-Test'], 'v', '正常 header 保留')
+  } finally { http.request = oHttp; https.request = oHttps; tls.connect = oTls }
 })
 
 // 统一执行异步断言
