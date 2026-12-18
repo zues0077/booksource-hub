@@ -868,31 +868,38 @@ t('category.effectiveCategory：投射 discoveryOnly 标识', () => {
   assert.equal(category.effectiveCategory({ searchUrl: 'http://a.com/s', _meta: {} }).discoveryOnly, false)
 })
 
-t('exportDiscovery：失效豁免（no_url）+ 仅发现型标签，真失效仍排除', () => {
+t('exportDiscovery：结构分类与测活状态无关（pending/各status全纳入），只按治理排除', () => {
   const mk = (url, status, extra) => Object.assign({
     bookSourceUrl: url, bookSourceName: 'x', searchUrl: '',
     exploreUrl: 'http://x.com/list-{{page}}', ruleExplore: { bookList: '.item' },
-    _meta: { health: { status } }
+    _meta: status ? { health: { status } } : {}
   }, extra || {})
   const pool = [
+    mk('http://pending.com', 'pending'),          // 未测活（线上128条就是这种）——必须纳入
     mk('http://ok.com', 'ok'),
     mk('http://weak.com', 'weak'),
+    mk('http://nohealth.com', null),              // 无 health 记录——必须纳入
     mk('http://no-url.com', 'invalid', { _meta: { health: { status: 'invalid', evidence: { failureReason: 'no_url' } } } }),
+    mk('http://http4xx.com', 'invalid', { _meta: { health: { status: 'invalid', evidence: { failureReason: 'http_4xx' } } } }),
+    mk('http://neterr.com', 'dead', { _meta: { health: { status: 'dead', evidence: { failureReason: 'network' } } } }), // 搜索口径误判的真失效也纳入
+    mk('http://blocked.com', 'blocked'),
     mk('http://interact.com', 'needs_interaction'),
-    mk('http://truedead.com', 'dead', { _meta: { health: { status: 'dead', evidence: { failureReason: 'dns' } } } }), // 真失效：不豁免
-    mk('http://blocked.com', 'blocked'), // 其它失效：不发布
+    mk('http://unsup.com', 'unsupported'),
     Object.assign(mk('http://searchable.com', 'ok'), { searchUrl: 'http://searchable.com/s?q={{key}}' }), // 能搜索：不是纯发现型
-    Object.assign(mk('http://banned.com', 'ok'), { _meta: { health: { status: 'ok' }, manual: { blacklisted: true } } }) // 拉黑：不发布
+    mk('http://banned.com', 'ok', { _meta: { health: { status: 'ok' }, manual: { blacklisted: true } } }),   // 拉黑：治理排除
+    mk('http://disabled.com', 'ok', { _meta: { health: { status: 'ok' }, manual: { disabled: true } } })     // 停用：治理排除
   ]
   const out = publisher.exportDiscovery(pool)
   const urls = out.map(s => s.bookSourceUrl)
-  assert.ok(urls.includes('http://ok.com') && urls.includes('http://weak.com'))
-  assert.ok(urls.includes('http://no-url.com'), 'invalid+no_url 应豁免发布（搜索口径误判）')
-  assert.ok(urls.includes('http://interact.com'), 'needs_interaction 的纯发现型也应发布')
-  assert.ok(!urls.includes('http://truedead.com'), '真 dead(dns) 不豁免')
-  assert.ok(!urls.includes('http://blocked.com'), 'blocked 不发布')
+  // 所有纯发现型源（无论 status）都纳入
+  for (const u of ['http://pending.com', 'http://ok.com', 'http://weak.com', 'http://nohealth.com', 'http://no-url.com', 'http://http4xx.com', 'http://neterr.com', 'http://blocked.com', 'http://interact.com', 'http://unsup.com']) {
+    assert.ok(urls.includes(u), u + ' 是纯发现型源，应纳入（不受测活状态影响）')
+  }
+  // 只有非发现型 / 治理排除的才不纳入
   assert.ok(!urls.includes('http://searchable.com'), '能搜索的源不是纯发现型')
-  assert.ok(!urls.includes('http://banned.com'), '拉黑源不发布')
+  assert.ok(!urls.includes('http://banned.com'), '拉黑源治理排除')
+  assert.ok(!urls.includes('http://disabled.com'), '停用源治理排除')
+  assert.equal(out.length, 10)
   for (const s of out) {
     assert.equal(s.discoveryOnly, true)
     assert.equal(s.tag, '仅发现')
@@ -901,7 +908,7 @@ t('exportDiscovery：失效豁免（no_url）+ 仅发现型标签，真失效仍
   }
 })
 
-t('publisher：纯发现型源进 sources-discovery + 订阅标签，不进主 sources.json/待验/主分类，失效豁免生效', () => {
+t('publisher：纯发现型源（含pending）全进 sources-discovery + 订阅标签，不进主 sources.json/待验/主分类', () => {
   const fs = require('node:fs')
   const path = require('node:path')
   const os = require('node:os')
@@ -916,31 +923,33 @@ t('publisher：纯发现型源进 sources-discovery + 订阅标签，不进主 s
       _meta: { health: { status }, mediaType: 'text', audience: 'adult', tags: [], facets: { grade: 'adult', female: true } }
     }, extra || {})
     store.savePool('sources', [
-      mk('http://disc1.com', 'ok'),
-      mk('http://disc2.com', 'invalid', { _meta: { health: { status: 'invalid', evidence: { failureReason: 'no_url' } }, mediaType: 'text', facets: { grade: 'adult', female: true } } }),
+      mk('http://disc-ok.com', 'ok'),
+      mk('http://disc-pending.com', 'pending'),   // 线上bug：128条未测活源曾被漏发
+      mk('http://disc-http4xx.com', 'invalid', { _meta: { health: { status: 'invalid', evidence: { failureReason: 'http_4xx' } }, mediaType: 'text', facets: { grade: 'adult', female: true } } }),
       mk('http://normal.com', 'ok', { searchUrl: 'http://normal.com/s?q={{key}}', exploreUrl: '', ruleExplore: null })
     ])
     store.savePool('subscriptions', []); store.savePool('rules', [])
     const m = publisher.publishAll()
-    // 主发布只含 ok 的普通源；两条纯发现型（含失效豁免那条）不进主 sources.json
+    // 主发布只含 ok 的普通源；三条纯发现型（ok/pending/invalid）都不进主 sources.json
     assert.equal(m.files['sources.json'].count, 1)
     const main = store.readJson(store.dataPath('publish', 'sources.json'), [])
     assert.deepEqual(main.map(s => s.bookSourceUrl), ['http://normal.com'])
-    // 纯发现型独立文件 + 订阅标签（两条：ok 与 invalid+no_url 豁免）
-    assert.equal(m.files['sources-discovery.json'].count, 2)
+    // 纯发现型独立文件 + 订阅标签（3条：ok、pending、invalid+http4xx 全部纳入）
+    assert.equal(m.files['sources-discovery.json'].count, 3, 'pending/失效判定的发现型源都应纳入')
     assert.ok(m.subscribe['sources-discovery.json'], '应有仅发现订阅')
     assert.equal(m.subscribe['sources-discovery.json'].label, '仅发现书源')
     const disc = store.readJson(store.dataPath('publish', 'sources-discovery.json'), [])
-    assert.equal(disc.length, 2)
+    assert.equal(disc.length, 3)
     assert.ok(disc.every(s => s.discoveryOnly === true && s.tag === '仅发现'))
-    assert.ok(disc.some(s => s.bookSourceUrl === 'http://disc2.com'), 'invalid+no_url 的纯发现型应被发布')
+    assert.ok(disc.some(s => s.bookSourceUrl === 'http://disc-pending.com'), 'pending 发现型源应被发布（线上bug回归）')
+    assert.ok(disc.some(s => s.bookSourceUrl === 'http://disc-http4xx.com'), 'invalid+http4xx 发现型源也应发布')
     // 不重复：纯发现型不进待验、不进成人/女频/按类型等主分类订阅
     assert.ok(!m.files['sources-unverified.json'] || m.files['sources-unverified.json'].count === 0)
     assert.equal(m.files['sources-adult.json'].count, 1, '纯发现型不进成人订阅')
     assert.equal(m.files['sources-female.json'].count, 1, '纯发现型不进女频订阅')
     assert.equal(m.files['sources-text.json'].count, 1, '纯发现型不进按类型订阅')
     // manifest 纳入新文件
-    assert.ok(m.files['sources-discovery.json'].sha256 && m.files['sources-discovery.json'].count === 2)
+    assert.ok(m.files['sources-discovery.json'].sha256 && m.files['sources-discovery.json'].count === 3)
   } finally {
     if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
     store.setDataDir(process.env.DATA_DIR || path.join(__dirname, '..', 'data'))

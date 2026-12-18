@@ -157,23 +157,21 @@ function exportUnverified(pool, ledger, dirty) {
 
 /**
  * 纯发现型源导出：searchUrl 空 + exploreUrl + ruleExplore，只能在"发现"页浏览、无全局搜索入口。
- * 这不是失效——测活引擎用搜索测会判 invalid(no_url)/needs_interaction，是"拿搜索的尺子量浏览型源"。
- * 失效豁免：health.status 为 invalid/dead 且 failureReason 恰为 'no_url'（搜索地址无法解析）时，
- *   视为测活口径误判，仍纳入发布；其它真失效（dead/网络错误/反爬等）不豁免。
- * 与 exportUnverified 同源同构：受治理排除约束，走独立账本前缀 'discovery:'，加 discovery_only 标签。
+ * 这是结构性分类，与测活状态无关——发现型源没有搜索入口，测活引擎用"搜索"测它根本不适用：
+ * 未测的 pending、或测出来的 invalid/dead（failureReason 可能是 http_4xx/network/no_url 等）
+ * 都可能是"拿搜索的尺子量浏览型源"的误判，网站可能好好的，只是没有搜索入口。
+ * 故不按 health.status 做任何失效剔除（pending/ok/weak/needs_interaction/unsupported/invalid/dead 一律纳入），
+ * 只按治理层排除（isExcludedFromPublish：人工停用/拉黑/顶层 enabled:false）。
+ * 与 exportUnverified 同源同构：走独立账本前缀 'discovery:'，加 '仅发现' 标签。
  */
 function exportDiscovery(pool, ledger, dirty) {
   const ownLedger = ledger || {}
   const ownDirty = dirty || new Set()
   const out = pool
     .filter(s => {
-      if (governance.isExcludedFromPublish(s)) return false
-      if (!facets.isDiscoveryOnly(s)) return false
-      const h = (s._meta && s._meta.health) || {}
-      const st = h.status || 'ok'
-      // 被搜索口径误判成失效的（no_url）豁免；真失效仍排除
-      if ((st === 'invalid' || st === 'dead') && (h.evidence && h.evidence.failureReason) === 'no_url') return true
-      return st === 'ok' || st === 'weak' || st === 'needs_interaction' || st === 'unsupported'
+      // 结构性分类：只要是纯发现型源且未被治理排除，就纳入——不看 health.status。
+      // 发现型源无搜索入口，搜索测活的失效判定（含 pending 未测、invalid/dead 等）对它不适用/不可信。
+      return !governance.isExcludedFromPublish(s) && facets.isDiscoveryOnly(s)
     })
     .sort((a, b) => {
       const aa = !!(a._meta && a._meta.manual && a._meta.manual.approved) ? 1 : 0
