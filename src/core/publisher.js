@@ -452,8 +452,12 @@ function exportByTag(tag) {
 }
 
 /**
- * 自定义筛选订阅：从已发布书源（默认）或全池按参数实时筛选，返回标准订阅 JSON 数组。
+ * 自定义筛选订阅：只从「已发布」书源 sources.json 按参数实时筛选，返回标准订阅 JSON 数组。
  * 供 GET /publish/filter.json?<参数> 使用（公开，手机 Legado 可扫码/订阅）。
+ *
+ * 安全口径（用户明确要求）：待验证/不可用源一律不可订阅，只有验证有效（ok/weak）的已发布源可订阅。
+ * 因此无论传什么 scope/status，都只从 sources.json 取数——scope 参数保留但忽略其值，
+ * 兼容旧链接（如 ?scope=all&status=blocked 会自然返回空，正符合死源不可订阅）。
  *
  * 筛选口径与 GET /api/pool 保持一致（effectiveCategory + facets），但 tag 用 sourceTags()
  * 口径（与动态标签订阅一致），避免两处标签含义漂移。
@@ -475,8 +479,8 @@ function exportByFilter(params) {
     status: str('status').toLowerCase().split(',').map(x => x.trim()).filter(Boolean),
     tag: str('tag'),
     app: str('app').toLowerCase(),
-    q: str('q').toLowerCase(),
-    scope: str('scope').toLowerCase() || 'published'
+    q: str('q').toLowerCase()
+    // scope 参数保留但忽略其值（兼容旧链接）：只允许订阅已发布有效源，详见函数注释
   }
   const limitRaw = Number(str('limit'))
   const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(2000, Math.floor(limitRaw)) : 2000
@@ -516,25 +520,17 @@ function exportByFilter(params) {
     return true
   }
 
+  // 安全口径：只从已发布 sources.json（exportSources 产物，仅 ok/weak 验证有效源）取数，
+  // 绝不放行任何未发布/待验/死源；status 也只在这个有效源范围内生效。
   const pool = store.loadPool('sources')
+  const published = store.readJson(store.dataPath('publish', 'sources.json'), [])
   const byUrl = new Map()
   for (const s of pool) byUrl.set(s.bookSourceUrl, s)
-  let out
-  if (f.scope === 'all') {
-    // 显式全池：返回前剔除内部 _meta，与 sources.json 格式一致（不泄露 health/upstream 等内部字段）
-    out = pool.filter(match).map(s => {
-      const o = {}
-      for (const k of Object.keys(s)) if (k !== '_meta') o[k] = s[k]
-      return o
-    })
-  } else {
-    // 默认 published：只发已发布 sources.json 里的源，绝不把 dead/blocked 误发出去
-    const published = store.readJson(store.dataPath('publish', 'sources.json'), [])
-    out = (Array.isArray(published) ? published : []).filter(o => {
-      const s = byUrl.get(o.bookSourceUrl)
-      return s && match(s)
-    })
-  }
+  // published 产物本身不含 _meta，直接返回即可（无 _meta 可泄露）；match 用池对象判定标签等 _meta 维度。
+  const out = (Array.isArray(published) ? published : []).filter(o => {
+    const s = byUrl.get(o.bookSourceUrl)
+    return s && match(s)
+  })
   return out.slice(0, limit)
 }
 

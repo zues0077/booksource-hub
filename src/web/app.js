@@ -955,7 +955,11 @@
   $('qrOverlay').onclick = e => { if (e.target === $('qrOverlay')) closeQr() }
 
   // ===== 生成订阅链接：把书源页当前筛选条件拼成 /publish/filter.json 订阅 =====
-  let lastSubScope = 'published' // 本次生成的实际 scope，供命中提示文案用
+  // 只允许订阅验证有效源：待验证/不可用分组、以及细分状态选了非 ok/weak 时，在入口就拦截。
+  function subScopeAllowed() {
+    if (src.status) return src.status === 'ok' || src.status === 'weak' // 细分状态显式选了，必须是有效态
+    return src.avail === 'ok' || src.avail === 'all' // 主开关：可用/全部放行，待验证/不可用拦截
+  }
   function buildSubscribeUrl() {
     const p = new URLSearchParams()
     if (src.contentKind) p.set('contentKind', src.contentKind)
@@ -967,16 +971,11 @@
     // status：细分状态优先；否则按第1层可用性主开关映射；「全部」不传
     if (src.status) p.set('status', src.status)
     else if (AVAIL_GROUPS[src.avail] && AVAIL_GROUPS[src.avail].statuses) p.set('status', AVAIL_GROUPS[src.avail].statuses.join(','))
-    // scope 判定：只有确定筛的是已发布健康源(ok/weak)才 published，其余一律 all
-    // 细分状态显式选：ok/weak→published，其它→all；主开关：ok/all→published，unverified/unusable→all
-    let scope = 'published'
-    if (src.status) scope = (src.status === 'ok' || src.status === 'weak') ? 'published' : 'all'
-    else scope = (src.avail === 'unverified' || src.avail === 'unusable') ? 'all' : 'published'
-    lastSubScope = scope
-    p.set('scope', scope)
+    p.set('scope', 'published') // 固定只发已发布的有效源；后端会保证只有 ok/weak 有结果
     return window.location.origin + '/publish/filter.json?' + p.toString()
   }
   async function openSubscribeLink() {
+    if (!subScopeAllowed()) { toast('待验证/不可用的源不提供订阅，只有验证有效的源才能订阅'); return }
     const overlay = $('subLinkOverlay')
     if (!overlay) return
     const url = buildSubscribeUrl()
@@ -992,9 +991,7 @@
       const res = await fetch(url, { headers: { 'Accept': 'application/json' } })
       const data = await res.json()
       const n = Array.isArray(data) ? data.length : 0
-      $('subLinkCount').textContent = lastSubScope === 'all'
-        ? `当前条件命中 ${n} 条（来自全池，含未发布源，请在手机端自行验证）。`
-        : `当前条件命中 ${n} 条（仅统计已发布源）。`
+      $('subLinkCount').textContent = `当前条件命中 ${n} 条（仅验证有效源）。`
     } catch (e) { $('subLinkCount').textContent = '命中条数统计失败：' + (e && e.message || e) }
   }
   function closeSubLink() { const o = $('subLinkOverlay'); if (o) o.style.display = 'none' }

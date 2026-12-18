@@ -2435,7 +2435,7 @@ console.log('\n隐私防护:')
   delete process.env.BSH_NO_LISTEN
 
   console.log('自定义筛选订阅 /publish/filter.json:')
-  t('exportByFilter：默认 scope=published 只含已发布健康源，status 逗号多选', () => {
+  t('exportByFilter：永远只发已发布 ok/weak，scope=all 与死源 status 一律发不出', () => {
     const td = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'bsh-filter-'))
     const oldDir = process.env.DATA_DIR
     process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
@@ -2445,20 +2445,30 @@ console.log('\n隐私防护:')
       store.savePool('sources', [
         mk('http://www.qidian.com/a', 'ok', '起点小说'),
         mk('http://www.qidian.com/b', 'weak', '起点较弱'),
-        mk('http://dead.example.com/c', 'dead', '已失效源')
+        mk('http://dead.example.com/c', 'dead', '已失效源'),
+        mk('http://blocked.example.com/d', 'blocked', '被封源'),
+        mk('http://pending.example.com/e', 'pending', '未测源')
       ])
       store.savePool('subscriptions', []); store.savePool('rules', [])
       publisher.publishAll()
       const all = publisher.exportByFilter({})
-      assert.equal(all.length, 2, '默认只发已发布 2 条 ok/weak，不含 dead')
+      assert.equal(all.length, 2, '默认只发已发布 2 条 ok/weak')
       assert.ok(!all.some(o => o.bookSourceUrl.includes('dead')), 'published 绝不含 dead')
       const okWeak = publisher.exportByFilter({ status: 'ok,weak' })
       assert.equal(okWeak.length, 2, 'status 逗号多选')
-      const onlyDead = publisher.exportByFilter({ status: 'dead' })
-      assert.equal(onlyDead.length, 0, 'published 下 status=dead 为空')
+      // 死源/未测 status 在已发布范围内都为空
+      assert.equal(publisher.exportByFilter({ status: 'dead' }).length, 0, 'status=dead 为空')
+      assert.equal(publisher.exportByFilter({ status: 'blocked' }).length, 0, 'status=blocked 为空')
+      assert.equal(publisher.exportByFilter({ status: 'invalid' }).length, 0, 'status=invalid 为空')
+      assert.equal(publisher.exportByFilter({ status: 'pending' }).length, 0, 'status=pending 为空')
+      // 核心回归：scope=all 被忽略，旧链接 ?scope=all&status=blocked 也发不出死源
       const allScope = publisher.exportByFilter({ scope: 'all', status: 'dead' })
-      assert.equal(allScope.length, 1, 'scope=all 显式放开含 dead')
-      assert.ok(!allScope[0]._meta, 'scope=all 返回去 _meta')
+      assert.equal(allScope.length, 0, 'scope=all 被忽略，status=dead 返回空')
+      const allScopeNoStatus = publisher.exportByFilter({ scope: 'all' })
+      assert.equal(allScopeNoStatus.length, 2, 'scope=all 仍只返回已发布 ok/weak')
+      assert.ok(!allScopeNoStatus.some(o => o.bookSourceUrl.includes('dead') || o.bookSourceUrl.includes('blocked') || o.bookSourceUrl.includes('pending')), 'scope=all 不含任何死源/未测源')
+      // 输出对象不含 _meta（已发布产物本身就不含）
+      for (const o of allScopeNoStatus) assert.ok(!('_meta' in o), '输出不含 _meta')
     } finally {
       if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
       store.setDataDir(process.env.DATA_DIR || require('node:path').join(__dirname, '..', 'data'))
