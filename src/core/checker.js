@@ -13,6 +13,7 @@
 
 const net = require('./net')
 const { sanitizeDetail } = require('./privacy')
+const { isPureJsSearchUrl } = require('./ruleEngine')
 const rule = require('./ruleEngine')
 const sand = require('../sandbox/sand')
 const store = require('./store')
@@ -37,6 +38,87 @@ function jitter(base, maxMs) {
 function backoffHours(failCount) {
   const i = Math.min(Math.max(0, (failCount || 1) - 1), COOL_DOWN_HOURS.length - 1)
   return COOL_DOWN_HOURS[i]
+}
+
+/**
+ * 失败原因细粒度分类（方案 Top2）。输入是异常 message / HTTP 状态 / 页面片段，
+ * 输出稳定枚举 reason，写进 evidence.failureReason 与 detail，便于发布/审计分组，不改 STATUS_RANK 语义。
+ */
+function classifyFailure(input = {}) {
+  const { err, httpStatus, page } = input
+  const msg = String(err && err.message || err || '').toLowerCase()
+  if (msg) {
+    if (/certificate|self.signed|unable to verify|ssl|tls/.test(msg)) return 'tls'
+    if (/enotfound|eai_again|getaddrinfo|dns|nxdomain/.test(msg)) return 'dns'
+    if (/abort|timeout|etimedout|timed out/.test(msg)) return 'timeout'
+    if (/econnrefused|econnreset|socket|network|ehostunreach|enetunreach/.test(msg)) return 'network'
+  }
+  if (httpStatus != null) {
+    const n = Number(httpStatus)
+    if (n === 401 || n === 403 || n === 429) return 'anti_bot'
+    if (n >= 400 && n < 500) return 'http_4xx'
+    if (n >= 500) return 'http_5xx'
+  }
+  const p = String(page || '')
+  if (/captcha|验证码|access denied|just a moment|checking your browser|cloudflare/i.test(p)) return 'anti_bot'
+  return ''
+}
+
+/** 把 reason 附到 detail（不重复堆叠），供 failDetail/日志统一读取 */
+function withReason(detail, reason) {
+  return reason ? String(detail || '') + '（' + reason + '）' : String(detail || '')
+}
+
+/**
+ * JS 源域名兜底（方案 Top1，抄 Legado isDomainReachable + iatneh 合并规则）：
+ *  1) node:net 裸 TCP 连 host:port（2s），判站点活着；
+ *  2) 用书源 header 请求一次 searchUrl，200 且响应非空 → 判站点活着；
+ * 两者任一成立 → 返回 weak（站点活着、引擎测不了、保留发布），否则 undefined（判死/unsupported）。
+ * 全程 try/catch 吞掉，绝不因兜底失败影响主流程；无 npm 依赖。
+ */
+async function jsDomainFallback(source, cfg, host, url) {
+  const siteUrl = String((source && source.bookSourceUrl) || url || '')
+  let H = String(host || '').toLowerCase()
+  // 纯 JS 源 searchUrl 不是 URL：兜底探测站点域名，从 bookSourceUrl 推导 host
+  if (!H && siteUrl) {
+    try { H = new URL(siteUrl.includes('://') ? siteUrl : 'https://' + siteUrl).hostname.toLowerCase() } catch (e) {}
+  }
+  if (!H) return undefined
+  const isHttps = /^https:\/\//i.test(siteUrl)
+  const port = /:(\d+)$/.test(H) ? Number(H.match(/:(\d+)$/)[1]) : (isHttps ? 443 : 80)
+  const cleanHost = H.replace(/:\d+$/, '')
+  let alive = false
+  try {
+    const netmod = require('node:net')
+    alive = await new Promise((resolve) => {
+      const socket = netmod.connect({ host: cleanHost, port, timeout: 2000 })
+      const done = (ok) => { try { socket.destroy() } catch (e) {} resolve(!!ok) }
+      socket.once('connect', () => done(true))
+      socket.once('error', () => done(false))
+      socket.once('timeout', () => done(false))
+    })
+  } catch (e) { /* socket 不可用，走 HTTP 探测 */ }
+
+  if (!alive && /^https?:\/\//i.test(siteUrl)) {
+    let headers = { 'User-Agent': 'Mozilla/5.0 (Linux; Android 12)' }
+    try {
+      const h = JSON.parse((source && source.header) || '{}')
+      if (h && typeof h === 'object') headers = Object.assign(headers, h)
+    } catch (e) { /* header 非法用默认 UA */ }
+    try {
+      const res = await net.fetchWithTimeout(siteUrl, { method: 'GET', headers, redirect: 'follow' }, Math.min(Number(cfg && cfg.timeoutMs) || 15000, 5000))
+      if (res && res.status >= 200 && res.status < 400) {
+        const buf = await net.readText(res, 5000)
+        if (buf && buf.trim().length > 0) alive = true
+      }
+    } catch (e) { /* HTTP 探测失败则判站点不可达 */ }
+  }
+  if (!alive) return undefined
+  return {
+    status: 'weak',
+    detail: '纯 JS 源：域名可达但引擎无法执行 JS，站点存活待人工校验',
+    evidence: { failureReason: 'js_engine_capability', jsPure: true, domainReachable: true }
+  }
 }
 
 /**
@@ -80,24 +162,38 @@ function applyHealth(source, result, cfg) {
   return changed
 }
 
-/** 预检：结构有效性 + JS 源细分 + DoH 仅作 dead 复核佐证 */
+/** 预检：结构有效性 + JS 源细分 + needs_interaction 收紧 + DoH 仅作 dead 复核佐证 */
 async function precheck(source, cfg) {
   const url = source.bookSourceUrl || ''
   const searchUrl = String(source.searchUrl || '')
   const exploreUrl = String(source.exploreUrl || '')
   // 结构检查（对齐社区 T1）：搜索与发现全空 → invalid
   if (!searchUrl && !exploreUrl) {
-    return { status: 'invalid', detail: '搜索与发现规则均为空', skip: true }
+    return { status: 'invalid', detail: '搜索与发现规则均为空', evidence: { failureReason: 'no_rule' }, skip: true }
   }
-  // JS 源细分：searchUrl 含 JS 而探索可用 → 可退到发现分支；都没有 → unsupported
-  const searchJs = rule.isUnsupported(searchUrl)
-  const exploreJs = rule.isUnsupported(exploreUrl)
+  // JS 源细分（方案 Top1）：只有 searchUrl 主体整体靠 JS 生成才算纯 JS；
+  // 「普通 URL + 某字段含 JS」照常发请求测活，不降级。
+  const searchJs = isPureJsSearchUrl(searchUrl)
+  const exploreJs = isPureJsSearchUrl(exploreUrl)
   if (searchJs && !exploreUrl) {
-    return { status: 'unsupported', detail: '搜索规则含 JS/Java，无可退分支', skip: true }
+    const fb = await jsDomainFallback(source, cfg, '', url)
+    return fb || { status: 'unsupported', detail: '搜索规则为纯 JS，无可退分支且站点不可达', evidence: { failureReason: 'js_engine_capability', jsPure: true }, skip: true }
   }
-  if (source.loginUrl || /needs?login|登录后阅读|购买本章/i.test(String(source.loginUi || ''))) {
-    return { status: 'needs_interaction', detail: '需登录/交互，本引擎不模拟', skip: true }
+  if (exploreJs && !searchUrl) {
+    const fb = await jsDomainFallback(source, cfg, '', url)
+    return fb || { status: 'unsupported', detail: '发现规则为纯 JS，无可退分支且站点不可达', evidence: { failureReason: 'js_engine_capability', jsPure: true }, skip: true }
   }
+
+  // needs_interaction 收紧（方案 Top3）：loginUrl / getVerificationCode / startBrowser / webJs / webView 等
+  // 是「看正文或交互才需要」的信号，不该静态一刀切判 needs_interaction。
+  // 若 searchUrl 是普通可测 URL（非纯 JS），即使有这些信号也照常跑搜索测活；
+  // 搜到结果判 ok（登录只影响正文），搜不到再由 doSearch 打 needs_interaction。
+  const interactionSignal = !!(source.loginUrl || /needs?login|登录后阅读|购买本章/i.test(String(source.loginUi || '')) ||
+    /getVerificationCode|startBrowser|webJs|webView\s*[:=]|@js:.*(?:click|slide|点击|滑动)/i.test(JSON.stringify({
+      ruleSearch: source.ruleSearch, ruleBookInfo: source.ruleBookInfo, ruleContent: source.ruleContent, ruleToc: source.ruleToc
+    }) || ''))
+  const searchable = !!searchUrl && !searchJs
+
   let host
   try { host = new URL(url.includes('://') ? url : (searchUrl.split(/[,{]/)[0] || exploreUrl.split(/[,{]/)[0])).hostname }
   catch (e) { return { status: 'invalid', detail: 'URL 解析失败', skip: true } }
@@ -108,15 +204,19 @@ async function precheck(source, cfg) {
   // DoH 只作佐证：NXDOMAIN 不直接判死，交给搜索阶段用真实请求复核（searchJs 时记录到 evidence）
   let doh = null
   try { doh = await net.dohLookup(host, 6000) } catch (e) {}
-  return { status: '', host, doh, searchJs }
+  return { status: '', host, doh, searchJs, interactionSignal, searchable }
 }
 
 /** 搜索测活主步骤；mediaType 非文本时放宽"书名含关键词"判据（漫画/有声站书名未必含小说关键词） */
-async function doSearch(source, keyword, cfg, mediaType) {
+async function doSearch(source, keyword, cfg, mediaType, ctx) {
+  ctx = ctx || {}
   const req = rule.buildSearchRequest(source, keyword, 1)
-  if (req.isJs) return { status: 'unsupported', detail: 'searchUrl 含 JS，需真实引擎' }
+  if (req.isJs) {
+    const fb = await jsDomainFallback(source, cfg, (ctx && ctx.host) || '', (ctx && ctx.url) || '')
+    return fb || { status: 'unsupported', detail: 'searchUrl 为纯 JS，需真实引擎', evidence: { failureReason: 'js_engine_capability', jsPure: true } }
+  }
   if (!req.url || !/^https?:\/\//.test(req.url)) {
-    return { status: 'invalid', detail: '搜索地址无法解析' }
+    return { status: 'invalid', detail: '搜索地址无法解析', evidence: { failureReason: 'no_url' } }
   }
 
   // 私网拦截（防 SSRF / DNS rebinding）
@@ -137,33 +237,40 @@ async function doSearch(source, keyword, cfg, mediaType) {
     if (req.body) opts.body = req.body
     res = await net.fetchWithTimeout(req.url, opts, Number(cfg.timeoutMs) || 15000)
   } catch (e) {
+    const reason = classifyFailure({ err: e })
     const msg = String(e.message || '')
-    if (/certificate|SSL|TLS|self.signed/i.test(msg)) return { status: 'weak', transient: true, detail: 'TLS 证书异常（可能自签/过期）', latencyMs: Date.now() - t0 }
-    if (/abort|timeout/i.test(msg)) return { status: 'blocked', transient: true, detail: '请求超时（可能风控/限速）', latencyMs: Date.now() - t0 }
-    return { status: 'dead', transient: true, detail: '网络错误: ' + msg.slice(0, 80), latencyMs: Date.now() - t0 }
+    if (reason === 'tls') return { status: 'weak', transient: true, detail: withReason('TLS 证书异常（可能自签/过期）', reason), latencyMs: Date.now() - t0, evidence: { failureReason: reason } }
+    if (reason === 'timeout') return { status: 'blocked', transient: true, detail: withReason('请求超时（可能风控/限速）', reason), latencyMs: Date.now() - t0, evidence: { failureReason: reason } }
+    return { status: 'dead', transient: true, detail: '网络错误(' + reason + '): ' + msg.slice(0, 80), latencyMs: Date.now() - t0, evidence: { failureReason: reason || 'network' } }
   }
   const latencyMs = Date.now() - t0
-  if (res.status === 403 || res.status === 429) return { status: 'blocked', detail: 'HTTP ' + res.status + '（反爬拦截）', latencyMs, evidence: { httpStatus: res.status } }
-  if (res.status >= 500) return { status: 'blocked', transient: true, detail: 'HTTP ' + res.status + '（服务端错误）', latencyMs, evidence: { httpStatus: res.status } }
-  if (res.status !== 200) return { status: 'dead', detail: 'HTTP ' + res.status, latencyMs, evidence: { httpStatus: res.status } }
+  if (res.status === 403 || res.status === 429) return { status: 'blocked', detail: 'HTTP ' + res.status + '（反爬拦截）', latencyMs, evidence: { httpStatus: res.status, failureReason: 'anti_bot' } }
+  if (res.status >= 500) return { status: 'blocked', transient: true, detail: 'HTTP ' + res.status + '（服务端错误，失败原因 http_5xx）', latencyMs, evidence: { httpStatus: res.status, failureReason: 'http_5xx' } }
+  if (res.status !== 200) {
+    const reason = classifyFailure({ httpStatus: res.status })
+    return { status: 'dead', detail: withReason('HTTP ' + res.status, reason), latencyMs, evidence: { httpStatus: res.status, failureReason: reason } }
+  }
 
   let text
   try { text = await net.readText(res, Number(cfg.timeoutMs) || 15000) }
-  catch (e) { return { status: 'weak', detail: '响应体读取失败', latencyMs } }
+  catch (e) { return { status: 'weak', detail: '响应体读取失败', latencyMs, evidence: { failureReason: classifyFailure({ err: e }) || 'read_error' } } }
 
   // 反假活：返回空壳 / 挑战页 / 静态列表
   const page = text.slice(0, 4000)
   if (/captcha|验证码|access denied|just a moment|checking your browser|cloudflare/i.test(page)) {
-    return { status: 'blocked', detail: '返回验证/挑战页', latencyMs, evidence: { snippet: page.slice(0, 120) } }
+    return { status: 'blocked', detail: '返回验证/挑战页（anti_bot）', latencyMs, evidence: { snippet: page.slice(0, 120), failureReason: 'anti_bot' } }
   }
 
   const extracted = rule.extractBookList(text, source.ruleSearch)
-  if (extracted.unsupported) return { status: 'js_error', detail: '搜索结果规则含 JS/Java' }
+  if (extracted.unsupported) return { status: 'js_error', detail: '搜索结果规则含 JS/Java', evidence: { failureReason: 'js_engine_capability' } }
   // 反假活：书名须含关键词（tickmao/feyakit 口径），过滤回显关键词但给别的书。
   // 非文本源（漫画/有声/视频/文件）的书名未必含小说关键词，只要求提取到结果即可，避免误判 weak。
   const isText = !mediaType || mediaType === 'text'
   if (!extracted.items.length) {
-    return { status: 'weak', detail: '搜索成功但未提取到书单（规则可能失配）', latencyMs, evidence: { snippet: page.slice(0, 120) } }
+    if (ctx.interactionSignal) {
+      return { status: 'needs_interaction', detail: '搜索可达但未提取到书单（疑似需登录/交互）', latencyMs, evidence: { snippet: page.slice(0, 120), failureReason: 'needs_interaction' } }
+    }
+    return { status: 'weak', detail: '搜索成功但未提取到书单（规则可能失配）', latencyMs, evidence: { snippet: page.slice(0, 120), failureReason: 'empty_result' } }
   }
   if (isText) {
     const kwNorm = String(keyword || '').slice(0, 4)
@@ -273,6 +380,9 @@ async function checkOne(source, cfg, kwConfig) {
   const pre = await precheck(source, cfg)
   if (pre.skip) return Object.assign(base, { status: pre.status, detail: sanitizeDetail(pre.detail || ''), evidence: pre.evidence || null })
 
+  // doSearch 上下文：JS 兜底用的 host/url + needs_interaction 收紧用的交互信号
+  const ctx = { host: pre.host || '', url: source.bookSourceUrl || '', interactionSignal: !!pre.interactionSignal }
+
   // 关键词：优先站点专属，否则通用
   let keywords = []
   const host = pre.host || ''
@@ -284,7 +394,7 @@ async function checkOne(source, cfg, kwConfig) {
 
   let best = null
   for (const kw of keywords.slice(0, 2)) {
-    const r = await doSearch(source, kw, cfg, mediaType)
+    const r = await doSearch(source, kw, cfg, mediaType, ctx)
     if (!best || STATUS_RANK[r.status] > STATUS_RANK[best.status]) best = r
     if (r.status === 'ok') break
   }
@@ -364,4 +474,4 @@ async function checkAll(sources, cfg, kwConfig, onResult) {
   return results
 }
 
-module.exports = { checkOne, checkAll, applyHealth, detectStaticList, backoffHours, precheck, doSearch, fullChainCheck, resolveMediaType, STATUS_RANK, VERIFIED, COOL_DOWN_HOURS }
+module.exports = { checkOne, checkAll, applyHealth, detectStaticList, backoffHours, precheck, doSearch, fullChainCheck, resolveMediaType, classifyFailure, jsDomainFallback, STATUS_RANK, VERIFIED, COOL_DOWN_HOURS }

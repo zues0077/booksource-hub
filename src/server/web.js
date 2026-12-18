@@ -107,14 +107,16 @@ function safeEqual(a, b) {
   if (ba.length !== bb.length) return false
   try { return crypto.timingSafeEqual(ba, bb) } catch (e) { return false }
 }
-function checkBasicAuth(req) {
-  const needed = !!(cfg.auth && cfg.auth.password)
-  if (!needed) return true // 未设密码保持开放，避免升级后把自己锁在外面
-  const h = (req.headers && req.headers.authorization) || ''
+// authCfg 可注入以便离线单测；生产调用只传 req，走模块内 cfg.auth
+function checkBasicAuth(req, authCfg) {
+  const a = authCfg || (cfg && cfg.auth) || {}
+  const needed = !!(a.password)
+  if (!needed) return true // 未设密码保持现状，避免升级后把自己锁在外面
+  const h = (req && req.headers && req.headers.authorization) || ''
   if (!h.startsWith('Basic ')) return false
   let u = '', p = ''
   try { const s = Buffer.from(h.slice(6), 'base64').toString('utf-8'); const i = s.indexOf(':'); u = s.slice(0, i); p = s.slice(i + 1) } catch (e) { return false }
-  return safeEqual(u, cfg.auth.user || 'admin') && safeEqual(p, cfg.auth.password)
+  return safeEqual(u, a.user || 'admin') && safeEqual(p, a.password)
 }
 /** 公开路径：手机订阅、健康检查、CORS 预检 */
 function isPublicPath(url, method) {
@@ -1366,7 +1368,8 @@ const server = http.createServer(async (req, res) => {
   send(res, 404, { ok: false, error: 'no route: ' + key })
 })
 
-server.listen(PORT, '0.0.0.0', () => {
+// 单测 require 本文件只取鉴权辅助函数，不监听端口 / 不启动调度
+if (!process.env.BSH_NO_LISTEN) server.listen(PORT, '0.0.0.0', () => {
   log.pushLog({ module: '系统', level: 'info', msg: `booksource-hub 监听 0.0.0.0:${PORT}` })
   console.log(`[booksource-hub] listening on 0.0.0.0:${PORT}`)
   if (!(cfg.auth && cfg.auth.password)) {
@@ -1377,3 +1380,6 @@ server.listen(PORT, '0.0.0.0', () => {
   // 定时调度（默认关闭；data/config.json 里 scheduler.enabled=true 打开）
   applyScheduler()
 })
+
+// 导出纯函数供离线单测（鉴权分支），不影响生产运行
+module.exports = { safeEqual, checkBasicAuth, isPublicPath }

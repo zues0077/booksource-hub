@@ -6,6 +6,8 @@
  *
  * 产物（data/publish/）：
  *   sources.json  书源数组（只含 ok/weak，按 weight 排序）
+ *   sources-unverified.json  待验源（needs_interaction/unsupported，引擎测不了但站点可能可用，供手机端自行验证）
+ *   sources-needs-login.json / sources-unsupported.json  待验源的两个子类视图（含义不同，可分别订阅）
  *   rss.json      订阅源数组
  *   rules.json    替换规则数组
  *   manifest.json release_id / generated_at / 每文件 sha256+count（版本/幂等）
@@ -111,6 +113,41 @@ function exportSources(pool, ledger, dirty) {
 /** 单测等不传 ledger 的场景：把本次账本挂到返回数组上供 publishAll 之外使用（无副作用落盘） */
 function attachPendingLedger(arr, ledger, dirty) { Object.defineProperty(arr, '_updateLedger', { value: { ledger, dirty }, enumerable: false }) }
 
+/**
+ * 待验源导出：needs_interaction（需登录/交互）/ unsupported（引擎无执行能力）。
+ * 与 exportSources 同源不同筛选——这两类不是失效，站点可能可用，单独发布让手机 Legado 自行验证。
+ * - 同样受治理排除（停用/拉黑）约束；
+ * - 同样走发布账本分配严格递增的 lastUpdateTime（用不同 key 前缀，避免与主 sources.json 互相干扰）；
+ * - 每条写入 verifyKind 保留两类的内部区分（含义不同），不加 _meta。
+ * 注意：这里不引用 checker/ruleEngine，只读 health.status，与「测活引擎」组解耦。
+ */
+function exportUnverified(pool, ledger, dirty) {
+  const ownLedger = ledger || {}
+  const ownDirty = dirty || new Set()
+  const out = pool
+    .filter(s => {
+      if (governance.isExcludedFromPublish(s)) return false
+      return facets.isUnverified(s)
+    })
+    .sort((a, b) => {
+      const aa = !!(a._meta && a._meta.manual && a._meta.manual.approved) ? 1 : 0
+      const bb = !!(b._meta && b._meta.manual && b._meta.manual.approved) ? 1 : 0
+      if (aa !== bb) return bb - aa
+      return (b.weight || 0) - (a.weight || 0)
+    })
+    .map(s => {
+      const o = {}
+      for (const k of Object.keys(s)) if (k !== '_meta') o[k] = s[k]
+      o.enabled = true
+      o.verifyKind = facets.verifyKind(s) // needs_interaction | unsupported，供子类视图拆分与手机端辨识
+      const content = { url: s.bookSourceUrl, rules: s.ruleSearch, toc: s.ruleToc, content: s.ruleContent, info: s.ruleBookInfo, header: s.header, group: s.bookSourceGroup, name: s.bookSourceName }
+      o.lastUpdateTime = allocateUpdateTime('unverified:' + s.bookSourceUrl, content, s.lastUpdateTime, ownLedger, ownDirty)
+      return o
+    })
+  if (!ledger) attachPendingLedger(out, ownLedger, ownDirty)
+  return out
+}
+
 function exportRss(pool, ledger, dirty) {
   const ownLedger = ledger || {}
   const ownDirty = dirty || new Set()
@@ -157,14 +194,24 @@ function publishAll() {
   const dirty = new Set()
   const sourcePool = store.loadPool('sources')
   const allSources = exportSources(sourcePool, ledger, dirty)
+  const allUnverified = exportUnverified(sourcePool, ledger, dirty)
   const files = {
     'sources.json': allSources,
+    'sources-unverified.json': allUnverified,
     'rss.json': exportRss(store.loadPool('subscriptions'), ledger, dirty),
     'rules.json': exportRules(store.loadPool('rules'))
+  }
+  // 待验源两个子类视图：含义不同（需交互 vs 引擎不支持），可分别订阅；从已导出的待验数组派生，共享时间戳。
+  for (const kind of facets.VERIFY_KINDS) {
+    const vf = kind === facets.VERIFY_NEEDS_INTERACTION ? 'sources-needs-login.json' : 'sources-unsupported.json'
+    const subset = allUnverified.filter(o => o.verifyKind === kind)
+    if (subset.length) files[vf] = subset
   }
 
   // 内容分类订阅：成人(adult，含旧别名liubei) / 女频(female) / 题材标签(genre)；general 进全量不单列。
   // 每条源可同时属于多个分类文件（如 adult + female），各文件都是全量的一个子集。
+  // 注意：这些派生分类只遍历 allSources（ok/weak）——待验源不进主分类统计，避免同一源既在未验证订阅
+  // 又在成人/女频/按类型/按站订阅里重复出现造成混乱（与 adult/liubei 同源设计对齐）。
   const catOf = new Map()
   for (const s of sourcePool) {
     const cls = category.effectiveCategory(s)
@@ -232,6 +279,7 @@ function publishAll() {
   // 清理账本里已不在池中的条目（软删除/移除的源），避免无限增长
   const liveKeys = new Set([
     ...allSources.map(s => 'src:' + s.bookSourceUrl),
+    ...allUnverified.map(s => 'unverified:' + s.bookSourceUrl),
     ...files['rss.json'].map(s => 'rss:' + s.sourceUrl)
   ])
   for (const k of Object.keys(ledger)) if (!liveKeys.has(k)) { delete ledger[k]; dirty.add(k) }
@@ -254,6 +302,16 @@ function publishAll() {
     'sources.json': { label: '全部书源', kind: 'sources', url: 'sources.json' },
     'rss.json': { label: '全部订阅', kind: 'rss', url: 'rss.json' },
     'rules.json': { label: '替换规则', kind: 'rules', url: 'rules.json' }
+  }
+  // 待验订阅：整批 + 两个子类（需交互 / 引擎不支持），手机端可分别订阅自行验证。
+  if (files['sources-unverified.json'] && files['sources-unverified.json'].length) {
+    subscribe['sources-unverified.json'] = { label: '待测/需交互书源', kind: 'sources', unverified: true, url: 'sources-unverified.json' }
+  }
+  if (files['sources-needs-login.json']) {
+    subscribe['sources-needs-login.json'] = { label: '需登录/交互书源', kind: 'sources', unverified: true, verifyKind: facets.VERIFY_NEEDS_INTERACTION, url: 'sources-needs-login.json' }
+  }
+  if (files['sources-unsupported.json']) {
+    subscribe['sources-unsupported.json'] = { label: '引擎未支持书源', kind: 'sources', unverified: true, verifyKind: facets.VERIFY_UNSUPPORTED, url: 'sources-unsupported.json' }
   }
   for (const m of MEDIA) if (files[`sources-${m}.json`]) {
     subscribe[`sources-${m}.json`] = { label: MEDIA_LABEL[m] + '书源', kind: 'sources', mediaType: m, audience: '', url: `sources-${m}.json` }
@@ -340,4 +398,4 @@ function listPublishedTags() {
     .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag))
 }
 
-module.exports = { publishAll, exportSources, exportRss, exportRules, fingerprintTimestamp, stableStringify, contentFingerprint, allocateUpdateTime, loadUpdateLedger, sourceTags, exportByTag, listPublishedTags }
+module.exports = { publishAll, exportSources, exportUnverified, exportRss, exportRules, fingerprintTimestamp, stableStringify, contentFingerprint, allocateUpdateTime, loadUpdateLedger, sourceTags, exportByTag, listPublishedTags }

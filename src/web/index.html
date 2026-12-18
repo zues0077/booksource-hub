@@ -207,6 +207,18 @@
       </div>
     </section>
 
+    <!-- 二维码弹层 -->
+    <div id="qrOverlay" class="qr-overlay" style="display:none" role="dialog" aria-modal="true" aria-label="订阅二维码">
+      <div class="qr-modal" id="qrModal">
+        <div class="qr-modal-head"><span id="qrTitle">订阅二维码</span><button class="qr-close" id="qrClose" aria-label="关闭">×</button></div>
+        <div class="qr-modal-body">
+          <div id="qrImage" class="qr-image"></div>
+          <div class="qr-url" id="qrUrl"></div>
+          <div class="sub" style="margin-top:8px">用手机 Legado APP「扫描」此码即可导入订阅</div>
+        </div>
+      </div>
+    </div>
+
     <!-- 设置 -->
     <section class="view" id="view-settings">
       <div class="page-head"><div><h1>设置</h1><div class="sub">修改后点保存，热重载生效</div></div>
@@ -230,6 +242,7 @@
 </div>
 <div class="toast" id="toast"></div>
 <script src="/web/web-bridge.js"></script>
+<script src="/web/qrcode.js"></script>
 <script src="/web/app.js"></script>
 </body>
 </html>

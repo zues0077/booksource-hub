@@ -158,6 +158,28 @@ t('构造搜索请求渲染关键词', () => {
   assert.ok(req.url.includes('kw=%E5%89%91%E6%9D%A5'))
   assert.ok(req.url.includes('p=2'))
 })
+// 测活优化 Top1：纯 JS 主体 vs 普通 URL+字段 JS 分级
+t('isPureJsSearchUrl：@js:/<js/java.ajax 主体判纯JS', () => {
+  assert.equal(rule.isPureJsSearchUrl('@js:java.ajax("x")'), true)
+  assert.equal(rule.isPureJsSearchUrl('<js>java.ajax(x)</js>'), true)
+  assert.equal(rule.isPureJsSearchUrl('java.ajax("https://a.com/search?kw={{key}}")'), true)
+  assert.equal(rule.isPureJsSearchUrl('eval(java.get(a))'), true)
+})
+t('isPureJsSearchUrl：普通URL即便字段含JS也不算纯JS（不误伤）', () => {
+  assert.equal(rule.isPureJsSearchUrl('https://a.com/s?q={{key}}&rule=<js>x</js>'), false)
+  assert.equal(rule.isPureJsSearchUrl('https://a.com/s?q={{key}}&f=@js:xxx'), false)
+  assert.equal(rule.isPureJsSearchUrl('https://a.com/s?q={{key}}').valueOf(), false)
+  assert.equal(rule.isPureJsSearchUrl('$.info.Datas'), false, 'JSONPath/API 型源不是纯JS')
+})
+t('isUnsupported 保持通用语义（任意片段含JS关键字）', () => {
+  assert.equal(rule.isUnsupported('@js:java.ajax(x)'), true)
+  assert.equal(rule.isUnsupported('https://a.com/s?q={{key}}&f=<js>x</js>'), true)
+  assert.equal(rule.isUnsupported('$.info.Datas'), false)
+})
+t('buildSearchRequest：纯JS标isJs，普通URL即使含JS字段也不标', () => {
+  assert.equal(rule.buildSearchRequest({ searchUrl: '@js:java.ajax(x)' }, 'k').isJs, true)
+  assert.equal(rule.buildSearchRequest({ searchUrl: 'https://a.com/s?q={{key}}&f=<js>x</js>' }, 'k').isJs, false)
+})
 
 console.log('checker:')
 t('静态列表探测：完全重合判疑似', () => {
@@ -175,6 +197,19 @@ t('静态列表探测：不同结果不误判', () => {
 t('状态优先级 ok > dead > unsupported', () => {
   assert.ok(checker.STATUS_RANK.ok > checker.STATUS_RANK.dead)
   assert.ok(checker.STATUS_RANK.dead > checker.STATUS_RANK.unsupported)
+})
+// 测活优化 Top2：失败原因细粒度分类
+t('classifyFailure：网络异常按 dns/tls/timeout/network 分类', () => {
+  assert.equal(checker.classifyFailure({ err: new Error('getaddrinfo ENOTFOUND x') }), 'dns')
+  assert.equal(checker.classifyFailure({ err: new Error('certificate has expired') }), 'tls')
+  assert.equal(checker.classifyFailure({ err: new Error('abort/timeout') }), 'timeout')
+  assert.equal(checker.classifyFailure({ err: new Error('connect ECONNREFUSED') }), 'network')
+})
+t('classifyFailure：HTTP 与反爬挑战分类', () => {
+  assert.equal(checker.classifyFailure({ httpStatus: 403 }), 'anti_bot')
+  assert.equal(checker.classifyFailure({ httpStatus: 404 }), 'http_4xx')
+  assert.equal(checker.classifyFailure({ httpStatus: 503 }), 'http_5xx')
+  assert.equal(checker.classifyFailure({ page: '<title>Just a moment...</title>' }), 'anti_bot')
 })
 t('版本保护：过期结果被丢弃', () => {
   const src = { bookSourceName: 'X', _meta: { sha256: 'NEW', health: { status: 'dead', revision: 'OLD', checkedAt: 0 } } }
@@ -212,6 +247,86 @@ ta('checkOne 透传 transient（超时不误杀）', async () => {
     assert.equal(after._meta.health.status, 'ok', '瞬时失败后已验证 ok 必须保留')
   } finally {
     net.dohLookup = orig.doh; net.resolveHostIps = orig.resolve; net.rateLimitAcquire = orig.rl; net.fetchWithTimeout = orig.fetch
+  }
+})
+// 测活优化 Top3：needs_interaction 收紧——loginUrl 存在但 searchUrl 可测时照常跑搜索
+ta('needs_interaction 收紧：有 loginUrl + 可测URL 搜到结果判 ok（mock）', async () => {
+  const orig = { doh: net.dohLookup, resolve: net.resolveHostIps, rl: net.rateLimitAcquire, fetch: net.fetchWithTimeout, read: net.readText }
+  net.dohLookup = async () => ({ ok: true })
+  net.resolveHostIps = async () => ({ ok: true, ips: ['8.8.8.8'] })
+  net.rateLimitAcquire = async () => {}
+  const page = JSON.stringify({ data: { books: [{ name: '重生之门', url: '/b/1' }] } })
+  net.fetchWithTimeout = async () => ({ status: 200, ok: true })
+  net.readText = async () => page
+  try {
+    const src = {
+      bookSourceUrl: 'https://login-searchable.example.com', bookSourceName: 'L',
+      loginUrl: 'https://login-searchable.example.com/login',
+      searchUrl: 'https://login-searchable.example.com/s?q={{key}}',
+      ruleSearch: { bookList: '$.data.books', name: '$.name', bookUrl: '$.url' },
+      _meta: { sha256: 'H', mediaType: 'text' }
+    }
+    const r = await checker.checkOne(src, { timeoutMs: 1000 }, { generic: ['重生'] })
+    assert.equal(r.status, 'ok', '登录只影响正文，搜索有结果应判 ok')
+    assert.equal(r.evidence.resultCount, 1)
+  } finally {
+    net.dohLookup = orig.doh; net.resolveHostIps = orig.resolve; net.rateLimitAcquire = orig.rl; net.fetchWithTimeout = orig.fetch; net.readText = orig.read
+  }
+})
+ta('needs_interaction 收紧：有 loginUrl 但搜索空结果才 needs_interaction（mock）', async () => {
+  const orig = { doh: net.dohLookup, resolve: net.resolveHostIps, rl: net.rateLimitAcquire, fetch: net.fetchWithTimeout, read: net.readText }
+  net.dohLookup = async () => ({ ok: true })
+  net.resolveHostIps = async () => ({ ok: true, ips: ['8.8.8.8'] })
+  net.rateLimitAcquire = async () => {}
+  net.fetchWithTimeout = async () => ({ status: 200, ok: true })
+  net.readText = async () => JSON.stringify({ data: { books: [] } })
+  try {
+    const src = {
+      bookSourceUrl: 'https://login-empty.example.com', bookSourceName: 'LE',
+      loginUrl: 'https://login-empty.example.com/login',
+      searchUrl: 'https://login-empty.example.com/s?q={{key}}',
+      ruleSearch: { bookList: '$.data.books', name: '$.name', bookUrl: '$.url' },
+      _meta: { sha256: 'H', mediaType: 'text' }
+    }
+    const r = await checker.checkOne(src, { timeoutMs: 1000 }, { generic: ['重生'] })
+    assert.equal(r.status, 'needs_interaction', '搜索空结果 + 登录信号才 needs_interaction')
+    assert.equal(r.evidence.failureReason, 'needs_interaction')
+  } finally {
+    net.dohLookup = orig.doh; net.resolveHostIps = orig.resolve; net.rateLimitAcquire = orig.rl; net.fetchWithTimeout = orig.fetch; net.readText = orig.read
+  }
+})
+// 测活优化 Top1/Top2：纯JS源域名兜底 + 失败原因写 evidence（mock socket 与 fetch）
+ta('纯JS源域名兜底：站点可达标 weak 而非 unsupported（mock）', async () => {
+  const orig = { doh: net.dohLookup, fetch: net.fetchWithTimeout, read: net.readText }
+  net.dohLookup = async () => ({ ok: true })
+  // 让 socket 立刻失败，走 HTTP 探测分支；mock fetch 返回非空 → alive
+  net.fetchWithTimeout = async () => ({ status: 200, ok: true })
+  net.readText = async () => '<html>alive</html>'
+  try {
+    const fb = await checker.jsDomainFallback({ bookSourceUrl: 'https://js-alive.example.com', searchUrl: '@js:java.ajax(x)', header: '' }, { timeoutMs: 1000 }, '', '')
+    assert.ok(fb, '域名可达应返回兜底结果')
+    assert.equal(fb.status, 'weak')
+    assert.equal(fb.evidence.failureReason, 'js_engine_capability')
+    assert.equal(fb.evidence.domainReachable, true)
+  } finally {
+    net.dohLookup = orig.doh; net.fetchWithTimeout = orig.fetch; net.readText = orig.read
+  }
+})
+ta('doSearch 失败分类：403 打 anti_bot，超时打 timeout（mock）', async () => {
+  const orig = { resolve: net.resolveHostIps, rl: net.rateLimitAcquire, fetch: net.fetchWithTimeout }
+  net.resolveHostIps = async () => ({ ok: true, ips: ['8.8.8.8'] })
+  net.rateLimitAcquire = async () => {}
+  try {
+    net.fetchWithTimeout = async () => ({ status: 403, ok: false })
+    const r403 = await checker.doSearch({ bookSourceUrl: 'https://anti.example.com', searchUrl: 'https://anti.example.com/s?q={{key}}' }, 'k', { timeoutMs: 1000 }, 'text')
+    assert.equal(r403.status, 'blocked')
+    assert.equal(r403.evidence.failureReason, 'anti_bot')
+    net.fetchWithTimeout = async () => { throw new Error('abort/timeout') }
+    const rto = await checker.doSearch({ bookSourceUrl: 'https://to.example.com', searchUrl: 'https://to.example.com/s?q={{key}}' }, 'k', { timeoutMs: 1000 }, 'text')
+    assert.equal(rto.evidence.failureReason, 'timeout')
+    assert.equal(rto.transient, true)
+  } finally {
+    net.resolveHostIps = orig.resolve; net.rateLimitAcquire = orig.rl; net.fetchWithTimeout = orig.fetch
   }
 })
 t('退避阶梯 1/6/24/72/168', () => {
@@ -464,6 +579,70 @@ t('只发布健康源，剔内部字段，补 lastUpdateTime', () => {
 t('无健康记录默认视为 ok 发布', () => {
   const out = publisher.exportSources([{ bookSourceUrl: 'https://c.com', bookSourceName: 'C' }])
   assert.equal(out.length, 1)
+})
+t('exportUnverified：needs_interaction/unsupported 导出且保留 verifyKind 区分', () => {
+  const pool = [
+    { bookSourceUrl: 'https://login.com', bookSourceName: '需登录', _meta: { health: { status: 'needs_interaction' } } },
+    { bookSourceUrl: 'https://js.com', bookSourceName: '纯JS', _meta: { health: { status: 'unsupported' } } },
+    { bookSourceUrl: 'https://ok.com', bookSourceName: '健康', _meta: { health: { status: 'ok' } } },
+    { bookSourceUrl: 'https://dead.com', bookSourceName: '失效', _meta: { health: { status: 'dead' } } },
+    { bookSourceUrl: 'https://ban.com', bookSourceName: '拉黑', _meta: { health: { status: 'unsupported' }, manual: { blacklisted: true } } }
+  ]
+  const out = publisher.exportUnverified(pool)
+  assert.equal(out.length, 2, '只导出两类待验源，健康/失效/拉黑都不进')
+  const byUrl = Object.fromEntries(out.map(s => [s.bookSourceUrl, s]))
+  assert.equal(byUrl['https://login.com'].verifyKind, 'needs_interaction')
+  assert.equal(byUrl['https://js.com'].verifyKind, 'unsupported')
+  assert.ok(!('_meta' in byUrl['https://login.com']), '导出应剔除 _meta')
+  assert.ok(byUrl['https://login.com'].lastUpdateTime > 0, '应分配 lastUpdateTime')
+  assert.ok(!byUrl['https://ban.com'], '拉黑源不发布')
+})
+t('publisher：待验源进 sources-unverified + 两个子类文件，不进主 sources.json 与成人/女频/按类型订阅', () => {
+  const fs = require('node:fs')
+  const path = require('node:path')
+  const os = require('node:os')
+  const td = fs.mkdtempSync(path.join(os.tmpdir(), 'bsh-unverified-'))
+  const oldDir = process.env.DATA_DIR
+  process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+  try {
+    const mk = (url, status, extra) => Object.assign({
+      bookSourceUrl: url, bookSourceName: 'x', bookSourceGroup: 'g', bookSourceType: 0, searchUrl: 's',
+      lastUpdateTime: Date.now(),
+      _meta: { health: { status }, mediaType: 'text', audience: 'adult', tags: [], facets: { grade: 'adult', female: true } }
+    }, extra || {})
+    // 两条待验源本身带成人+女频信号：验证它们不会漏进成人/女频/类型订阅造成重复计数
+    store.savePool('sources', [
+      mk('http://login.com', 'needs_interaction'),
+      mk('http://js.com', 'unsupported'),
+      mk('http://ok.com', 'ok')
+    ])
+    store.savePool('subscriptions', []); store.savePool('rules', [])
+    const m = publisher.publishAll()
+    // 主发布只含 ok
+    assert.equal(m.files['sources.json'].count, 1)
+    const main = store.readJson(store.dataPath('publish', 'sources.json'), [])
+    assert.deepEqual(main.map(s => s.bookSourceUrl), ['http://ok.com'], '待验源不进主 sources.json')
+    // 待验整批 + 两个子类文件
+    assert.equal(m.files['sources-unverified.json'].count, 2)
+    assert.ok(m.subscribe['sources-unverified.json'], '应有待测订阅')
+    assert.equal(m.subscribe['sources-unverified.json'].label, '待测/需交互书源')
+    assert.equal(m.files['sources-needs-login.json'].count, 1)
+    assert.equal(m.files['sources-unsupported.json'].count, 1)
+    assert.ok(m.subscribe['sources-needs-login.json'])
+    assert.ok(m.subscribe['sources-unsupported.json'])
+    const login = store.readJson(store.dataPath('publish', 'sources-needs-login.json'), [])
+    const unsup = store.readJson(store.dataPath('publish', 'sources-unsupported.json'), [])
+    assert.equal(login[0].verifyKind, 'needs_interaction')
+    assert.equal(unsup[0].verifyKind, 'unsupported')
+    // 不重复计入成人/女频/按类型等主分类订阅（待验源带 adult+female 信号，若漏进会被计入）
+    assert.equal(m.files['sources-adult.json'].count, 1, '待验源不进成人订阅')
+    assert.equal(m.files['sources-liubei.json'].count, 1)
+    assert.equal(m.files['sources-female.json'].count, 1, '待验源不进女频订阅')
+    assert.equal(m.files['sources-text.json'].count, 1, '待验源不进按类型订阅')
+  } finally {
+    if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+    store.setDataDir(process.env.DATA_DIR || path.join(__dirname, '..', 'data'))
+  }
 })
 
 console.log('分类/类型（管理台）:')
@@ -1343,6 +1522,61 @@ console.log('\n隐私防护:')
     assert.ok(!privacy.sanitizeDetail('from /169.254.1.1 port 1').includes('169.254.1.1'))
   })
 
-  console.log(`\n结果: ${pass} 通过 / ${fail} 失败`)
+  console.log('\n管理接口鉴权:')
+  process.env.BSH_NO_LISTEN = '1'
+  const webAuth = require('../src/server/web')
+  const basic = (u, p) => ({ headers: { authorization: 'Basic ' + Buffer.from(u + ':' + p).toString('base64') } })
+  t('safeEqual：相等/不等/不同长度都不误判', () => {
+    assert.equal(webAuth.safeEqual('admin', 'admin'), true)
+    assert.equal(webAuth.safeEqual('admin', 'admiN'), false)
+    assert.equal(webAuth.safeEqual('a', 'aa'), false)
+  })
+  t('未设密码：所有请求放行（保持现状不锁死）', () => {
+    assert.equal(webAuth.checkBasicAuth({ headers: {} }, { user: 'admin', password: '' }), true)
+    assert.equal(webAuth.checkBasicAuth({ headers: {} }, {}), true)
+  })
+  t('设密码：无/错 scheme 拒绝', () => {
+    const a = { user: 'admin', password: 's3cret' }
+    assert.equal(webAuth.checkBasicAuth({ headers: {} }, a), false)
+    assert.equal(webAuth.checkBasicAuth({ headers: { authorization: 'Bearer x' } }, a), false)
+    assert.equal(webAuth.checkBasicAuth({ headers: { authorization: 'BasicNotReal' } }, a), false)
+  })
+  t('设密码：正确/错误账号密码', () => {
+    const a = { user: 'admin', password: 's3cret' }
+    assert.equal(webAuth.checkBasicAuth(basic('admin', 's3cret'), a), true)
+    assert.equal(webAuth.checkBasicAuth(basic('admin', 'wrong'), a), false)
+    assert.equal(webAuth.checkBasicAuth(basic('hacker', 's3cret'), a), false)
+  })
+  t('设密码：默认用户名 admin（user 未配置）', () => {
+    assert.equal(webAuth.checkBasicAuth(basic('admin', 'pw'), { password: 'pw' }), true)
+    assert.equal(webAuth.checkBasicAuth(basic('other', 'pw'), { password: 'pw' }), false)
+  })
+  t('非法 base64 / 无冒号的 Basic 头不崩溃且拒绝', () => {
+    const a = { user: 'admin', password: 'pw' }
+    assert.equal(webAuth.checkBasicAuth({ headers: { authorization: 'Basic !!!notbase64!!!' } }, a), false)
+    assert.equal(webAuth.checkBasicAuth({ headers: { authorization: 'Basic ' + Buffer.from('nocolon').toString('base64') } }, a), false)
+  })
+  t('isPublicPath：OPTIONS / /publish/* /api/health 公开', () => {
+    const u = p => ({ pathname: p })
+    assert.equal(webAuth.isPublicPath(u('/api/config'), 'OPTIONS'), true)
+    assert.equal(webAuth.isPublicPath(u('/publish/sources.json'), 'GET'), true)
+    assert.equal(webAuth.isPublicPath(u('/publish/tag/foo.json'), 'GET'), true)
+    assert.equal(webAuth.isPublicPath(u('/api/health'), 'GET'), true)
+  })
+  t('isPublicPath：管理 API / 管理页 / SSE / 标签列表不公开', () => {
+    const u = p => ({ pathname: p })
+    for (const p of ['/api/config', '/api/collect', '/api/check', '/api/pool', '/api/publish/tags', '/api/events', '/api/logs', '/', '/index.html', '/web/app.js', '/publishx/api/config']) {
+      assert.equal(webAuth.isPublicPath(u(p), 'GET'), false, p + ' 不应公开')
+      assert.equal(webAuth.isPublicPath(u(p), 'POST'), false, p + ' 不应公开')
+    }
+  })
+  t('isPublicPath：/publish/ 穿透 .. 经 URL 归一化后不再公开', () => {
+    const norm = p => new URL(p, 'http://localhost')
+    assert.equal(webAuth.isPublicPath(norm('/publish/../api/config'), 'GET'), false)
+    assert.equal(webAuth.isPublicPath(norm('/publish/%2e%2e/api/config'), 'GET'), false)
+  })
+  delete process.env.BSH_NO_LISTEN
+
+console.log(`\n结果: ${pass} 通过 / ${fail} 失败`)
   process.exit(fail ? 1 : 0)
 })()

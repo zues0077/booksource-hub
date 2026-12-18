@@ -847,16 +847,16 @@
     else {
       const urls = r.urls || {}
       const sub = r.subscribe || {}
-      const line = (k, v) => `<div style="margin:4px 0"><b>${esc((sub[k] && sub[k].label) || k)}</b>: <code>${esc(v)}</code></div>`
+      const line = (k, v) => `<div class="sub-row"><b>${esc((sub[k] && sub[k].label) || k)}</b>: <code>${esc(v)}</code> <button class="ghost qr-btn" data-qrurl="${esc(v)}" data-qrlabel="${esc((sub[k] && sub[k].label) || k)}" title="显示二维码">二维码</button></div>`
       $('pubResult').innerHTML = `<div>发布成功：${esc((r.manifest && r.manifest.release_id) || '')}　书源 ${(r.manifest && r.manifest.files && r.manifest.files['sources.json'] && r.manifest.files['sources.json'].count) || 0} 条</div>
         <div style="margin-top:10px">${Object.entries(urls).filter(([k]) => k !== 'manifest').map(([k, v]) => line(k, v)).join('')}</div>
-        <div class="sub" style="margin-top:10px">手机 Legado APP 网络导入/规则订阅这些 URL 即可。按类型订阅请选对应分类 URL（如漫画/有声/成人），不想订某类就不订。分类在书源页「改分类」里可随时调。</div>`
+        <div class="sub" style="margin-top:10px">手机 Legado APP 网络导入/规则订阅这些 URL 即可。按类型订阅请选对应分类 URL（如漫画/有声/成人），不想订某类就不订。分类在书源页「改分类」里可随时调。点每行「二维码」按钮可弹出大图供手机扫码。</div>`
       toast('发布完成')
       loadTagSubscribeList()
     }
     e.target.disabled = false
   }
-  // 标签订阅入口：列出所有可订阅标签，点标签复制手机订阅链接
+  // 标签订阅入口：列出所有可订阅标签，点标签复制手机订阅链接；点二维码弹码
   async function loadTagSubscribeList() {
     const box = $('tagSubscribeList')
     if (!box) return
@@ -866,7 +866,7 @@
     const host = location.origin
     box.innerHTML = r.tags.slice(0, 80).map(t => {
       const url = `${host}/publish/tag/${encodeURIComponent(t.tag)}.json`
-      return `<span class="badge brand" style="cursor:pointer;margin:3px" data-tagurl="${esc(url)}" title="点击复制订阅链接">${esc(t.tag)} (${t.count})</span>`
+      return `<span class="tag-sub-item"><span class="badge brand" style="cursor:pointer" data-tagurl="${esc(url)}" title="点击复制订阅链接">${esc(t.tag)} (${t.count})</span><button class="ghost qr-btn" data-qrurl="${esc(url)}" data-qrlabel="${esc(t.tag)} 标签" title="显示二维码">码</button></span>`
     }).join('')
     box.querySelectorAll('[data-tagurl]').forEach(el => el.onclick = async () => {
       try { await navigator.clipboard.writeText(el.dataset.tagurl); toast('已复制：' + el.dataset.tagurl) }
@@ -874,6 +874,45 @@
     })
   }
   loadTagSubscribeList()
+
+  // ===== 二维码弹层：本地生成，零依赖、离线可用 =====
+  function drawQrCanvas(canvas, url, ecc) {
+    const qr = window.QrCode.encode(url, ecc || 'M')
+    const n = qr.size
+    const quiet = 4 // 静区，扫码识别需要
+    const scale = Math.max(4, Math.floor(320 / (n + quiet * 2))) // 单模块像素，保证总宽约 320px
+    const side = (n + quiet * 2) * scale
+    canvas.width = side; canvas.height = side
+    canvas.style.width = side + 'px'; canvas.style.height = side + 'px'
+    const ctx = canvas.getContext('2d')
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, side, side)
+    ctx.fillStyle = '#000'
+    for (let y = 0; y < n; y++)
+      for (let x = 0; x < n; x++)
+        if (qr.modules[y][x]) ctx.fillRect((x + quiet) * scale, (y + quiet) * scale, scale, scale)
+  }
+  function showQr(url, label) {
+    const overlay = $('qrOverlay')
+    if (!overlay || !window.QrCode) { toast('二维码组件未加载'); return }
+    $('qrTitle').textContent = (label || '订阅') + ' 二维码'
+    $('qrUrl').textContent = url
+    const host = $('qrImage')
+    host.innerHTML = ''
+    const canvas = document.createElement('canvas')
+    host.appendChild(canvas)
+    try { drawQrCanvas(canvas, url, 'M') }
+    catch (e) { host.textContent = '二维码生成失败：' + (e && e.message || e) }
+    overlay.style.display = 'flex'
+  }
+  function closeQr() { const o = $('qrOverlay'); if (o) o.style.display = 'none' }
+  // 事件委托：发布结果区 + 标签订阅区的二维码按钮都走这里
+  document.addEventListener('click', e => {
+    const btn = e.target && e.target.closest && e.target.closest('[data-qrurl]')
+    if (btn) { showQr(btn.dataset.qrurl, btn.dataset.qrlabel); return }
+  })
+  $('qrClose').onclick = closeQr
+  $('qrOverlay').onclick = e => { if (e.target === $('qrOverlay')) closeQr() }
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeQr() })
 
   // ===== 上游管理 =====
   let upstreamCache = []

@@ -117,7 +117,32 @@ function evalOne(text, expr, opts = {}) {
   return cssSelect(text, e)
 }
 
-/** 是否含 legado 高级语法（需要 JS 引擎，本求值器不支持） */
+/**
+ * 搜索地址是否「主体整体靠 JS 生成」（纯 JS 源）——即去掉 {{key}}/{{page}}、空白后，
+ * 仍是 JS 表达式，或以 @js:/<js 开头。仅某字段含 JS、主体是普通 URL 的不算。
+ * 依据：方案 Top1「只有 searchUrl 主体整体靠 JS 生成才 unsupported」。
+ * 注意：普通 URL 查询串里带 java./webView:true 等字样不算主体 JS（以协议头判定为准）。
+ */
+function isPureJsSearchUrl(expr) {
+  let s = String(expr == null ? '' : expr).trim()
+  if (!s) return false
+  if (/^@js:/i.test(s) || /^<js[\s>]/i.test(s)) return true
+  // 主体是 Java/eval/$.ajax 调用 → 纯 JS（即便内部字符串含 //，不能当普通 URL）
+  if (/^(?:java\.|java\s*[\(\[])|\beval\s*\(|^\$\.(?:ajax|get|post)\b/i.test(s)) return true
+  // 普通 URL（含 //、协议头、@js 出现在 query/字段里）一律不算主体 JS
+  if (/^https?:\/\//i.test(s) || /\/\//.test(s)) return false
+  // 去掉 {{key}}/{{page}} 渲染占位后仍剩 JS 表达式主体
+  s = s.replace(/\{\{\s*(?:key|page)\s*\}\}/gi, '').trim()
+  if (!s) return false
+  if (/\bjava\.(?:ajax|get|post|getCookie|startBrowser)|\beval\s*\(/i.test(s)) return true
+  return false
+}
+
+/**
+ * 是否含 legado 高级语法（需要 JS 引擎，本求值器不支持）。
+ * 通用判定：规则任意片段含 JS 关键字即为 true（供 evalOne/applyRule 使用，语义不变）。
+ * searchUrl 的「整体纯 JS」判定请用 isPureJsSearchUrl，别把「某字段含 JS 的普通 URL」误判为纯 JS。
+ */
 function isUnsupported(expr) {
   const e = String(expr || '')
   return /@js:|<js|java\.|\{\{java|webView|eval\s*\(/.test(e)
@@ -191,7 +216,8 @@ function pick(row, v) {
 /** 构造搜索请求（渲染 {{key}}/{{page}}，处理 POST/header/charset） */
 function buildSearchRequest(source, keyword, page = 1) {
   let s = String(source.searchUrl || '').trim()
-  const isJs = isUnsupported(s)
+  // 只有 searchUrl 主体整体靠 JS 生成才算纯 JS 请求；普通 URL 里某字段含 JS 照常发请求
+  const isJs = isPureJsSearchUrl(s)
   s = s.replace(/\{\{key\}\}/gi, encodeURIComponent(keyword))
       .replace(/\{\{page\}\}/gi, String(page))
   let method = 'GET', body = undefined
@@ -214,6 +240,6 @@ function buildSearchRequest(source, keyword, page = 1) {
 
 module.exports = {
   jsonPath, cssSelect, evalOne, applyRule, extractBookList,
-  buildSearchRequest, isUnsupported, isJson, stripTags, deepFind,
+  buildSearchRequest, isUnsupported, isPureJsSearchUrl, isJson, stripTags, deepFind,
   pickValue: applyRuleObj
 }

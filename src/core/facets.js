@@ -25,6 +25,33 @@ const VALID_PURPOSE = ['reading', 'search', 'tts', 'export']
 const VALID_SURFACE = ['web', 'desktop', 'mobile', 'app-api', 'fusion']
 
 /**
+ * 待验（unverified）：引擎测不了但站点可能可用的源，与失效源严格区分。
+ * - needs_interaction：需登录/交互（webJs 非空 / webView:true / loginUrl-Cookie / 表单点击滑动语义）。
+ * - unsupported：引擎无对应执行/嗅探能力（非文本 type 但只支持文本、sourceRegex 嗅探 mp3/mp4/m3u8、需原生 WebView/第三方 App 跳转）。
+ * 两类都不是失效——手机 Legado 有真实引擎，可自行导入试用，故单独发布供订阅验证。
+ * 注意：本模块只读 health.status 分类，不产生/修改状态——与「测活引擎」组通过 status 字段解耦。
+ */
+const VERIFY_NEEDS_INTERACTION = 'needs_interaction'
+const VERIFY_UNSUPPORTED = 'unsupported'
+const VERIFY_KINDS = [VERIFY_NEEDS_INTERACTION, VERIFY_UNSUPPORTED]
+const UNVERIFIED_LABEL = { needs_interaction: '需交互', unsupported: '引擎不支持' }
+
+/** 取源的健康状态字符串（无 health 视为 ok，对齐 publisher.exportSources 的现有默认） */
+function healthStatus(source) {
+  const h = source && source._meta && source._meta.health
+  return (h && h.status) || 'ok'
+}
+
+/** 是否为待验源（needs_interaction 或 unsupported）；按 health.status 判定 */
+function isUnverified(source) { return VERIFY_KINDS.includes(healthStatus(source)) }
+
+/** 待验子类：needs_interaction / unsupported；非待验返回 '' */
+function verifyKind(source) {
+  const st = healthStatus(source)
+  return st === VERIFY_NEEDS_INTERACTION || st === VERIFY_UNSUPPORTED ? st : ''
+}
+
+/**
  * 内容分级信号：成人=年龄限制级。不含裸"bl/gay"（易误伤 public/blade/Jable/gayuan）。
  */
 const ADULT_SIG = /成人|18\+|r18|nsfw|福利|porn|adult|涩漫|色漫|肉漫|🔞|禁漫|色情|黄漫|hentai|18禁|限制级|成人向/i
@@ -432,6 +459,7 @@ function summary(sources) {
 
 module.exports = {
   inferFacets, siteKey, hostRaw, facetKey, groupBySite, summary, migrateTags, inferAppFamily, inferGender,
+  isUnverified, verifyKind, healthStatus, VERIFY_KINDS, VERIFY_NEEDS_INTERACTION, VERIFY_UNSUPPORTED, UNVERIFIED_LABEL,
   CONTENT_KIND, KIND_LABEL, VALID_KINDS, VALID_AUDS, VALID_GRADE, VALID_GENRE, VALID_ACCESS, VALID_PURPOSE, VALID_SURFACE,
   VALID_APP, APP_LABEL
 }

@@ -22,6 +22,8 @@ function effectiveCategory(source) {
     auto.grade = auto.facets.grade || 'general'
     auto.female = !!auto.facets.female
     auto.genre = (auto.facets.genre || []).slice()
+    auto.verifyKind = facets.verifyKind(s)
+    auto.unverified = facets.isUnverified(s)
     return auto
   }
   const out = Object.assign({}, auto)
@@ -41,6 +43,8 @@ function effectiveCategory(source) {
   out.grade = out.facets.grade || 'general'
   out.female = !!out.facets.female
   out.genre = (out.facets.genre || []).slice()
+  out.verifyKind = facets.verifyKind(s)
+  out.unverified = facets.isUnverified(s)
   return out
 }
 
