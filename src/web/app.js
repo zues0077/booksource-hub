@@ -291,13 +291,14 @@
       catSel.innerHTML = opts.map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('')
       catSel.value = src.category
     }
-    // 题材标签：全部 / 腐向BL / 百合GL / 同志Gay / 言情BG（按实际计数）
+    // 题材标签：由 stats.byGenre 全量键生成（将来新增题材自动出现），保留计数显示
     const genreSel = $('fcGenre')
     if (genreSel && st.ok) {
       const bg = st.byGenre || {}
-      const opts = [['', '全部题材'], ...Object.keys({ '腐向BL': 1, '百合GL': 1, '同志Gay': 1, '言情BG': 1 }).filter(g => bg[g] > 0).map(g => [g, `${g} (${bg[g]})`])]
+      const opts = [['', '全部题材'], ...Object.keys(bg).filter(g => bg[g] > 0).sort((a, b) => bg[b] - bg[a]).map(g => [g, `${g} (${bg[g]})`])]
       genreSel.innerHTML = opts.map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('')
-      genreSel.value = src.genre
+      genreSel.value = src.genre && bg[src.genre] > 0 ? src.genre : '' // 题材已下线时回落全部，避免选中不存在的项
+      if (src.genre && bg[src.genre] <= 0) src.genre = ''
     }
     // 状态筛选：由 STATUS_MAP 生成，覆盖后端全部真实状态；有计数的显示计数
     const statusSel = $('srcStatus')
