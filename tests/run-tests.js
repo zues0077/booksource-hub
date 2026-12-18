@@ -1159,6 +1159,20 @@ t('exportRules：静态替换规则 uncheckable 应发布，invalid 排除', () 
   assert.ok(!urls.includes('r3'), 'invalid 规则不发布')
   assert.ok(!urls.includes('r4'), '停用规则不发布')
 })
+t('exportRss：服务端测活完全不卡订阅发布——含invalid/dead/uncheckable都发，只排除停用', () => {
+  const mk = (url, st, disabled) => ({ sourceUrl: url, sourceName: url, ruleArticles: '',
+    ...(disabled ? { enabled: false } : {}),
+    _meta: st ? { rssHealth: { status: st } } : {} })
+  const pool = [
+    mk('u-uncheckable', 'uncheckable'), mk('u-blocked', 'blocked'), mk('u-pending', 'pending'),
+    mk('u-none', null), mk('u-weak', 'weak'), mk('u-ok', 'ok'),
+    mk('u-invalid', 'invalid'), mk('u-dead', 'dead'), mk('u-disabled', 'ok', true)
+  ]
+  const urls = publisher.exportRss(pool, {}, new Set()).map(x => x.sourceUrl)
+  for (const u of ['u-uncheckable', 'u-blocked', 'u-pending', 'u-none', 'u-weak', 'u-ok', 'u-invalid', 'u-dead'])
+    assert.ok(urls.includes(u), u + ' 服务端测活结果不该卡订阅发布（手机端可能可用）')
+  assert.ok(!urls.includes('u-disabled'), '停用源不发布')
+})
 t('store.rotateBackups：同日多份只留最近+每日最后', () => {
   const fs = require('node:fs'), p = require('node:path'), os = require('node:os')
   const td = fs.mkdtempSync(p.join(os.tmpdir(), 'bsh-bk-'))

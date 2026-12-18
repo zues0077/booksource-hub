@@ -204,8 +204,12 @@ function exportRss(pool, ledger, dirty) {
   const out = pool
     .filter(s => {
       if (governance.isExcludedFromPublish(s)) return false
-      const st = (s._meta && s._meta.rssHealth && s._meta.rssHealth.status) || 'ok'
-      return st === 'ok' || st === 'weak'
+      // 订阅源是给手机 Legado 用的规则对象，大量是 JS 工具源/单URL/需登录源，
+      // 服务端无 WebView/无登录UI，测活结论不可信（"服务端搜不出≠手机端搜不出"）。
+      // 历史基线 2778/2820 条几乎全发布，设计意图就是订阅源不按服务端测活卡发布。
+      // 这里只认 governance（停用/拉黑/顶层 enabled:false），完全不看 rssHealth，
+      // 否则定时 checkRss 把源标成 dead/invalid 会让 rss.json 从 2778 暴跌到 66。
+      return true
     })
     .map(s => {
       const o = {}
