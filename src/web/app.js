@@ -82,6 +82,24 @@
     const tagTop = Object.entries(tags).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, v]) => `${k} ${v}`).join(' · ')
     parts.push('常见标签：' + (tagTop || '无'))
     $('ovDist').innerHTML = parts.map(p => `<div style="margin:6px 0">${esc(p)}</div>`).join('')
+    // 上游健康卡片：复用 /api/upstreams 的 quality，只列客观数据 + 规则推导建议
+    try {
+      const ur = await api.upstreams()
+      if (ur.ok) {
+        const rows = (ur.upstreams || []).filter(u => u.quality && u.quality.contrib > 0).map(u => {
+          const q = u.quality
+          const bad = (q.invalid || 0) + (q.dead || 0)
+          let advice = ''
+          if (q.tested >= 50 && bad / q.tested > 0.5) advice = '<span class="badge warn">建议停用观察</span>'
+          else if (q.tested === 0) advice = '<span class="badge gray">未测活</span>'
+          return `<div class="facet-row" style="align-items:center">
+            <div class="facet-row-name"><b>${esc(u.id)}</b> · 贡献 ${q.contrib} · 已测 ${q.tested}/${q.contrib}</div>
+            <div class="facet-row-badges"><span class="badge ok">✅${q.ok || 0}</span> <span class="badge warn">⚠️${q.weak || 0}</span> <span class="badge fail">❌${bad}</span> <span class="badge gray">⏳${q.other || 0}</span> ${advice}</div>
+          </div>`
+        })
+        $('ovUpstreamHealth').innerHTML = rows.length ? rows.join('') : '暂无已入库的上游数据'
+      }
+    } catch (e) { $('ovUpstreamHealth').textContent = '上游健康加载失败' }
   }
   $('btnRefresh').onclick = loadOverview
 
@@ -864,10 +882,23 @@
     if (!r.ok) { toast('上游加载失败：' + r.error); return }
     upstreamCache = r.upstreams || []
     $('upCount').textContent = `共 ${upstreamCache.length} 个上游`
+    // 三段式健康徽章：把"只测了N条"摆在明面上，避免百分比掩盖样本量不足
+    const qualityCell = (q) => {
+      if (!q || !q.contrib) return '<span class="sub">-</span>'
+      const bad = (q.invalid || 0) + (q.dead || 0)
+      const html = `<span class="badge ok">✅${q.ok || 0}</span> <span class="badge warn">⚠️${q.weak || 0}</span> <span class="badge fail">❌${bad}</span> <span class="badge gray">⏳${q.other || 0}</span>`
+      return `<div>${html}</div><div class="sub">已测 ${q.tested || 0}/${q.contrib}</div>`
+    }
+    const siteCell = (q) => {
+      if (!q || !q.siteCount) return '<span class="sub">-</span>'
+      return `<span title="${esc((q.topSites || []).join('、'))}">${q.siteCount} 站</span>`
+    }
     $('upBody').innerHTML = upstreamCache.map((u, i) => `<tr>
       <td><code>${esc(u.id)}</code></td><td>${esc(u.name || '')}</td><td>${esc(u.type || '')}</td>
       <td><input type="checkbox" data-up-en="${i}" ${u.enabled !== false ? 'checked' : ''}></td>
-      <td>${u.intervalHours || 24}</td><td>${u._source === 'data' ? '自定义' : '内置'}</td>
+      <td>${u.intervalHours || 24}</td><td>${(u.quality && u.quality.contrib) || 0}</td>
+      <td>${qualityCell(u.quality)}</td><td>${siteCell(u.quality)}</td>
+      <td>${u._source === 'data' ? '自定义' : '内置'}</td>
       <td>
         <button class="ghost" data-up-edit="${i}">编辑</button>
         <button class="ghost" data-up-test="${i}">试采</button>

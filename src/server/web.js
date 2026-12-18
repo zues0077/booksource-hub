@@ -388,6 +388,47 @@ const routes = {
     const ov = fs.existsSync(ovFile) ? (store.readJson(ovFile, { upstreams: [] }).upstreams || []) : []
     const ovById = new Map(ov.map(x => [x.id, x]))
     const list = loadUpstreams().map(u => Object.assign({}, u, { _source: ovById.has(u.id) && !ovById.get(u.id)._deleted ? 'data' : 'builtin' }))
+    // 质量聚合：按 _meta.source 归因，给每个上游算贡献/已测/状态分布/站点覆盖/最近采集。
+    // 只从池子实时算客观数据，判定建议由前端按规则推导（不放主观文字）。
+    const pool = store.loadPool('sources')
+    const subs = store.loadPool('subscriptions')
+    const agg = new Map() // source -> {contrib, tested, ok, weak, invalid, dead, other, sites:Map<site,count>, lastCollected}
+    const blank = () => ({ contrib: 0, tested: 0, ok: 0, weak: 0, invalid: 0, dead: 0, other: 0, sites: new Map(), lastCollected: 0 })
+    const ensure = (id) => {
+      let a = agg.get(id)
+      if (!a) { a = blank(); agg.set(id, a) }
+      return a
+    }
+    const bucket = (st) => (st === 'ok' || st === 'weak' || st === 'invalid' || st === 'dead') ? st : 'other'
+    for (const s of pool) {
+      const src = s._meta && s._meta.source
+      if (!src) continue
+      const a = ensure(src)
+      a.contrib++
+      const h = s._meta.health || {}
+      const st = h.status || 'pending'
+      if (h.checkedAt) a.tested++
+      a[bucket(st)]++
+      const site = facets.siteKey(s)
+      if (site) a.sites.set(site, (a.sites.get(site) || 0) + 1)
+      if (h.checkedAt > a.lastCollected) a.lastCollected = h.checkedAt
+    }
+    for (const s of subs) {
+      const src = s._meta && (s._meta.source || s._meta.origin)
+      if (src) ensure(src).contrib++
+    }
+    const state = store.loadState()
+    const lastRuns = (state && state.lastRun) || (state && state.lastCollectRuns) || {}
+    for (const u of list) {
+      const a = agg.get(u.id) || blank()
+      const topSites = [...a.sites.entries()].sort((x, y) => y[1] - x[1]).slice(0, 5).map(([k]) => k)
+      u.quality = {
+        contrib: a.contrib, tested: a.tested,
+        ok: a.ok, weak: a.weak, invalid: a.invalid, dead: a.dead, other: a.other,
+        siteCount: a.sites.size, topSites,
+        lastCollected: a.lastCollected || Number(lastRuns[u.id]) || 0
+      }
+    }
     return { ok: true, upstreams: list, total: base.length }
   },
 
