@@ -52,6 +52,21 @@ function verifyKind(source) {
 }
 
 /**
+ * 纯发现型源（discovery_only）：searchUrl 为空、但有 exploreUrl + ruleExplore——
+ * 只能"发现"页选分类翻列表，没有全局搜索入口，搜书名搜不到。Legado 里这类源是正常可用的，
+ * 但测活引擎用搜索测会判 invalid(no_url)/needs_interaction——是"拿搜索的尺子量浏览型源"，非失效。
+ * 识别只用可信字段 searchUrl/exploreUrl/ruleExplore，不扫 ruleSearch 正文：
+ *   即使源带 ruleSearch，只要 searchUrl 为空（搜索入口没配），仍算纯发现型。
+ */
+const DISCOVERY_ONLY = 'discovery_only'
+const DISCOVERY_LABEL = '仅发现'
+function isBlank(v) { return v == null || String(v).trim() === '' }
+function isDiscoveryOnly(source) {
+  const s = source || {}
+  return isBlank(s.searchUrl) && !isBlank(s.exploreUrl) && !isBlank(s.ruleExplore)
+}
+
+/**
  * 内容分级信号：成人=年龄限制级。不含裸"bl/gay"（易误伤 public/blade/Jable/gayuan）。
  */
 const ADULT_SIG = /成人|18\+|r18|nsfw|福利|porn|adult|涩漫|色漫|肉漫|🔞|禁漫|色情|黄漫|hentai|18禁|限制级|成人向/i
@@ -460,6 +475,7 @@ function summary(sources) {
 module.exports = {
   inferFacets, siteKey, hostRaw, facetKey, groupBySite, summary, migrateTags, inferAppFamily, inferGender,
   isUnverified, verifyKind, healthStatus, VERIFY_KINDS, VERIFY_NEEDS_INTERACTION, VERIFY_UNSUPPORTED, UNVERIFIED_LABEL,
+  isDiscoveryOnly, DISCOVERY_ONLY, DISCOVERY_LABEL,
   CONTENT_KIND, KIND_LABEL, VALID_KINDS, VALID_AUDS, VALID_GRADE, VALID_GENRE, VALID_ACCESS, VALID_PURPOSE, VALID_SURFACE,
   VALID_APP, APP_LABEL
 }

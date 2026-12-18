@@ -24,6 +24,7 @@ function effectiveCategory(source) {
     auto.genre = (auto.facets.genre || []).slice()
     auto.verifyKind = facets.verifyKind(s)
     auto.unverified = facets.isUnverified(s)
+    auto.discoveryOnly = facets.isDiscoveryOnly(s)
     return auto
   }
   const out = Object.assign({}, auto)
@@ -45,6 +46,7 @@ function effectiveCategory(source) {
   out.genre = (out.facets.genre || []).slice()
   out.verifyKind = facets.verifyKind(s)
   out.unverified = facets.isUnverified(s)
+  out.discoveryOnly = facets.isDiscoveryOnly(s)
   return out
 }
 

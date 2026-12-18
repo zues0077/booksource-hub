@@ -158,6 +158,43 @@ t('构造搜索请求渲染关键词', () => {
   assert.ok(req.url.includes('kw=%E5%89%91%E6%9D%A5'))
   assert.ok(req.url.includes('p=2'))
 })
+// 修相对路径 searchUrl 误判（对齐 Legado getAbsoluteURL: new URL(relative, base)）
+t('buildSearchRequest：相对路径 /s.php + ,{POST} → 绝对URL且method=POST', () => {
+  const req = rule.buildSearchRequest({ bookSourceUrl: 'http://x.com', searchUrl: '/s.php,{"method":"POST"}' }, '剑来')
+  assert.equal(req.url, 'http://x.com/s.php')
+  assert.equal(req.method, 'POST')
+  assert.ok(req.body.includes('key='))
+})
+t('buildSearchRequest：根相对路径 /search/ 拼接', () => {
+  const req = rule.buildSearchRequest({ bookSourceUrl: 'http://x.com', searchUrl: '/search/?q={{key}}' }, '剑来')
+  assert.equal(req.url, 'http://x.com/search/?q=%E5%89%91%E6%9D%A5')
+})
+t('buildSearchRequest：不带 / 的 s.php 相对拼接', () => {
+  const req = rule.buildSearchRequest({ bookSourceUrl: 'http://x.com', searchUrl: 's.php?q={{key}}' }, '剑来')
+  assert.equal(req.url, 'http://x.com/s.php?q=%E5%89%91%E6%9D%A5')
+})
+t('buildSearchRequest：bookSourceUrl 带路径时以目录为基准', () => {
+  const req = rule.buildSearchRequest({ bookSourceUrl: 'http://x.com/book/', searchUrl: 's.php?q={{key}}' }, '剑来')
+  assert.equal(req.url, 'http://x.com/book/s.php?q=%E5%89%91%E6%9D%A5')
+})
+t('buildSearchRequest：绝对URL不受影响', () => {
+  const req = rule.buildSearchRequest({ bookSourceUrl: 'http://x.com', searchUrl: 'https://other.com/s?q={{key}}' }, '剑来')
+  assert.equal(req.url, 'https://other.com/s?q=%E5%89%91%E6%9D%A5')
+})
+t('buildSearchRequest：纯JS源不拼基准', () => {
+  const req = rule.buildSearchRequest({ bookSourceUrl: 'http://x.com', searchUrl: '@js:java.ajax("/s?k={{key}}")' }, '剑来')
+  assert.equal(req.isJs, true)
+  assert.ok(!req.url.startsWith('http://x.com/'), '纯JS原样保留，不拼基准')
+})
+t('buildSearchRequest：真无法解析的仍保留原值交 checker 判 no_url', () => {
+  const req = rule.buildSearchRequest({ bookSourceUrl: 'not-a-url', searchUrl: '/s?q={{key}}' }, '剑来')
+  assert.equal(req.url, '/s?q=%E5%89%91%E6%9D%A5', '基准非法时保留相对值，由 checker 兜底')
+})
+t('buildSearchRequest：home/search 相对目录拼接 + ,{POST body}', () => {
+  const req = rule.buildSearchRequest({ bookSourceUrl: 'https://www.zztxt.net', searchUrl: 'home/search,{"method":"POST","body":"q={{key}}"}' }, '剑来')
+  assert.equal(req.url, 'https://www.zztxt.net/home/search')
+  assert.equal(req.method, 'POST')
+})
 // 测活优化 Top1：纯 JS 主体 vs 普通 URL+字段 JS 分级
 t('isPureJsSearchUrl：@js:/<js/java.ajax 主体判纯JS', () => {
   assert.equal(rule.isPureJsSearchUrl('@js:java.ajax("x")'), true)
@@ -800,6 +837,110 @@ t('publisher：待验源进 sources-unverified + 两个子类文件，不进主 
     assert.equal(m.files['sources-liubei.json'].count, 1)
     assert.equal(m.files['sources-female.json'].count, 1, '待验源不进女频订阅')
     assert.equal(m.files['sources-text.json'].count, 1, '待验源不进按类型订阅')
+  } finally {
+    if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+    store.setDataDir(process.env.DATA_DIR || path.join(__dirname, '..', 'data'))
+  }
+})
+
+t('facets.isDiscoveryOnly：纯发现型识别（只用可信字段，不扫 ruleSearch 正文）', () => {
+  // 正例：searchUrl 空 + exploreUrl + ruleExplore
+  assert.equal(facets.isDiscoveryOnly({ searchUrl: '', exploreUrl: '首页::http://a.com/list-{{page}}', ruleExplore: { bookList: '.item' } }), true)
+  // 有 ruleSearch 但 searchUrl 空 —— 搜索入口没配，仍算纯发现型
+  assert.equal(facets.isDiscoveryOnly({ searchUrl: '', exploreUrl: 'http://a.com/list', ruleExplore: { bookList: '.item' }, ruleSearch: { bookList: '.s' } }), true)
+  // 反例：有 searchUrl → 能搜索，不是纯发现型
+  assert.equal(facets.isDiscoveryOnly({ searchUrl: 'http://a.com/s?q={{key}}', exploreUrl: 'http://a.com/list', ruleExplore: { bookList: '.item' } }), false)
+  // 反例：无 exploreUrl / 无 ruleExplore / 全空
+  assert.equal(facets.isDiscoveryOnly({ searchUrl: '', exploreUrl: 'http://a.com/list' }), false, '缺 ruleExplore 不算')
+  assert.equal(facets.isDiscoveryOnly({ searchUrl: '', ruleExplore: { bookList: '.item' } }), false, '缺 exploreUrl 不算')
+  assert.equal(facets.isDiscoveryOnly({ searchUrl: '', exploreUrl: '', ruleExplore: null }), false, '全空不算')
+  // 空白字符串按空处理
+  assert.equal(facets.isDiscoveryOnly({ searchUrl: '   ', exploreUrl: 'http://a.com/list', ruleExplore: '{}' }), true)
+  // 不扫 ruleSearch 正文：仅 ruleSearch 里提到 explore 不算
+  assert.equal(facets.isDiscoveryOnly({ searchUrl: '', exploreUrl: '', ruleSearch: { bookList: 'exploreUrl' } }), false)
+})
+
+t('category.effectiveCategory：投射 discoveryOnly 标识', () => {
+  const src = { searchUrl: '', exploreUrl: 'http://a.com/list', ruleExplore: { bookList: '.item' }, _meta: {} }
+  assert.equal(category.effectiveCategory(src).discoveryOnly, true)
+  const withManual = { searchUrl: '', exploreUrl: 'http://a.com/list', ruleExplore: { bookList: '.item' }, _meta: { manual: { mediaType: 'audio' } } }
+  assert.equal(category.effectiveCategory(withManual).discoveryOnly, true, '有 manual 覆盖也应投射')
+  assert.equal(category.effectiveCategory({ searchUrl: 'http://a.com/s', _meta: {} }).discoveryOnly, false)
+})
+
+t('exportDiscovery：失效豁免（no_url）+ 仅发现型标签，真失效仍排除', () => {
+  const mk = (url, status, extra) => Object.assign({
+    bookSourceUrl: url, bookSourceName: 'x', searchUrl: '',
+    exploreUrl: 'http://x.com/list-{{page}}', ruleExplore: { bookList: '.item' },
+    _meta: { health: { status } }
+  }, extra || {})
+  const pool = [
+    mk('http://ok.com', 'ok'),
+    mk('http://weak.com', 'weak'),
+    mk('http://no-url.com', 'invalid', { _meta: { health: { status: 'invalid', evidence: { failureReason: 'no_url' } } } }),
+    mk('http://interact.com', 'needs_interaction'),
+    mk('http://truedead.com', 'dead', { _meta: { health: { status: 'dead', evidence: { failureReason: 'dns' } } } }), // 真失效：不豁免
+    mk('http://blocked.com', 'blocked'), // 其它失效：不发布
+    Object.assign(mk('http://searchable.com', 'ok'), { searchUrl: 'http://searchable.com/s?q={{key}}' }), // 能搜索：不是纯发现型
+    Object.assign(mk('http://banned.com', 'ok'), { _meta: { health: { status: 'ok' }, manual: { blacklisted: true } } }) // 拉黑：不发布
+  ]
+  const out = publisher.exportDiscovery(pool)
+  const urls = out.map(s => s.bookSourceUrl)
+  assert.ok(urls.includes('http://ok.com') && urls.includes('http://weak.com'))
+  assert.ok(urls.includes('http://no-url.com'), 'invalid+no_url 应豁免发布（搜索口径误判）')
+  assert.ok(urls.includes('http://interact.com'), 'needs_interaction 的纯发现型也应发布')
+  assert.ok(!urls.includes('http://truedead.com'), '真 dead(dns) 不豁免')
+  assert.ok(!urls.includes('http://blocked.com'), 'blocked 不发布')
+  assert.ok(!urls.includes('http://searchable.com'), '能搜索的源不是纯发现型')
+  assert.ok(!urls.includes('http://banned.com'), '拉黑源不发布')
+  for (const s of out) {
+    assert.equal(s.discoveryOnly, true)
+    assert.equal(s.tag, '仅发现')
+    assert.ok(s.lastUpdateTime > 0)
+    assert.ok(!('_meta' in s))
+  }
+})
+
+t('publisher：纯发现型源进 sources-discovery + 订阅标签，不进主 sources.json/待验/主分类，失效豁免生效', () => {
+  const fs = require('node:fs')
+  const path = require('node:path')
+  const os = require('node:os')
+  const td = fs.mkdtempSync(path.join(os.tmpdir(), 'bsh-discovery-'))
+  const oldDir = process.env.DATA_DIR
+  process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+  try {
+    const mk = (url, status, extra) => Object.assign({
+      bookSourceUrl: url, bookSourceName: '发现源', bookSourceGroup: 'g', bookSourceType: 0,
+      searchUrl: '', exploreUrl: 'http://x.com/list-{{page}}', ruleExplore: { bookList: '.item' },
+      lastUpdateTime: Date.now(),
+      _meta: { health: { status }, mediaType: 'text', audience: 'adult', tags: [], facets: { grade: 'adult', female: true } }
+    }, extra || {})
+    store.savePool('sources', [
+      mk('http://disc1.com', 'ok'),
+      mk('http://disc2.com', 'invalid', { _meta: { health: { status: 'invalid', evidence: { failureReason: 'no_url' } }, mediaType: 'text', facets: { grade: 'adult', female: true } } }),
+      mk('http://normal.com', 'ok', { searchUrl: 'http://normal.com/s?q={{key}}', exploreUrl: '', ruleExplore: null })
+    ])
+    store.savePool('subscriptions', []); store.savePool('rules', [])
+    const m = publisher.publishAll()
+    // 主发布只含 ok 的普通源；两条纯发现型（含失效豁免那条）不进主 sources.json
+    assert.equal(m.files['sources.json'].count, 1)
+    const main = store.readJson(store.dataPath('publish', 'sources.json'), [])
+    assert.deepEqual(main.map(s => s.bookSourceUrl), ['http://normal.com'])
+    // 纯发现型独立文件 + 订阅标签（两条：ok 与 invalid+no_url 豁免）
+    assert.equal(m.files['sources-discovery.json'].count, 2)
+    assert.ok(m.subscribe['sources-discovery.json'], '应有仅发现订阅')
+    assert.equal(m.subscribe['sources-discovery.json'].label, '仅发现书源')
+    const disc = store.readJson(store.dataPath('publish', 'sources-discovery.json'), [])
+    assert.equal(disc.length, 2)
+    assert.ok(disc.every(s => s.discoveryOnly === true && s.tag === '仅发现'))
+    assert.ok(disc.some(s => s.bookSourceUrl === 'http://disc2.com'), 'invalid+no_url 的纯发现型应被发布')
+    // 不重复：纯发现型不进待验、不进成人/女频/按类型等主分类订阅
+    assert.ok(!m.files['sources-unverified.json'] || m.files['sources-unverified.json'].count === 0)
+    assert.equal(m.files['sources-adult.json'].count, 1, '纯发现型不进成人订阅')
+    assert.equal(m.files['sources-female.json'].count, 1, '纯发现型不进女频订阅')
+    assert.equal(m.files['sources-text.json'].count, 1, '纯发现型不进按类型订阅')
+    // manifest 纳入新文件
+    assert.ok(m.files['sources-discovery.json'].sha256 && m.files['sources-discovery.json'].count === 2)
   } finally {
     if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
     store.setDataDir(process.env.DATA_DIR || path.join(__dirname, '..', 'data'))

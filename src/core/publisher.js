@@ -8,6 +8,7 @@
  *   sources.json  书源数组（只含 ok/weak，按 weight 排序）
  *   sources-unverified.json  待验源（needs_interaction/unsupported，引擎测不了但站点可能可用，供手机端自行验证）
  *   sources-needs-login.json / sources-unsupported.json  待验源的两个子类视图（含义不同，可分别订阅）
+ *   sources-discovery.json   纯发现型源（searchUrl 空+发现规则，只能浏览无搜索入口，带"仅发现"标签）
  *   rss.json      订阅源数组
  *   rules.json    替换规则数组
  *   tts.json      网络TTS朗读引擎数组（HttpTTS，静态配置免测活）
@@ -89,6 +90,9 @@ function exportSources(pool, ledger, dirty) {
   const out = pool
     .filter(s => {
       if (governance.isExcludedFromPublish(s)) return false // 停用/拉黑/顶层 enabled:false 不发布
+      // 纯发现型源（无搜索入口、只能浏览）单独发到 sources-discovery.json，不混入主 sources.json
+      // ——与待验源隔离同理，便于用户把它们和"能搜索的源"区分开（用户明确要求单独分类）。
+      if (facets.isDiscoveryOnly(s)) return false
       const st = (s._meta && s._meta.health && s._meta.health.status) || 'ok'
       return st === 'ok' || st === 'weak'
     })
@@ -128,6 +132,8 @@ function exportUnverified(pool, ledger, dirty) {
   const out = pool
     .filter(s => {
       if (governance.isExcludedFromPublish(s)) return false
+      // 纯发现型源单独归类，不重复进待验订阅（其健康状态是搜索口径误判，不具备待验意义）
+      if (facets.isDiscoveryOnly(s)) return false
       return facets.isUnverified(s)
     })
     .sort((a, b) => {
@@ -143,6 +149,46 @@ function exportUnverified(pool, ledger, dirty) {
       o.verifyKind = facets.verifyKind(s) // needs_interaction | unsupported，供子类视图拆分与手机端辨识
       const content = { url: s.bookSourceUrl, rules: s.ruleSearch, toc: s.ruleToc, content: s.ruleContent, info: s.ruleBookInfo, header: s.header, group: s.bookSourceGroup, name: s.bookSourceName }
       o.lastUpdateTime = allocateUpdateTime('unverified:' + s.bookSourceUrl, content, s.lastUpdateTime, ownLedger, ownDirty)
+      return o
+    })
+  if (!ledger) attachPendingLedger(out, ownLedger, ownDirty)
+  return out
+}
+
+/**
+ * 纯发现型源导出：searchUrl 空 + exploreUrl + ruleExplore，只能在"发现"页浏览、无全局搜索入口。
+ * 这不是失效——测活引擎用搜索测会判 invalid(no_url)/needs_interaction，是"拿搜索的尺子量浏览型源"。
+ * 失效豁免：health.status 为 invalid/dead 且 failureReason 恰为 'no_url'（搜索地址无法解析）时，
+ *   视为测活口径误判，仍纳入发布；其它真失效（dead/网络错误/反爬等）不豁免。
+ * 与 exportUnverified 同源同构：受治理排除约束，走独立账本前缀 'discovery:'，加 discovery_only 标签。
+ */
+function exportDiscovery(pool, ledger, dirty) {
+  const ownLedger = ledger || {}
+  const ownDirty = dirty || new Set()
+  const out = pool
+    .filter(s => {
+      if (governance.isExcludedFromPublish(s)) return false
+      if (!facets.isDiscoveryOnly(s)) return false
+      const h = (s._meta && s._meta.health) || {}
+      const st = h.status || 'ok'
+      // 被搜索口径误判成失效的（no_url）豁免；真失效仍排除
+      if ((st === 'invalid' || st === 'dead') && (h.evidence && h.evidence.failureReason) === 'no_url') return true
+      return st === 'ok' || st === 'weak' || st === 'needs_interaction' || st === 'unsupported'
+    })
+    .sort((a, b) => {
+      const aa = !!(a._meta && a._meta.manual && a._meta.manual.approved) ? 1 : 0
+      const bb = !!(b._meta && b._meta.manual && b._meta.manual.approved) ? 1 : 0
+      if (aa !== bb) return bb - aa
+      return (b.weight || 0) - (a.weight || 0)
+    })
+    .map(s => {
+      const o = {}
+      for (const k of Object.keys(s)) if (k !== '_meta') o[k] = s[k]
+      o.enabled = true
+      o.discoveryOnly = true // 与 verifyKind 同层：供手机端/订阅清单识别纯发现型
+      o.tag = facets.DISCOVERY_LABEL // '仅发现'：与项目"标签"口径一致，便于列表/筛选
+      const content = { url: s.bookSourceUrl, rules: s.ruleSearch, explore: s.exploreUrl, ruleExplore: s.ruleExplore, toc: s.ruleToc, content: s.ruleContent, info: s.ruleBookInfo, header: s.header, group: s.bookSourceGroup, name: s.bookSourceName }
+      o.lastUpdateTime = allocateUpdateTime('discovery:' + s.bookSourceUrl, content, s.lastUpdateTime, ownLedger, ownDirty)
       return o
     })
   if (!ledger) attachPendingLedger(out, ownLedger, ownDirty)
@@ -211,9 +257,11 @@ function publishAll() {
   const sourcePool = store.loadPool('sources')
   const allSources = exportSources(sourcePool, ledger, dirty)
   const allUnverified = exportUnverified(sourcePool, ledger, dirty)
+  const allDiscovery = exportDiscovery(sourcePool, ledger, dirty)
   const files = {
     'sources.json': allSources,
     'sources-unverified.json': allUnverified,
+    'sources-discovery.json': allDiscovery,
     'rss.json': exportRss(store.loadPool('subscriptions'), ledger, dirty),
     'rules.json': exportRules(store.loadPool('rules')),
     'tts.json': exportTts(store.loadPool('tts'))
@@ -297,6 +345,7 @@ function publishAll() {
   const liveKeys = new Set([
     ...allSources.map(s => 'src:' + s.bookSourceUrl),
     ...allUnverified.map(s => 'unverified:' + s.bookSourceUrl),
+    ...allDiscovery.map(s => 'discovery:' + s.bookSourceUrl),
     ...files['rss.json'].map(s => 'rss:' + s.sourceUrl)
   ])
   for (const k of Object.keys(ledger)) if (!liveKeys.has(k)) { delete ledger[k]; dirty.add(k) }
@@ -330,6 +379,10 @@ function publishAll() {
   }
   if (files['sources-unsupported.json']) {
     subscribe['sources-unsupported.json'] = { label: '引擎未支持书源', kind: 'sources', unverified: true, verifyKind: facets.VERIFY_UNSUPPORTED, url: 'sources-unsupported.json' }
+  }
+  // 纯发现型订阅：无搜索入口、只能"发现"页浏览的源，带"仅发现"标签，单独订阅避免与能搜索的源混淆。
+  if (files['sources-discovery.json'] && files['sources-discovery.json'].length) {
+    subscribe['sources-discovery.json'] = { label: facets.DISCOVERY_LABEL + '书源', kind: 'sources', discoveryOnly: true, url: 'sources-discovery.json' }
   }
   for (const m of MEDIA) if (files[`sources-${m}.json`]) {
     subscribe[`sources-${m}.json`] = { label: MEDIA_LABEL[m] + '书源', kind: 'sources', mediaType: m, audience: '', url: `sources-${m}.json` }
@@ -417,4 +470,4 @@ function listPublishedTags() {
     .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag))
 }
 
-module.exports = { publishAll, exportSources, exportUnverified, exportRss, exportRules, exportTts, fingerprintTimestamp, stableStringify, contentFingerprint, allocateUpdateTime, loadUpdateLedger, sourceTags, exportByTag, listPublishedTags }
+module.exports = { publishAll, exportSources, exportUnverified, exportDiscovery, exportRss, exportRules, exportTts, fingerprintTimestamp, stableStringify, contentFingerprint, allocateUpdateTime, loadUpdateLedger, sourceTags, exportByTag, listPublishedTags }

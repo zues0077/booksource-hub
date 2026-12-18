@@ -213,21 +213,44 @@ function pick(row, v) {
   return Array.isArray(v) ? v[0] : v
 }
 
-/** 构造搜索请求（渲染 {{key}}/{{page}}，处理 POST/header/charset） */
+/** 构造搜索请求（渲染 {{key}}/{{page}}，处理 POST/header/charset，相对路径拼基准） */
 function buildSearchRequest(source, keyword, page = 1) {
   let s = String(source.searchUrl || '').trim()
   // 只有 searchUrl 主体整体靠 JS 生成才算纯 JS 请求；普通 URL 里某字段含 JS 照常发请求
   const isJs = isPureJsSearchUrl(s)
   s = s.replace(/\{\{key\}\}/gi, encodeURIComponent(keyword))
       .replace(/\{\{page\}\}/gi, String(page))
+
+  // URL 选项串：对齐 Legado AnalyzeUrl.paramPattern = \s*,\s*(?=\{)，即逗号后紧跟 { 才算选项分隔。
+  // 兼容本引擎原有的 ",POST" 简写。必须在拼基准 URL 之前剥离，否则会把 {…} 一起拼进路径。
   let method = 'GET', body = undefined
-  // 形如 "url,POST" 或 "url,{\"method\":\"POST\"}"
-  const comma = s.indexOf(',')
-  if (comma > 0 && /POST/i.test(s.slice(comma + 1))) {
-    method = 'POST'
-    s = s.slice(0, comma)
-    body = `key=${encodeURIComponent(keyword)}&page=${page}`
+  let comma = -1
+  const optMatch = s.match(/,\s*(?=\{)/)
+  if (optMatch) comma = optMatch.index
+  else {
+    // 旧写法 "url,POST"（无大括号）：仅当逗号后整段是 POST 才当选项
+    const c2 = s.indexOf(',')
+    if (c2 > 0 && /^\s*POST\s*$/i.test(s.slice(c2 + 1))) comma = c2
   }
+  if (comma > 0) {
+    const options = s.slice(comma + 1)
+    if (/POST/i.test(options)) {
+      method = 'POST'
+      body = `key=${encodeURIComponent(keyword)}&page=${page}`
+    }
+    s = s.slice(0, comma).trim()
+  }
+
+  // 相对路径拼基准（Legado NetworkUtils.getAbsoluteURL: new URL(relative, base)）：
+  //  '/s.php' → 根路径；'s.php' → 相对 bookSourceUrl 所在目录；bookSourceUrl 带路径时以其目录为基准。
+  // 纯 JS 源不拼；拼不出来留给 checker.js 的 no_url 兜底判定。
+  if (!isJs && s && !/^https?:\/\//i.test(s)) {
+    const base = String((source && source.bookSourceUrl) || '').split(',')[0].trim()
+    if (/^https?:\/\//i.test(base)) {
+      try { s = new URL(s, base).href } catch (e) { /* 保留原值，由 checker 判 no_url */ }
+    }
+  }
+
   let headers = { 'User-Agent': 'Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 Mobile Safari/537.36' }
   if (source.header) {
     try {
