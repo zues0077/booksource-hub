@@ -2417,6 +2417,7 @@ console.log('\n隐私防护:')
     assert.equal(webAuth.isPublicPath(u('/api/config'), 'OPTIONS'), true)
     assert.equal(webAuth.isPublicPath(u('/publish/sources.json'), 'GET'), true)
     assert.equal(webAuth.isPublicPath(u('/publish/tag/foo.json'), 'GET'), true)
+  assert.equal(webAuth.isPublicPath(u('/publish/filter.json?type=comic'), 'GET'), true) // 自定义筛选订阅同样公开
     assert.equal(webAuth.isPublicPath(u('/api/health'), 'GET'), true)
   })
   t('isPublicPath：管理 API / 管理页 / SSE / 标签列表不公开', () => {
@@ -2432,6 +2433,93 @@ console.log('\n隐私防护:')
     assert.equal(webAuth.isPublicPath(norm('/publish/%2e%2e/api/config'), 'GET'), false)
   })
   delete process.env.BSH_NO_LISTEN
+
+  console.log('自定义筛选订阅 /publish/filter.json:')
+  t('exportByFilter：默认 scope=published 只含已发布健康源，status 逗号多选', () => {
+    const td = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'bsh-filter-'))
+    const oldDir = process.env.DATA_DIR
+    process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+    try {
+      const mk = (url, status, name, extra) => ({ bookSourceUrl: url, bookSourceName: name || '源-' + url, bookSourceGroup: 'g', bookSourceType: 0, searchUrl: 's', enabled: true,
+        _meta: Object.assign({ health: { status }, tags: [], facets: { contentKind: 'text', surface: ['web'], appFamily: 'legado', siteKey: 'qidian.com' } }, extra || {}) })
+      store.savePool('sources', [
+        mk('http://www.qidian.com/a', 'ok', '起点小说'),
+        mk('http://www.qidian.com/b', 'weak', '起点较弱'),
+        mk('http://dead.example.com/c', 'dead', '已失效源')
+      ])
+      store.savePool('subscriptions', []); store.savePool('rules', [])
+      publisher.publishAll()
+      const all = publisher.exportByFilter({})
+      assert.equal(all.length, 2, '默认只发已发布 2 条 ok/weak，不含 dead')
+      assert.ok(!all.some(o => o.bookSourceUrl.includes('dead')), 'published 绝不含 dead')
+      const okWeak = publisher.exportByFilter({ status: 'ok,weak' })
+      assert.equal(okWeak.length, 2, 'status 逗号多选')
+      const onlyDead = publisher.exportByFilter({ status: 'dead' })
+      assert.equal(onlyDead.length, 0, 'published 下 status=dead 为空')
+      const allScope = publisher.exportByFilter({ scope: 'all', status: 'dead' })
+      assert.equal(allScope.length, 1, 'scope=all 显式放开含 dead')
+      assert.ok(!allScope[0]._meta, 'scope=all 返回去 _meta')
+    } finally {
+      if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+      store.setDataDir(process.env.DATA_DIR || require('node:path').join(__dirname, '..', 'data'))
+    }
+  })
+  t('exportByFilter：type/contentKind/category/genre/surface/site/tag/app/q 各维度', () => {
+    const td = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'bsh-filter-'))
+    const oldDir = process.env.DATA_DIR
+    process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+    try {
+      const base = (url, name, facetsObj) => ({ bookSourceUrl: url, bookSourceName: name, bookSourceGroup: 'g', bookSourceType: 0, searchUrl: 's', enabled: true,
+        _meta: { health: { status: 'ok' }, tags: [], facets: Object.assign({ contentKind: 'text', surface: ['web'], appFamily: 'legado' }, facetsObj || {}) } })
+      store.savePool('sources', [
+        base('http://www.qidian.com/text', '起点文本', { contentKind: 'text', surface: ['web'], appFamily: 'legado' }),
+        base('http://www.manhu.com/comic', '漫画站', { contentKind: 'comic', surface: ['mobile'], appFamily: 'qread', grade: 'adult', genre: ['腐向BL'] }),
+        base('http://www.jjwxc.net/female', '晋江女频', { contentKind: 'text', surface: ['desktop'], appFamily: 'legado', female: true, genre: ['言情BG'] })
+      ])
+      store.savePool('subscriptions', []); store.savePool('rules', [])
+      publisher.publishAll()
+      const urls = p => publisher.exportByFilter(p).map(o => o.bookSourceUrl)
+      assert.deepEqual(urls({ type: 'comic' }), ['http://www.manhu.com/comic'], 'type 按 contentKind')
+      assert.deepEqual(urls({ contentKind: 'comic' }), ['http://www.manhu.com/comic'], 'contentKind 直接筛')
+      assert.deepEqual(urls({ category: 'adult' }), ['http://www.manhu.com/comic'], 'category=adult')
+      assert.deepEqual(urls({ category: 'female' }), ['http://www.jjwxc.net/female'], 'category=female')
+      assert.equal(urls({ category: 'normal' }).length, 1, 'category=normal 只含普通')
+      assert.deepEqual(urls({ genre: '腐向BL' }), ['http://www.manhu.com/comic'], 'genre')
+      assert.equal(urls({ surface: 'web' }).length, 2, 'surface=web 含 desktop（起点+晋江）')
+      assert.deepEqual(urls({ surface: 'mobile' }), ['http://www.manhu.com/comic'], 'surface=mobile')
+      assert.deepEqual(urls({ site: 'jjwxc' }), ['http://www.jjwxc.net/female'], 'site 域名含匹配')
+      assert.deepEqual(urls({ app: 'qread' }), ['http://www.manhu.com/comic'], 'app=appFamily')
+      assert.deepEqual(urls({ q: '晋江' }), ['http://www.jjwxc.net/female'], 'q 名称关键词')
+      assert.deepEqual(urls({ q: 'manhu.com' }), ['http://www.manhu.com/comic'], 'q URL 关键词')
+      // tag 用 sourceTags 口径：成人源含 adult/成人/刘备
+      assert.ok(urls({ tag: 'adult' }).includes('http://www.manhu.com/comic'), 'tag=adult 命中成人源')
+      assert.ok(urls({ tag: '言情BG' }).includes('http://www.jjwxc.net/female'), 'tag 含 facets.genre')
+    } finally {
+      if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+      store.setDataDir(process.env.DATA_DIR || require('node:path').join(__dirname, '..', 'data'))
+    }
+  })
+  t('exportByFilter：limit 封顶 2000 / 非法值空 / 未知参数忽略', () => {
+    const td = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'bsh-filter-'))
+    const oldDir = process.env.DATA_DIR
+    process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+    try {
+      const mk = i => ({ bookSourceUrl: 'http://s' + i + '.com/a', bookSourceName: 'S' + i, bookSourceGroup: 'g', bookSourceType: 0, searchUrl: 's', enabled: true,
+        _meta: { health: { status: 'ok' }, tags: [], facets: { contentKind: 'text' } } })
+      store.savePool('sources', Array.from({ length: 5 }, (_, i) => mk(i)))
+      store.savePool('subscriptions', []); store.savePool('rules', [])
+      publisher.publishAll()
+      assert.equal(publisher.exportByFilter({ limit: 999999 }).length, 5, 'limit 封顶 2000 但受实际条数限制')
+      assert.equal(publisher.exportByFilter({ limit: 2 }).length, 2, 'limit 生效')
+      assert.equal(publisher.exportByFilter({ category: 'bogus' }).length, 0, '非法 category 返回空')
+      assert.equal(publisher.exportByFilter({ status: 'bogus' }).length, 0, '非法 status 返回空')
+      assert.equal(publisher.exportByFilter({ unknownParam: 'x' }).length, 5, '未知参数忽略')
+      assert.equal(publisher.exportByFilter(null).length, 5, 'null 参数不报错')
+    } finally {
+      if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+      store.setDataDir(process.env.DATA_DIR || require('node:path').join(__dirname, '..', 'data'))
+    }
+  })
 
   console.log('网络TTS朗读引擎(kind=tts):')
   t('normalizeTts：合法HttpTTS归一+key字段(name|url)', () => {

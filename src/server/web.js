@@ -36,6 +36,7 @@ const CONFIG_DIR = path.join(__dirname, '..', '..', 'config')
 const WEB_DIR = path.join(__dirname, '..', 'web')
 const MAX_BODY = 16 * 1024 * 1024
 const tagSubCache = new Map() // 动态标签订阅缓存，发布后清空
+const filterSubCache = new Map() // 自定义筛选订阅缓存，发布/分类变更后清空
 
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
@@ -571,6 +572,7 @@ const routes = {
       pool[idx]._meta.facets = facets.inferFacets(pool[idx])
       store.savePool('sources', pool)
       tagSubCache.clear() // 分类变更会改变动态标签订阅结果
+      filterSubCache.clear() // 分类变更会改变自定义筛选订阅结果
       return { ok: true, category: category.effectiveCategory(pool[idx]) }
     })
   },
@@ -1036,6 +1038,7 @@ const routes = {
     return withLock('write:all', async () => {
       const manifest = publisher.publishAll()
       tagSubCache.clear() // 发布后失效动态标签订阅缓存
+      filterSubCache.clear() // 发布后失效自定义筛选订阅缓存
       // 用请求 Host 动态生成订阅 URL：手机用哪个 IP/域名访问，就返回对应的地址
       const rawHost = (req && req.headers && req.headers.host) || `127.0.0.1:${PORT}`
       const host = rawHost.includes(':') && !rawHost.startsWith('[') ? rawHost : `${rawHost}:${PORT}`
@@ -1353,6 +1356,27 @@ const server = http.createServer(async (req, res) => {
     else {
       data = publisher.exportByTag(tag)
       tagSubCache.set(tag, { at: now, data })
+    }
+    return send(res, 200, JSON.stringify(data), 'application/json; charset=utf-8')
+  }
+  // 自定义筛选订阅 /publish/filter.json?<参数>（公开，手机 Legado 按条件订阅）
+  // 从已发布书源（默认 scope=published）按参数实时筛选，返回裸数组，格式同 sources.json。
+  // 缓存 60 秒，key 用完整 query 组合；发布/分类变更会主动 clear（见 tagSubCache.clear 处）。
+  if (req.method === 'GET' && url.pathname === '/publish/filter.json') {
+    const key = url.searchParams.toString()
+    const now = Date.now()
+    const cached = filterSubCache.get(key)
+    let data
+    try {
+      if (cached && now - cached.at < 60 * 1000) data = cached.data
+      else {
+        const params = {}
+        for (const k of url.searchParams.keys()) params[k] = url.searchParams.get(k)
+        data = publisher.exportByFilter(params)
+        filterSubCache.set(key, { at: now, data })
+      }
+    } catch (e) {
+      return send(res, 200, '[]', 'application/json; charset=utf-8') // 参数异常不影响订阅：返回空数组
     }
     return send(res, 200, JSON.stringify(data), 'application/json; charset=utf-8')
   }

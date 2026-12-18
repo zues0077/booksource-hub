@@ -21,6 +21,15 @@
   }
   // 默认隐藏的失效态：与 checker.js 状态体系一致；新增状态时按需同步此处
   const INVALID_STATUSES = ['invalid', 'dead', 'blocked', 'unsupported', 'needs_interaction']
+  // 第1层「可用性」主开关：四组耗散口径对齐发布逻辑（exportSources 只发 ok/weak、exportUnverified 发 needs_interaction/unsupported）
+  // 可用=ok+weak；待验证=需登录/引擎未支持/JS错；不可用=未通过测活；全部=不按状态过滤。
+  // pending/uncheckable/static_suspect 等未定论状态只在「全部」或第3层细分状态里出现。
+  const AVAIL_GROUPS = {
+    ok: { label: '可用', statuses: ['ok', 'weak'] },
+    unverified: { label: '待验证', statuses: ['needs_interaction', 'unsupported', 'js_error'] },
+    unusable: { label: '不可用', statuses: ['blocked', 'dead', 'invalid'] },
+    all: { label: '全部', statuses: null }
+  }
   function statusBadge(st) {
     const [label, cls] = STATUS_MAP[st] || [st || '未知', 'gray']
     return `<span class="badge ${cls}">${esc(label)}</span>`
@@ -152,10 +161,16 @@
     box.scrollTop = box.scrollHeight
   }
 
-  // 书源筛选：contentKind=内容形态 / category=内容分类(adult|female|normal) / genre=题材 / surface/site/status
-  const src = { srcOffset: 0, q: '', status: '', contentKind: '', category: '', genre: '', surface: '', site: '', viewMode: 'table', showInvalid: localStorage.getItem('bsh-show-invalid') === '1' }
-  // 显式选了某个状态时该状态优先，不再排除失效；否则默认排除失效态
-  function statusExclude() { return (!src.showInvalid && !src.status) ? INVALID_STATUSES.join(',') : '' }
+  // 书源筛选：avail=第1层可用性主开关（默认 ok=只显可用）/ status=第3层细分状态
+  const src = { srcOffset: 0, q: '', avail: 'ok', status: '', contentKind: '', category: '', genre: '', surface: '', site: '', viewMode: 'table' }
+  // 主开关转 excludeStatus：后端 /api/pool 的 status 只认单值，故用排除法实现「一组多状态」。
+  // 细分状态 src.status 若显式选了，则以它为准（覆盖主开关），不再叠加排除。
+  function statusExclude() {
+    if (src.status) return ''
+    const allow = AVAIL_GROUPS[src.avail] && AVAIL_GROUPS[src.avail].statuses
+    if (!allow) return '' // 全部：不过滤
+    return Object.keys(STATUS_MAP).filter(st => !allow.includes(st)).join(',')
+  }
   function filterParams() {
     const p = []
     if (src.contentKind) p.push('contentKind=' + encodeURIComponent(src.contentKind))
@@ -213,9 +228,9 @@
         <td><button class="ghost" data-src-cat="${esc(s.bookSourceUrl || '')}">改分类</button> ${govButtons('sources', s.bookSourceUrl || '', !!(s.enabled === false || (s._meta && s._meta.manual && s._meta.manual.disabled)))}</td></tr>`
     }).join('')
     // 组合筛选无结果时给明确提示，避免误以为筛选坏了
-    const emptyHint = (src.contentKind || src.category || src.genre || src.surface || src.site || src.status || src.q)
-      ? '当前筛选组合无结果（例如文本源里没有成人内容，可试试漫画/有声/视频，或把条件改回「全部」）。'
-      : (src.showInvalid ? '暂无数据（可先在总览点「立即采集」）' : '暂无数据；若找的是失效源，请勾选「显示失效源」。')
+    const emptyHint = (src.contentKind || src.category || src.genre || src.surface || src.site || src.status || src.q || src.avail !== 'all')
+      ? '当前筛选组合无结果。可把「可用性」切到全部，或放宽类型/站点等条件。'
+      : '暂无数据（可先在总览点「立即采集」）。'
     $('srcBody').innerHTML = rows || `<tr><td colspan="7" class="empty">${esc(emptyHint)}</td></tr>`
     $('srcBody').querySelectorAll('[data-src-cat]').forEach(el => el.onclick = () => editSourceCategory(el.dataset.srcCat, r.items))
     bindGovButtons($('srcBody'), r.items, loadSources)
@@ -260,7 +275,7 @@
         const merged = Object.assign({}, surfaces)
         merged.web = (merged.web || 0) + (merged.desktop || 0)
         delete merged.desktop
-        const opts = [['', '全部接入方式'], ...Object.keys(FC_SURFACE).filter(k => k !== 'desktop' && merged[k] > 0).map(k => [k, `${FC_SURFACE[k]} (${merged[k]})`])]
+        const opts = [['', '全部站点形态'], ...Object.keys(FC_SURFACE).filter(k => k !== 'desktop' && merged[k] > 0).map(k => [k, `${FC_SURFACE[k]} (${merged[k]})`])]
         surfSel.innerHTML = opts.map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('')
         surfSel.value = src.surface
       }
@@ -325,6 +340,23 @@
   if ($('fcSurface')) $('fcSurface').onchange = e => { src.surface = e.target.value; applyFilter() }
   if ($('fcSite')) $('fcSite').oninput = e => { src.site = e.target.value.trim(); applyFilter() }
   if ($('fcApply')) $('fcApply').onclick = applyFilter
+  // 第1层：可用性主开关（四组互斥，切换后重置分页并刷新）
+  document.querySelectorAll('#availSwitch [data-avail]').forEach(btn => {
+    btn.onclick = () => {
+      src.avail = btn.dataset.avail
+      src.status = '' // 切主开关时清掉第3层细分状态，避免口径打架
+      const ss = $('srcStatus'); if (ss) ss.value = ''
+      document.querySelectorAll('#availSwitch [data-avail]').forEach(b => b.classList.toggle('active', b === btn))
+      applyFilter()
+    }
+  })
+  // 第3层：更多筛选折叠
+  if ($('fcMoreToggle')) $('fcMoreToggle').onclick = () => {
+    const box = $('fcMore')
+    const open = box.style.display === 'none'
+    box.style.display = open ? '' : 'none'
+    $('fcMoreToggle').textContent = open ? '更多筛选 ▴' : '更多筛选 ▾'
+  }
   function setViewMode(mode) {
     src.viewMode = mode
     $('srcTableView').style.display = mode === 'table' ? '' : 'none'
@@ -442,14 +474,6 @@
   let srcTimer = null
   $('srcSearch').oninput = e => { clearTimeout(srcTimer); srcTimer = setTimeout(() => { src.q = e.target.value.trim(); src.srcOffset = 0; loadSources() }, 300) }
   $('srcStatus').onchange = e => { src.status = e.target.value; applyFilter() }
-  if ($('srcShowInvalid')) {
-    $('srcShowInvalid').checked = src.showInvalid
-    $('srcShowInvalid').onchange = e => {
-      src.showInvalid = e.target.checked
-      localStorage.setItem('bsh-show-invalid', e.target.checked ? '1' : '0')
-      applyFilter()
-    }
-  }
   $('srcCheck').onclick = async e => {
     const n = getCheckLimit()
     e.target.disabled = true; toast(`开始测活 ${n} 条书源…`)
@@ -929,7 +953,59 @@
   })
   $('qrClose').onclick = closeQr
   $('qrOverlay').onclick = e => { if (e.target === $('qrOverlay')) closeQr() }
-  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeQr() })
+
+  // ===== 生成订阅链接：把书源页当前筛选条件拼成 /publish/filter.json 订阅 =====
+  let lastSubScope = 'published' // 本次生成的实际 scope，供命中提示文案用
+  function buildSubscribeUrl() {
+    const p = new URLSearchParams()
+    if (src.contentKind) p.set('contentKind', src.contentKind)
+    if (src.category) p.set('category', src.category)
+    if (src.genre) p.set('genre', src.genre)
+    if (src.surface) p.set('surface', src.surface)
+    if (src.site) p.set('site', src.site)
+    if (src.q) p.set('q', src.q)
+    // status：细分状态优先；否则按第1层可用性主开关映射；「全部」不传
+    if (src.status) p.set('status', src.status)
+    else if (AVAIL_GROUPS[src.avail] && AVAIL_GROUPS[src.avail].statuses) p.set('status', AVAIL_GROUPS[src.avail].statuses.join(','))
+    // scope 判定：只有确定筛的是已发布健康源(ok/weak)才 published，其余一律 all
+    // 细分状态显式选：ok/weak→published，其它→all；主开关：ok/all→published，unverified/unusable→all
+    let scope = 'published'
+    if (src.status) scope = (src.status === 'ok' || src.status === 'weak') ? 'published' : 'all'
+    else scope = (src.avail === 'unverified' || src.avail === 'unusable') ? 'all' : 'published'
+    lastSubScope = scope
+    p.set('scope', scope)
+    return window.location.origin + '/publish/filter.json?' + p.toString()
+  }
+  async function openSubscribeLink() {
+    const overlay = $('subLinkOverlay')
+    if (!overlay) return
+    const url = buildSubscribeUrl()
+    $('subLinkUrl').value = url
+    $('subLinkScheme').href = 'yuedu://booksource/importonline?src=' + encodeURIComponent(url)
+    $('subLinkCount').textContent = '正在统计命中条数…'
+    // 二维码直接画（不等统计）
+    try { $('subLinkQr').innerHTML = ''; const c = document.createElement('canvas'); $('subLinkQr').appendChild(c); drawQrCanvas(c, url, 'M') }
+    catch (e) { $('subLinkQr').textContent = '二维码生成失败：' + (e && e.message || e) }
+    overlay.style.display = 'flex'
+    // 命中条数以 filter.json 实际返回的裸数组长度为准（订阅真实条数）
+    try {
+      const res = await fetch(url, { headers: { 'Accept': 'application/json' } })
+      const data = await res.json()
+      const n = Array.isArray(data) ? data.length : 0
+      $('subLinkCount').textContent = lastSubScope === 'all'
+        ? `当前条件命中 ${n} 条（来自全池，含未发布源，请在手机端自行验证）。`
+        : `当前条件命中 ${n} 条（仅统计已发布源）。`
+    } catch (e) { $('subLinkCount').textContent = '命中条数统计失败：' + (e && e.message || e) }
+  }
+  function closeSubLink() { const o = $('subLinkOverlay'); if (o) o.style.display = 'none' }
+  if ($('btnGenSubscribe')) $('btnGenSubscribe').onclick = openSubscribeLink
+  if ($('subLinkClose')) $('subLinkClose').onclick = closeSubLink
+  if ($('subLinkOverlay')) $('subLinkOverlay').onclick = e => { if (e.target === $('subLinkOverlay')) closeSubLink() }
+  if ($('subLinkCopy')) $('subLinkCopy').onclick = async () => {
+    try { await navigator.clipboard.writeText($('subLinkUrl').value); toast('订阅链接已复制') }
+    catch (_) { $('subLinkUrl').select(); toast('请手动复制选中的链接') }
+  }
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeQr(); closeSubLink() } })
 
   // ===== 上游管理 =====
   let upstreamCache = []

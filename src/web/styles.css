@@ -151,6 +151,14 @@ tr:hover td { background: var(--bg); }
 .qr-image { display: flex; justify-content: center; }
 .qr-image canvas { image-rendering: pixelated; max-width: 100%; height: auto; border: 1px solid var(--border); background: #fff; }
 .qr-url { margin-top: 12px; font-size: 11px; color: var(--muted); word-break: break-all; line-height: 1.6; }
+/* 第1层可用性分段按钮 */
+.seg { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 18px; padding: 6px 14px; cursor: pointer; font-size: 13px; }
+.seg:hover { border-color: var(--brand); }
+.seg.active { background: var(--brand); color: #fff; border-color: var(--brand); font-weight: 600; }
+/* 生成订阅链接弹层内的文本框与 scheme 链接 */
+.sub-link-box { width: 100%; box-sizing: border-box; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 9px 10px; font-size: 12px; line-height: 1.5; word-break: break-all; resize: vertical; }
+.sub-link-scheme { display: inline-block; padding: 9px 14px; background: var(--brand); color: #fff; border-radius: 8px; text-decoration: none; font-size: 13px; }
+.sub-link-scheme:hover { opacity: .9; }
 
 /* 日志 */
 .logs { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.7; max-height: 60vh; overflow: auto; background: var(--bg); border-radius: 8px; padding: 12px; }

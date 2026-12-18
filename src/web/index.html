@@ -53,25 +53,40 @@
 
     <!-- 书源 -->
     <section class="view" id="view-sources">
-      <div class="page-head"><div><h1>书源</h1><div class="sub">按内容形态 / 接入方式 / 站点筛选，表格或按站点分组查看</div></div></div>
+      <div class="page-head"><div><h1>书源</h1><div class="sub">先按可用性选，再按类型挑，需要时展开更多条件</div></div></div>
       <div class="card">
-        <div class="toolbar">
+        <!-- 第1层：可用性主开关（最醒目，默认「可用」） -->
+        <div class="toolbar" id="availSwitch">
+          <span class="sub">可用性</span>
+          <button class="seg active" data-avail="ok">✅ 可用</button>
+          <button class="seg" data-avail="unverified">⚠️ 待验证</button>
+          <button class="seg" data-avail="unusable">🚫 不可用</button>
+          <button class="seg" data-avail="all">全部</button>
+          <span class="sub" style="font-size:12px">可用=可直接订阅；待验证=站点可能好、需登录或真机验；不可用=未通过测活</span>
+        </div>
+        <!-- 第2层：常用类型筛选（常显） -->
+        <div class="toolbar" style="margin-top:6px">
           <select id="fcKind"><option value="">全部内容</option></select>
           <select id="fcCategory"><option value="">内容分类</option></select>
-          <select id="fcGenre"><option value="">全部题材</option></select>
-          <select id="fcSurface"><option value="">全部接入方式</option></select>
           <input id="fcSite" placeholder="按站点筛选，如 uaa.com">
-          <select id="srcStatus"><option value="">全部状态</option><option value="ok">正常</option><option value="weak">迟缓</option><option value="pending">未测</option><option value="dead">失效</option><option value="invalid">无效</option></select>
-          <label class="sub" style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="srcShowInvalid"> 显示失效源</label>
-          <button id="fcApply" class="ghost">筛选</button>
-          <span class="sub" id="srcCount"></span>
+          <button id="fcMoreToggle" class="ghost">更多筛选 ▾</button>
+          <button id="fcApply" class="ghost">应用筛选</button>
         </div>
-        <div class="toolbar" style="margin-top:2px">
+        <!-- 第3层：更多筛选（默认收起） -->
+        <div class="toolbar" id="fcMore" style="display:none;margin-top:6px">
+          <select id="fcGenre"><option value="">全部题材</option></select>
+          <select id="fcSurface"><option value="">全部站点形态</option></select>
+          <select id="srcStatus"><option value="">全部状态</option></select>
+          <input type="search" id="srcSearch" placeholder="搜索名称或 URL…">
+        </div>
+        <!-- 独立一行：视图与操作 -->
+        <div class="toolbar" style="margin-top:6px">
           <span class="sub">视图</span>
           <button id="srcViewTable" class="ghost active">表格</button>
           <button id="srcViewSite" class="ghost">按站点分组</button>
           <button id="srcCheck" class="ghost">测活当前页</button>
-          <input type="search" id="srcSearch" placeholder="搜索名称或 URL…">
+          <button id="btnGenSubscribe" class="ghost">🔗 生成订阅链接</button>
+          <span class="sub" id="srcCount"></span>
         </div>
         <div id="srcTableView">
           <table><thead><tr><th>名称</th><th>类型</th><th>分组标签</th><th>状态</th><th>延迟</th><th>来源</th><th>操作</th></tr></thead><tbody id="srcBody"></tbody></table>
@@ -215,6 +230,24 @@
           <div id="qrImage" class="qr-image"></div>
           <div class="qr-url" id="qrUrl"></div>
           <div class="sub" style="margin-top:8px">用手机 Legado APP「扫描」此码即可导入订阅</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 生成订阅链接结果弹层（复用二维码弹层样式） -->
+    <div id="subLinkOverlay" class="qr-overlay" style="display:none" role="dialog" aria-modal="true" aria-label="生成订阅链接">
+      <div class="qr-modal" style="width:min(480px,94vw)">
+        <div class="qr-modal-head"><span>按当前条件生成订阅链接</span><button class="qr-close" id="subLinkClose" aria-label="关闭">×</button></div>
+        <div class="qr-modal-body" style="text-align:left">
+          <div class="sub" id="subLinkCount" style="margin-bottom:10px">正在统计命中条数…</div>
+          <div class="sub" style="margin-bottom:4px">订阅链接（可选中复制）</div>
+          <textarea id="subLinkUrl" class="sub-link-box" readonly rows="3"></textarea>
+          <div style="margin:8px 0"><button class="ghost" id="subLinkCopy">复制链接</button></div>
+          <div class="sub" style="margin:6px 0 4px">手机扫码导入</div>
+          <div id="subLinkQr" class="qr-image" style="margin-bottom:10px"></div>
+          <div class="sub" style="margin-bottom:4px">或点此直接唤起阅读 App 导入</div>
+          <a id="subLinkScheme" class="sub-link-scheme" href="#">yuedu:// 打开阅读导入</a>
+          <div class="sub" style="margin-top:12px;font-size:11px">说明：可用分组只取已发布健康源；待验证/不可用分组会自动取全池源，含未发布源，请自行验证。可用=ok/weak，待验证=需登录/引擎未支持，不可用=未通过测活。订阅链接公开免密码。</div>
         </div>
       </div>
     </div>

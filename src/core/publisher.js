@@ -451,6 +451,93 @@ function exportByTag(tag) {
   })
 }
 
+/**
+ * 自定义筛选订阅：从已发布书源（默认）或全池按参数实时筛选，返回标准订阅 JSON 数组。
+ * 供 GET /publish/filter.json?<参数> 使用（公开，手机 Legado 可扫码/订阅）。
+ *
+ * 筛选口径与 GET /api/pool 保持一致（effectiveCategory + facets），但 tag 用 sourceTags()
+ * 口径（与动态标签订阅一致），避免两处标签含义漂移。
+ * 参数留空=不过滤；未知参数忽略；非法值因匹配不到而返回空数组（不抛错）。
+ */
+function exportByFilter(params) {
+  params = params || {}
+  const str = k => {
+    const v = params[k]
+    return v == null ? '' : String(v)
+  }
+  const f = {
+    type: str('type').toLowerCase(),
+    contentKind: str('contentKind').toLowerCase(),
+    category: str('category').toLowerCase(),
+    genre: str('genre'),
+    surface: str('surface').toLowerCase(),
+    site: str('site').toLowerCase(),
+    status: str('status').toLowerCase().split(',').map(x => x.trim()).filter(Boolean),
+    tag: str('tag'),
+    app: str('app').toLowerCase(),
+    q: str('q').toLowerCase(),
+    scope: str('scope').toLowerCase() || 'published'
+  }
+  const limitRaw = Number(str('limit'))
+  const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(2000, Math.floor(limitRaw)) : 2000
+
+  // 判定口径：s 必须是带 _meta 的池对象（health/facets 都在 _meta 上）
+  function match(s) {
+    const cls = category.effectiveCategory(s)
+    const fm = (s._meta && s._meta.facets) || cls.facets || facets.inferFacets(s)
+    const st = (s._meta && s._meta.health && s._meta.health.status) || 'pending'
+    if (f.q && !((s.bookSourceName || s.sourceName || '').toLowerCase().includes(f.q) || (s.bookSourceUrl || s.sourceUrl || '').toLowerCase().includes(f.q))) return false
+    if ((f.type || f.contentKind)) {
+      if (f.type && fm.contentKind !== f.type && cls.mediaType !== f.type) return false
+      if (f.contentKind && fm.contentKind !== f.contentKind) return false
+    }
+    if (f.status.length && !f.status.includes(st)) return false
+    // 内容分类：adult/female 可重叠；normal=两者皆否
+    if (f.category) {
+      const adult = cls.grade === 'adult' || fm.grade === 'adult'
+      const female = cls.female === true || fm.female === true
+      if (f.category === 'adult' && !adult) return false
+      else if (f.category === 'female' && !female) return false
+      else if (f.category === 'normal' && (adult || female)) return false
+      else if (f.category !== 'adult' && f.category !== 'female' && f.category !== 'normal') return false // 非法值→空
+    }
+    if (f.genre) {
+      const gs = cls.genre || fm.genre || []
+      if (!gs.includes(f.genre)) return false
+    }
+    if (f.surface) {
+      const sf = fm.surface || []
+      if (f.surface === 'web') { if (!sf.includes('web') && !sf.includes('desktop')) return false }
+      else if (!sf.includes(f.surface)) return false
+    }
+    if (f.site && !facets.siteKey(s).includes(f.site)) return false
+    if (f.tag && !sourceTags(s).has(f.tag)) return false
+    if (f.app && (fm.appFamily || '').toLowerCase() !== f.app) return false
+    return true
+  }
+
+  const pool = store.loadPool('sources')
+  const byUrl = new Map()
+  for (const s of pool) byUrl.set(s.bookSourceUrl, s)
+  let out
+  if (f.scope === 'all') {
+    // 显式全池：返回前剔除内部 _meta，与 sources.json 格式一致（不泄露 health/upstream 等内部字段）
+    out = pool.filter(match).map(s => {
+      const o = {}
+      for (const k of Object.keys(s)) if (k !== '_meta') o[k] = s[k]
+      return o
+    })
+  } else {
+    // 默认 published：只发已发布 sources.json 里的源，绝不把 dead/blocked 误发出去
+    const published = store.readJson(store.dataPath('publish', 'sources.json'), [])
+    out = (Array.isArray(published) ? published : []).filter(o => {
+      const s = byUrl.get(o.bookSourceUrl)
+      return s && match(s)
+    })
+  }
+  return out.slice(0, limit)
+}
+
 /** 列出所有可订阅标签（有已发布源），供前端订阅入口展示 */
 function listPublishedTags() {
   const pool = store.loadPool('sources')
@@ -468,4 +555,4 @@ function listPublishedTags() {
     .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag))
 }
 
-module.exports = { publishAll, exportSources, exportUnverified, exportDiscovery, exportRss, exportRules, exportTts, fingerprintTimestamp, stableStringify, contentFingerprint, allocateUpdateTime, loadUpdateLedger, sourceTags, exportByTag, listPublishedTags }
+module.exports = { publishAll, exportSources, exportUnverified, exportDiscovery, exportRss, exportRules, exportTts, fingerprintTimestamp, stableStringify, contentFingerprint, allocateUpdateTime, loadUpdateLedger, sourceTags, exportByTag, exportByFilter, listPublishedTags }
