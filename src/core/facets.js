@@ -27,26 +27,29 @@ const VALID_SURFACE = ['web', 'desktop', 'mobile', 'app-api', 'fusion']
 /**
  * 内容分级信号：成人=年龄限制级。不含裸"bl/gay"（易误伤 public/blade/Jable/gayuan）。
  */
-const ADULT_SIG = /成人|18\+|r18|nsfw|福利|porn|adult|涩漫|色漫|肉漫|🔞|禁漫|色情|黄漫|hentai|18禁|限制级|腐漫|成人向/i
+const ADULT_SIG = /成人|18\+|r18|nsfw|福利|porn|adult|涩漫|色漫|肉漫|🔞|禁漫|色情|黄漫|hentai|18禁|限制级|成人向/i
 /**
  * 女性向/性向题材词表：命中即 female=true + 对应 genre 标签。
  * 只用中文词 + 明确域名白名单；短英文 bl/gay 需配合明确域名，排除误伤。
  */
 const FEMALE_SIG = {
   '腐向BL': {
-    words: /耽美|耽漫|腐漫|腐向|腐女|主受|主攻|双男主|yaoi|boyslove/gi,
+    // 注意：判定用的正则不要带 g 标志——共享对象 .test() 会推进 lastIndex 造成交替误判
+    words: /耽美|耽漫|腐漫|腐向|腐女|主受|主攻|双男主|yaoi|boyslove/i,
     domains: /mybl\.|boylove|boylov\.|ydan\.|yidan\.|dmxs\.|blxsw\.|gaygg\.|fuhouse\.|fumanmanhua/i
   },
   '百合GL': {
-    words: /百合|yuri|girlslove/gi,
+    words: /百合|yuri|girlslove/i,
     domains: /yamibo\./i
   },
   '同志Gay': {
-    words: /同志|男同|蔷薇/gi,
-    domains: /^$/ // 不靠域名裸匹配（排除 magayuan 等）
+    words: /同志|男同|蔷薇/i,
+    domains: /(?!)/ // 永不匹配：不靠域名裸匹配（排除 magayuan 等）；不能用 /^$/，它对空 URL 会误命中
   },
   '言情BG': {
-    words: /言情小说|言情网|女生网/gi,
+    // 收紧：裸"言情小说"会误伤普通小说站（如"乐文小说 group=普通,言情"），
+    // 改为要求更明确的女频信号；题材与分级正交，宁可少判不误伤。
+    words: /言情小说网|言情文学网|女生网|女频言情|言情频道/i,
     domains: /yqxz\./i
   }
 }

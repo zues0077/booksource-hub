@@ -1224,6 +1224,16 @@ t('facets：siteKey 可用于站点筛选', () => {
     assert.equal(g.female, true)
     assert.ok(g.genre.includes('腐向BL'))
   })
+  t('题材与分级正交：只有"腐漫/耽美"不算成人（无年龄信号）', () => {
+    const g = facets.inferFacets({ bookSourceName: '腐漫小说', bookSourceGroup: '耽美' })
+    assert.equal(g.grade, 'general', '腐漫是题材词，不是年龄限制信号')
+    assert.ok(g.genre.includes('腐向BL'), '仍应识别出腐向BL题材')
+  })
+  t('收紧言情词表：普通"言情小说"站名不误判女频', () => {
+    assert.equal(facets.inferFacets({ bookSourceName: '乐文小说', bookSourceGroup: '普通,言情' }).female, false)
+    assert.equal(facets.inferFacets({ bookSourceName: '言情小说笔趣阁', bookSourceUrl: 'http://x.com' }).female, false)
+    assert.ok(facets.inferFacets({ bookSourceName: '女生网' }).female, '明确女频词仍命中')
+  })
   t('effectiveCategory 投射 grade/female/genre 供发布/筛选统一读取', () => {
     const c = category.effectiveCategory({ _meta: { audience: 'liubei' } })
     assert.equal(c.grade, 'adult')

@@ -22,7 +22,7 @@ function ruleSuggest(source) {
   else if (/ting shu|听书|有声|audio|mp3|tts/.test(text)) suggestions.mediaType = 'audio'
   else if (/video|影视|视频/.test(text)) suggestions.mediaType = 'video'
   // 内容分级：成人（旧称刘备）收敛为 adult；女频靠 facets 题材识别，不占 audience
-  const ADULT = /成人|18\+|r18|nsfw|福利|porn|adult|涩漫|色漫|肉漫|🔞|禁漫|色情|黄漫|hentai|18禁|限制级|腐漫|成人向/i
+  const ADULT = /成人|18\+|r18|nsfw|福利|porn|adult|涩漫|色漫|肉漫|🔞|禁漫|色情|黄漫|hentai|18禁|限制级|成人向/i
   if (ADULT.test(text)) { suggestions.audience = 'adult'; suggestions.grade = 'adult' }
   else { suggestions.audience = 'general'; suggestions.grade = 'general' }
   // 题材标签建议（女频上位类细分），用可信信号

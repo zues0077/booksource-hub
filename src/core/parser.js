@@ -22,9 +22,6 @@ const MEDIA_LABEL = { text: '文本', audio: '有声', comic: '漫画/图片', f
  * 返回 { tags: [...], audience: 'adult'|'general' }
  */
 const LIUBEI_GROUP = '🚬刘备'
-/** 成人证据关键词（group / name / url / 规则文本里命中即视为成人源）；与 facets.ADULT_SIG 对齐，不含裸 bl */
-const ADULT_RE = /成人|18\+|r18|nsfw|福利|porn|adult|涩漫|色漫|肉漫|🔞|禁漫|色情|黄漫|hentai|18禁|限制级|腐漫|成人向/i
-
 /** 给分组字符串追加 🚬刘备（去重、保留原样内容）；已含「刘备」字样则不重复加 */
 function withLiubeiGroup(groupText) {
   const s = String(groupText || '').trim()
@@ -59,13 +56,8 @@ function classifySource(source) {
   const mediaType = MEDIA_TYPE[t] || 'text'
   const grp = (source && source.bookSourceGroup) || ''
   const { tags, audience } = classifyGroups(grp)
-  // 成人证据也可以来自 name/url/规则（部分源 group 为空或只写漫画），
-  // 统一归一为「刘备」分类，并补 🚬刘备 标签。
-  const evidence = [source && source.bookSourceName, source && source.bookSourceUrl,
-    source && source.searchUrl, source && source.exploreUrl,
-    source && source.ruleSearch && JSON.stringify(source.ruleSearch)
-  ].filter(Boolean).join(' ').toLowerCase()
-  const isAdult = audience === 'adult' || ADULT_RE.test(evidence)
+  // 成人判定统一走 facets（唯一入口），与 normalize 一致；facets 只用可信字段、不扫 ruleSearch。
+  const isAdult = facets.inferFacets(source).grade === 'adult' || audience === 'adult'
   const outTags = isAdult && !tags.includes('刘备') ? tags.concat('刘备') : tags
   return {
     mediaType,
@@ -189,13 +181,10 @@ function normalizeBookSource(raw, upstreamId = '') {
   if (!(out.bookSourceType in MEDIA_TYPE)) return null
   if (!out.searchUrl && !out.exploreUrl) return null
 
-  // 成人源自动并入「成人」：group 追加 🚬刘备（保留原内容/emoji），audience=adult。
-  // 判据：group 归一类为 adult，或 name/url/规则命中成人关键词。
-  const cls0 = classifyGroups(out.bookSourceGroup)
-  const evidence = [out.bookSourceName, out.bookSourceUrl, out.searchUrl, out.exploreUrl,
-    out.ruleSearch && JSON.stringify(out.ruleSearch)
-  ].filter(Boolean).join(' ').toLowerCase()
-  const isAdult = cls0.audience === 'adult' || ADULT_RE.test(evidence)
+  // 成人判定统一走 facets.inferFacets（唯一入口）：audience/grade/group/刘备标签四处同源，
+  // 且 inferGender 只用可信字段、不扫 ruleSearch——避免规则里泛词误伤、避免三套口径不同步。
+  const f0 = facets.inferFacets(out)
+  const isAdult = f0.grade === 'adult'
   if (isAdult) out.bookSourceGroup = withLiubeiGroup(out.bookSourceGroup)
   const cls = classifyGroups(out.bookSourceGroup)
   if (isAdult && !cls.tags.includes('刘备')) cls.tags.push('刘备')
@@ -218,8 +207,8 @@ function normalizeBookSource(raw, upstreamId = '') {
   if (originNote) out._meta.originNote = originNote
   // 自动用途提示 profile（端/形态）：从 name/group/comment/emoji/URL 提取，人工 _meta.manual 优先
   out._meta.profile = inferProfile(out)
-  // 分面分类落库：一次算好，展示/筛选/发布直接读，避免每次推断
-  out._meta.facets = facets.inferFacets(out)
+  // 分面分类落库：复用上面已算的 f0（group 加了🚬刘备后 siteKey/grade 不变，可安全复用）
+  out._meta.facets = f0
   return out
 }
 
