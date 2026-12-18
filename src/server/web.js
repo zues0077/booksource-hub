@@ -284,6 +284,7 @@ const routes = {
     const tag = (url.searchParams.get('tag') || '').toLowerCase()
     const audience = (url.searchParams.get('audience') || '').toLowerCase() // adult/female/liubei/general
     const status = (url.searchParams.get('status') || '').toLowerCase()
+    const excludeStatus = (url.searchParams.get('excludeStatus') || '').split(',').map(x => x.trim()).filter(Boolean) // 默认隐藏的失效态
     const contentKind = (url.searchParams.get('contentKind') || '').toLowerCase()
     const surface = (url.searchParams.get('surface') || '').toLowerCase()
     const site = (url.searchParams.get('site') || '').toLowerCase()
@@ -291,11 +292,12 @@ const routes = {
     const genre = (url.searchParams.get('genre') || '')                     // 腐向BL/百合GL/同志Gay/言情BG
     let arr = store.loadPool(kind)
     if (q) arr = arr.filter(s => (s.bookSourceName || s.sourceName || '').toLowerCase().includes(q) || (s.bookSourceUrl || s.sourceUrl || '').toLowerCase().includes(q))
-    if (kind === 'sources' && (type || tag || audience || status || contentKind || surface || site || catFilter || genre)) {
+    if (kind === 'sources' && (type || tag || audience || status || contentKind || surface || site || catFilter || genre || excludeStatus.length)) {
       arr = arr.filter(s => {
         const cls = category.effectiveCategory(s)
         const f = (s._meta && s._meta.facets) || cls.facets || facets.inferFacets(s)
         const st = (s._meta && s._meta.health && s._meta.health.status) || 'pending'
+        if (excludeStatus.length && excludeStatus.includes(st)) return false
         // type 与 contentKind 统一口径：contentKind 优先，旧 manual.mediaType 兜底兼容，二者任一匹配即可
         if (type && f.contentKind !== type && cls.mediaType !== type) return false
         // audience 兼容：请求 liubei/adult 都按成人分级匹配
@@ -780,9 +782,11 @@ const routes = {
     const site = (url.searchParams.get('site') || '').toLowerCase()
     const app = (url.searchParams.get('app') || '').toLowerCase()
     const status = (url.searchParams.get('status') || '').toLowerCase()
+    const excludeStatus = (url.searchParams.get('excludeStatus') || '').split(',').map(x => x.trim()).filter(Boolean)
     const catFilter = (url.searchParams.get('category') || '').toLowerCase()
     const genre = (url.searchParams.get('genre') || '')
     let list = pool
+    if (excludeStatus.length) list = list.filter(s => !excludeStatus.includes((s._meta && s._meta.health && s._meta.health.status) || 'pending'))
     // 一次算好分面，避免每个筛选重复推断
     const facetOf = new Map()
     for (const s of pool) facetOf.set(s.bookSourceUrl, facets.inferFacets(s))

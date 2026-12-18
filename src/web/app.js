@@ -19,6 +19,8 @@
     uncheckable: ['待测不出', 'gray'], unsupported: ['不支持', 'gray'],
     js_error: ['JS错误', 'fail'], needs_interaction: ['需交互', 'warn'], static_suspect: ['疑似静态', 'warn']
   }
+  // 默认隐藏的失效态：与 checker.js 状态体系一致；新增状态时按需同步此处
+  const INVALID_STATUSES = ['invalid', 'dead', 'blocked', 'unsupported', 'needs_interaction']
   function statusBadge(st) {
     const [label, cls] = STATUS_MAP[st] || [st || '未知', 'gray']
     return `<span class="badge ${cls}">${esc(label)}</span>`
@@ -117,7 +119,9 @@
   }
 
   // 书源筛选：contentKind=内容形态 / category=内容分类(adult|female|normal) / genre=题材 / surface/site/status
-  const src = { srcOffset: 0, q: '', status: '', contentKind: '', category: '', genre: '', surface: '', site: '', viewMode: 'table' }
+  const src = { srcOffset: 0, q: '', status: '', contentKind: '', category: '', genre: '', surface: '', site: '', viewMode: 'table', showInvalid: localStorage.getItem('bsh-show-invalid') === '1' }
+  // 显式选了某个状态时该状态优先，不再排除失效；否则默认排除失效态
+  function statusExclude() { return (!src.showInvalid && !src.status) ? INVALID_STATUSES.join(',') : '' }
   function filterParams() {
     const p = []
     if (src.contentKind) p.push('contentKind=' + encodeURIComponent(src.contentKind))
@@ -126,6 +130,8 @@
     if (src.surface) p.push('surface=' + encodeURIComponent(src.surface))
     if (src.site) p.push('site=' + encodeURIComponent(src.site))
     if (src.status) p.push('status=' + encodeURIComponent(src.status))
+    const ex = statusExclude()
+    if (ex) p.push('excludeStatus=' + encodeURIComponent(ex))
     return p.join('&')
   }
   function loadSources() {
@@ -137,6 +143,8 @@
     if (src.surface) params.surface = src.surface
     if (src.site) params.site = src.site
     if (src.status) params.status = src.status
+    const ex = statusExclude()
+    if (ex) params.excludeStatus = ex
     return api.pool(params).then(r => {
       if (!r.ok) { toast('书源加载失败：' + r.error); return }
       renderSourceTable(r)
@@ -173,7 +181,7 @@
     // 组合筛选无结果时给明确提示，避免误以为筛选坏了
     const emptyHint = (src.contentKind || src.category || src.genre || src.surface || src.site || src.status || src.q)
       ? '当前筛选组合无结果（例如文本源里没有成人内容，可试试漫画/有声/视频，或把条件改回「全部」）。'
-      : '暂无数据（可先在总览点「立即采集」）'
+      : (src.showInvalid ? '暂无数据（可先在总览点「立即采集」）' : '暂无数据；若找的是失效源，请勾选「显示失效源」。')
     $('srcBody').innerHTML = rows || `<tr><td colspan="7" class="empty">${esc(emptyHint)}</td></tr>`
     $('srcBody').querySelectorAll('[data-src-cat]').forEach(el => el.onclick = () => editSourceCategory(el.dataset.srcCat, r.items))
     bindGovButtons($('srcBody'), r.items, loadSources)
@@ -400,6 +408,14 @@
   let srcTimer = null
   $('srcSearch').oninput = e => { clearTimeout(srcTimer); srcTimer = setTimeout(() => { src.q = e.target.value.trim(); src.srcOffset = 0; loadSources() }, 300) }
   $('srcStatus').onchange = e => { src.status = e.target.value; applyFilter() }
+  if ($('srcShowInvalid')) {
+    $('srcShowInvalid').checked = src.showInvalid
+    $('srcShowInvalid').onchange = e => {
+      src.showInvalid = e.target.checked
+      localStorage.setItem('bsh-show-invalid', e.target.checked ? '1' : '0')
+      applyFilter()
+    }
+  }
   $('srcCheck').onclick = async e => {
     e.target.disabled = true; toast('开始测活当前页（前 20 条）…')
     const r = await api.check({ limit: 20 })
