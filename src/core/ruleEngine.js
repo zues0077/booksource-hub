@@ -200,12 +200,28 @@ function safeParseObj(s) { try { return JSON.parse(s) } catch (e) { return {} } 
 function applyRuleObj(text, expr, row) {
   if (!expr) return undefined
   const e = String(expr)
-  // 规则相对行取值：{{$.title}} / $.title / @title / 纯字段名
+  const r = (row && typeof row === 'object') ? row : {}
+  // 规则相对行取值：{{$.title}} / {{@@title@text}} / $.title / @title / 纯字段名
   let m = e.match(/\{\{\$?\.?([^}]+)\}\}/)
-  if (m) return row[m[1].trim()]
-  if (e.startsWith('$.') || e.startsWith('$..')) return jsonPath(row, e)
-  if (e.startsWith('@')) return row[e.slice(1)]
-  if (/^[A-Za-z_][\w]*$/.test(e)) return row[e]
+  if (m) {
+    const key = m[1].trim()
+    // 先当行属性名取（如 {{$.title}} → row.title）
+    const direct = r[key]
+    if (direct !== undefined && direct !== null) return direct
+    // 取不到时：把 {{...}} 内的整段当选择器/正则求值（如 {{@@.view@span@text}}、{{@@title@text}}）
+    // 去掉 legado 变量前缀 @ 后交给 evalOne；这样 CSS/正则选择式可正确求值而非取空。
+    const inner = key.replace(/^@+/, '')
+    const viaText = evalOne(text, inner)
+    if (viaText !== undefined && viaText !== null && !(viaText && viaText.__unsupported)) return viaText
+    return ''
+  }
+  if (e.startsWith('$.') || e.startsWith('$..')) return jsonPath(r, e)
+  if (e.startsWith('@')) {
+    const v = r[e.slice(1)]
+    if (v !== undefined) return v
+    return evalOne(text, e.replace(/^@+/, ''))
+  }
+  if (/^[A-Za-z_][\w]*$/.test(e)) return r[e]
   return applyRule(text, e)
 }
 function pick(row, v) {

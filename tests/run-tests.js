@@ -2287,6 +2287,50 @@ ta('双通道：结构性失败(no_url/js/private_ip)不触发复测', async () 
   assert.equal(checker.isSwitchableFailure({ status: 'ok', evidence: {} }), false, 'ok 不复测')
 })
 
+// RSS规则解析崩溃修复（P0）：pickValue 参数错位 + 空值防护 + checkRssOne 兜底
+ta('RSS修复：pickValue/applyRuleObj 传 undefined row 不崩', async () => {
+  const rule = require('../src/core/ruleEngine')
+  let r
+  try { r = rule.pickValue(undefined, '{{@@.view@span@text}}') }
+  catch (e) { assert.fail('不应抛异常: ' + e.message) }
+  assert.ok(r !== undefined, '应有返回值（不崩）')
+  assert.equal(rule.pickValue(null, '{{$.title}}'), '', 'null row 返回空串不崩')
+})
+ta('RSS修复：含{{@@.view@span@text}}规则的订阅源 checkRssOne 不抛、正常返回', async () => {
+  const orig = { resolve: net.resolveHostIps, rl: net.rateLimitAcquire, fetch: net.fetchWithTimeout, read: net.readText }
+  net.resolveHostIps = async () => ({ ok: true, ips: ['8.8.8.8'] })
+  net.rateLimitAcquire = async () => {}
+  const listXml = '<item><title>好看的视频</title><link>https://v.example.com/a/1</link><span class="view">1.2万</span></item>'
+  net.fetchWithTimeout = async () => ({ status: 200, ok: true })
+  net.readText = async () => listXml
+  try {
+    const src = {
+      sourceUrl: 'https://list.example.com/rss', sourceName: '百万视频',
+      sortUrl: 'https://list.example.com/rss',
+      ruleArticles: '', ruleTitle: '', ruleLink: '',
+      rulePubDate: '日期: {{@@.view@span@text}}      时长:{{@@class.image@text}}'
+    }
+    let r
+    try { r = await rssChecker.checkRssOne(src, { timeoutMs: 1000 }) }
+    catch (e) { assert.fail('checkRssOne 不应向外抛异常: ' + e.message) }
+    assert.ok(r && r.status, '应返回正常结果对象')
+    assert.ok(['ok', 'weak', 'invalid', 'dead', 'blocked'].includes(r.status), '状态应是合法枚举，实际 ' + r.status)
+  } finally {
+    net.resolveHostIps = orig.resolve; net.rateLimitAcquire = orig.rl; net.fetchWithTimeout = orig.fetch; net.readText = orig.read
+  }
+})
+ta('RSS修复：checkRssOne 顶层兜底——内部异常转 invalid 不冒泡', async () => {
+  // 传一个会让内部访问抛异常的畸形 source（sourceUrl 为对象 → new URL 报错路径也有 try，
+  // 这里直接让 splitSortUrls 之前的 ruleHash JSON.stringify 抛：用 BigInt 触发）
+  const src = { sourceUrl: 'https://bad.example.com/rss', sortUrl: BigInt(1) }
+  let r
+  try { r = await rssChecker.checkRssOne(src, { timeoutMs: 1000 }) }
+  catch (e) { assert.fail('顶层兜底失效，异常冒泡: ' + e.message) }
+  assert.equal(r.status, 'invalid')
+  assert.ok(/规则解析异常|异常/.test(r.detail), 'detail 应说明异常，实际 ' + r.detail)
+  assert.ok(!/192\.168\.|\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/.test(r.detail), 'detail 不应含真实IP')
+})
+
 // 统一执行异步断言
 ;(async () => {
   for (const { name, fn } of asyncTests) {

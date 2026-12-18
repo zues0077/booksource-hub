@@ -28,6 +28,7 @@ const blacklist = require('../core/blacklist')
 const discovery = require('../core/discovery')
 const facets = require('../core/facets')
 const { withLock } = require('../core/lock')
+const { sanitizeDetail } = require('../core/privacy')
 
 const PORT = Number(process.env.PORT || 8736)
 const PUBLIC_PORT = Number(process.env.PUBLIC_PORT || 0)
@@ -998,10 +999,21 @@ const routes = {
       let checked = 0
       const summary = {}
       for (const s of targets) {
-        const r = await rssChecker.checkRssOne(s, cfg.check)
+        s._meta = s._meta || {}
+        let r
+        try {
+          r = await rssChecker.checkRssOne(s, cfg.check)
+        } catch (e) {
+          // 单条测活异常只影响自己：转成 uncheckable 直接落库，绝不中断整批
+          r = { status: 'uncheckable', detail: sanitizeDetail('测活异常: ' + String(e && e.message || e).slice(0, 80)), checkedAt: Date.now() }
+          checked++
+          summary[r.status] = (summary[r.status] || 0) + 1
+          s._meta.rssHealth = r
+          if (cfg.check.jitterMs) await new Promise(res => setTimeout(res, Math.floor(Math.random() * cfg.check.jitterMs)))
+          continue
+        }
         checked++
         summary[r.status] = (summary[r.status] || 0) + 1
-        s._meta = s._meta || {}
         // 防旧结果覆盖：ruleHash/sortUrlHash 一致才写
         const prev = s._meta.rssHealth || {}
         if (!prev.ruleHash || prev.ruleHash === r.ruleHash) s._meta.rssHealth = r
@@ -1023,7 +1035,18 @@ const routes = {
       let checked = 0
       const summary = {}
       for (const r of targets) {
-        const out = ruleChecker.checkRuleOne(r, sample)
+        let out
+        try {
+          out = ruleChecker.checkRuleOne(r, sample)
+        } catch (e) {
+          // 单条规则校验异常只影响自己，不让整批不落库；校验器自身出错应记「测不了」而非误判规则无效
+          out = { status: 'uncheckable', detail: sanitizeDetail('规则校验异常: ' + String(e && e.message || e).slice(0, 80)) }
+          checked++
+          summary[out.status] = (summary[out.status] || 0) + 1
+          r._meta = r._meta || {}
+          r._meta.ruleHealth = out
+          continue
+        }
         checked++
         summary[out.status] = (summary[out.status] || 0) + 1
         r._meta = r._meta || {}
@@ -1182,8 +1205,16 @@ function buildSchedulerTasks() {
     checkRss: async () => withLock('write:all', async () => {
       const pool = store.loadPool('subscriptions')
       for (const s of pool) {
-        const r = await rssChecker.checkRssOne(s, cfg.check)
         s._meta = s._meta || {}
+        let r
+        try {
+          r = await rssChecker.checkRssOne(s, cfg.check)
+        } catch (e) {
+          // 单条异常隔离：坏源只标记自己，不让整批 task 抛异常（否则调度器 fails++ 且全批不落库）
+          r = { status: 'uncheckable', detail: sanitizeDetail('测活异常: ' + String(e && e.message || e).slice(0, 80)), checkedAt: Date.now() }
+          s._meta.rssHealth = r
+          continue
+        }
         const prev = s._meta.rssHealth || {}
         if (!prev.ruleHash || prev.ruleHash === r.ruleHash) s._meta.rssHealth = r
       }

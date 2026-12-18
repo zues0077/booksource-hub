@@ -39,8 +39,8 @@ function absolutize(link, baseUrl) {
   try { return new URL(link, baseUrl).href } catch (e) { return link }
 }
 
-/** 检测单条 RssSource */
-async function checkRssOne(rssSource, cfg) {
+/** 检测单条 RssSource（内部实现，异常由外层 checkRssOne 兜底） */
+async function checkRssOneInner(rssSource, cfg) {
   cfg = cfg || {}
   const sortInfo = splitSortUrls(rssSource)
   const ruleHash = sha(JSON.stringify({
@@ -103,10 +103,10 @@ async function checkRssOne(rssSource, cfg) {
 
   // 字段校验：title 必须非空（官方只保留有标题的条目）
   const titled = items.map(it => {
-    let title = rssSource.ruleTitle ? rule.pickValue(it, rssSource.ruleTitle) : (it.title || it['$.title'] || '')
-    let link = rssSource.ruleLink ? rule.pickValue(it, rssSource.ruleLink) : (it.link || it['$.link'] || '')
-    let pubDate = rssSource.rulePubDate ? rule.pickValue(it, rssSource.rulePubDate) : (it.pubDate || '')
-    let desc = rssSource.ruleDescription ? rule.pickValue(it, rssSource.ruleDescription) : (it.description || '')
+    let title = rssSource.ruleTitle ? rule.pickValue(text, rssSource.ruleTitle, it) : (it.title || it['$.title'] || '')
+    let link = rssSource.ruleLink ? rule.pickValue(text, rssSource.ruleLink, it) : (it.link || it['$.link'] || '')
+    let pubDate = rssSource.rulePubDate ? rule.pickValue(text, rssSource.rulePubDate, it) : (it.pubDate || '')
+    let desc = rssSource.ruleDescription ? rule.pickValue(text, rssSource.ruleDescription, it) : (it.description || '')
     return { title: String(title || ''), link: link ? absolutize(String(link), listUrl) : '', pubDate: String(pubDate || ''), description: String(desc || '') }
   }).filter(x => x.title)
   if (!titled.length) return Object.assign(base, { status: 'invalid', detail: '所有条目无标题（ruleTitle 失配）', latencyMs })
@@ -134,6 +134,26 @@ async function checkRssOne(rssSource, cfg) {
   const status = contentStatus === 'invalid' ? 'weak' : 'ok'
   pushLog({ module: '订阅测活', level: 'info', msg: (rssSource.sourceName || rssSource.sourceUrl) + ' → ' + status + ' (' + detail + ')' })
   return Object.assign(base, { status, detail, latencyMs, evidence: { itemCount: titled.length, firstTitle: titled[0].title, contentStatus } })
+}
+
+/**
+ * 检测单条 RssSource（对外入口）：任何异常都转成 invalid 结果，绝不向外抛，
+ * 避免一条畸形规则拖垮整批测活（web 层会逐条调用）。
+ */
+async function checkRssOne(rssSource, cfg) {
+  try {
+    return await checkRssOneInner(rssSource, cfg)
+  } catch (e) {
+    const base = {
+      id: (rssSource && rssSource.sourceUrl) || '',
+      name: (rssSource && rssSource.sourceName) || '',
+      checkedAt: Date.now()
+    }
+    return Object.assign(base, {
+      status: 'invalid',
+      detail: sanitizeDetail('规则解析异常: ' + String((e && e.message) || e).slice(0, 80))
+    })
+  }
 }
 
 module.exports = { checkRssOne, splitSortUrls, STATUS_RANK, sha }
