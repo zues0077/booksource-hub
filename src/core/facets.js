@@ -254,21 +254,7 @@ function inferGender(s, ev) {
   const tags = manual.tags || meta.tags || []
   const tagText = Array.isArray(tags) ? tags.join(' ') : String(tags)
 
-  // ---- 成人分级：人工优先，再信号 ----
-  let grade = 'general'
-  if (mf.grade && VALID_GRADE.includes(mf.grade)) grade = mf.grade
-  else if (manual.audience && (manual.audience === 'liubei' || manual.audience === 'adult')) grade = 'adult'
-  else if (mf.audience && (mf.audience === 'liubei' || mf.audience === 'adult')) grade = 'adult'
-  else if (ADULT_SIG.test(adultText)) grade = 'adult'
-  else {
-    // 兼容历史 audience 值
-    const aud = meta.audience || ''
-    if (aud === 'liubei' || aud === 'adult') grade = 'adult'
-    // migrated tags 里的成人/刘备
-    if (/成人|刘备|r18/i.test(tagText)) grade = 'adult'
-  }
-
-  // ---- 女频 + 题材：人工优先，再信号（排除误伤） ----
+  // ---- 女频 + 题材：先算，因题材与分级正交——命中题材的源不再因伴生的🔞/成人标记升级为成人 ----
   let female = false
   const genre = []
   if (typeof mf.female === 'boolean') female = mf.female
@@ -283,6 +269,23 @@ function inferGender(s, ev) {
         female = true
       }
     }
+  }
+  const hasGenre = genre.length > 0
+
+  // ---- 成人分级：人工优先，再信号 ----
+  // 定案：题材(BL/GL/Gay/言情)与分级正交——命中题材即视为 general，
+  // 不再因 group/name 里伴生的 🔞/禁漫/成人书源 等标记升级为成人；无题材的源维持原判定。
+  let grade = 'general'
+  if (mf.grade && VALID_GRADE.includes(mf.grade)) grade = mf.grade
+  else if (manual.audience && (manual.audience === 'liubei' || manual.audience === 'adult')) grade = 'adult'
+  else if (mf.audience && (mf.audience === 'liubei' || mf.audience === 'adult')) grade = 'adult'
+  else if (!hasGenre && ADULT_SIG.test(adultText)) grade = 'adult'
+  else if (!hasGenre) {
+    // 兼容历史 audience 值
+    const aud = meta.audience || ''
+    if (aud === 'liubei' || aud === 'adult') grade = 'adult'
+    // migrated tags 里的成人/刘备
+    if (/成人|刘备|r18/i.test(tagText)) grade = 'adult'
   }
   return {
     grade,

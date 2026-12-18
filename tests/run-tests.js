@@ -1218,9 +1218,9 @@ t('facets：siteKey 可用于站点筛选', () => {
     const s = { bookSourceName: '笔趣阁', bookSourceUrl: 'http://www.biquge.com', ruleSearch: { bookList: '.言情 .百合' } }
     assert.equal(facets.inferFacets(s).female, false)
   })
-  t('成人与女频可重叠：带🔞的腐向源同时 grade=adult 且 female=true', () => {
+  t('题材与分级正交：带🔞的腐向源仍不算成人，只保留题材', () => {
     const g = facets.inferFacets({ bookSourceName: '🔞腐漫', bookSourceGroup: '耽美' })
-    assert.equal(g.grade, 'adult')
+    assert.equal(g.grade, 'general', '题材与分级正交：腐向题材即使带🔞也不升级为成人')
     assert.equal(g.female, true)
     assert.ok(g.genre.includes('腐向BL'))
   })
