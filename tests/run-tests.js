@@ -2558,7 +2558,7 @@ console.log('\n隐私防护:')
       store.setDataDir(process.env.DATA_DIR || require('node:path').join(__dirname, '..', 'data'))
     }
   })
-  t('exportByFilter：limit 封顶 2000 / 非法值空 / 未知参数忽略', () => {
+  t('exportByFilter：limit 封顶 3000 / 非法值空 / 未知参数忽略', () => {
     const td = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'bsh-filter-'))
     const oldDir = process.env.DATA_DIR
     process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
@@ -2568,7 +2568,7 @@ console.log('\n隐私防护:')
       store.savePool('sources', Array.from({ length: 5 }, (_, i) => mk(i)))
       store.savePool('subscriptions', []); store.savePool('rules', [])
       publisher.publishAll()
-      assert.equal(publisher.exportByFilter({ limit: 999999 }).length, 5, 'limit 封顶 2000 但受实际条数限制')
+      assert.equal(publisher.exportByFilter({ limit: 999999 }).length, 5, 'limit 封顶 3000 但受实际条数限制')
       assert.equal(publisher.exportByFilter({ limit: 2 }).length, 2, 'limit 生效')
       assert.equal(publisher.exportByFilter({ category: 'bogus' }).length, 0, '非法 category 返回空')
       assert.equal(publisher.exportByFilter({ status: 'bogus' }).length, 0, '非法 status 返回空')

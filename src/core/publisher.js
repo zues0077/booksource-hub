@@ -490,7 +490,8 @@ function exportByFilter(params) {
     // scope 参数保留但忽略其值（兼容旧链接）：按池当前状态现算，详见函数注释
   }
   const limitRaw = Number(str('limit'))
-  const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(2000, Math.floor(limitRaw)) : 2000
+  // 上限 3000：池现算后可用源约 2085、可用+待验证约 2642，2000 会截断，放宽到 3000 覆盖全量。
+  const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(3000, Math.floor(limitRaw)) : 3000
 
   // 判定口径：s 必须是带 _meta 的池对象（health/facets 都在 _meta 上）
   function match(s) {
