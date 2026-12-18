@@ -788,6 +788,20 @@ ta('yck.fetchYckSite：翻页取 id → 批量取 → 归一 → 过滤裸IP与�
   // 二次采集：同样的 id 应判无变化
   const r2 = await collector.fetchYckSite(up, {}, state, {}, { fetchText, sleep: async () => {} })
   assert.equal(r2.unchanged, true, 'sha256 未变应跳过')
+  // startPage：从第2页起，只请求 page>=2
+  const calls3 = []
+  const fetch3 = async (url) => {
+    calls3.push(url)
+    if (url.includes('index.html?page=1')) throw new Error('不该请求page1')
+    if (url.includes('index.html?page=2')) return '<input name="ids[]" value="9">共有 1 条数据'
+    if (url.includes('jsons?id=9')) return JSON.stringify([{ bookSourceUrl: 'https://p2.com', bookSourceName: 'P2', searchUrl: 'https://p2.com/s?q={{key}}' }])
+    throw new Error('意外URL')
+  }
+  const up3 = Object.assign({}, up, { id: 'yck-start-test', startPage: 2, maxPages: 2 })
+  const r3 = await collector.fetchYckSite(up3, {}, { cursors: {}, lastRun: {} }, {}, { fetchText: fetch3, sleep: async () => {} })
+  assert.equal(r3.items.length, 1, 'startPage=2 应采到 page2 的源')
+  assert.equal(r3.items[0].bookSourceUrl, 'https://p2.com')
+  assert.ok(!calls3.some(c => c.includes('page=1')), 'startPage=2 不应请求 page1')
 })
 ta('yiove.fetchYioveSite：meta取total → import分批取 → 归一 → 过滤裸IP/重复 → maxItems限流', async () => {
   const calls = []

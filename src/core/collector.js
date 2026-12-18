@@ -175,6 +175,7 @@ async function fetchYckSite(upstream, cfg, state, opts, deps) {
   const batchInterval = Number(upstream.batchIntervalMs) || 900
   const backup = String(upstream.backupUrl || '').trim().replace(/\/+$/, '')
   const bases = [base, backup].filter(Boolean)
+  const startPage = Math.max(1, Number(upstream.startPage) || 1)
   const headers = Object.assign({ 'User-Agent': net.UA, Accept: 'application/json,text/html,*/*' }, upstream.headers || {})
   const endpoints = (Array.isArray(upstream.endpoints) && upstream.endpoints.length)
     ? upstream.endpoints
@@ -193,7 +194,8 @@ async function fetchYckSite(upstream, cfg, state, opts, deps) {
     const seenIds = new Set()
     const ids = []
     let declared = Infinity
-    for (let page = 1; page <= maxPages; page++) {
+    let reachedEnd = false
+    for (let page = startPage; page <= maxPages; page++) {
       let html = '', curBase = ''
       for (const b of bases) {
         try {
@@ -203,21 +205,24 @@ async function fetchYckSite(upstream, cfg, state, opts, deps) {
         } catch (e) { /* 主域失败切备域 */ }
       }
       if (!html) {
-        if (page === 1) pushLog({ module: '采集', level: 'warn', msg: upstream.name + ' ' + app + '/' + sub + ' 列表页取不到 id，跳过该端点' })
+        if (page === startPage) pushLog({ module: '采集', level: 'warn', msg: upstream.name + ' ' + app + '/' + sub + ' 列表页取不到 id，跳过该端点' })
+        reachedEnd = true
         break
       }
       usedBase = curBase
       const m = String(html).match(/共有\s*(\d+)\s*条/)
       if (m) declared = Math.min(declared, Number(m[1]))
       const pageIds = extractYckIds(html).filter(id => !seenIds.has(id))
-      if (!pageIds.length) break
+      if (!pageIds.length) { reachedEnd = true; break }
       pageIds.forEach(id => seenIds.add(id))
       ids.push(...pageIds)
-      if (ids.length >= declared) break
+      state.cursors = state.cursors || {}
+      state.cursors[upstream.id + ':yckPage'] = page // 页码级断点：本轮采到第几页
+      if (ids.length >= declared || page >= maxPages) { reachedEnd = true; break }
       if (page < maxPages) await sleepFn(pageInterval)
     }
     allIds.push(...ids)
-    stats.push(app + '/' + sub + ':' + ids.length + 'id')
+    stats.push(app + '/' + sub + ':' + startPage + '-' + (startPage + Math.max(0, ids.length / 100 | 0)) + 'p/' + ids.length + 'id')
     for (let i = 0; i < ids.length; i += batchSize) {
       const batchUrl = buildYckBatchUrl(usedBase, app, sub, ids.slice(i, i + batchSize))
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -240,7 +245,7 @@ async function fetchYckSite(upstream, cfg, state, opts, deps) {
     }
   }
 
-  const hash = sha256(allIds.join('-') + '|' + rawItems.length)
+  const hash = sha256(upstream.id + '|' + startPage + '|' + maxPages + '|' + allIds.join('-') + '|' + rawItems.length)
   const prev = (state.cursors && state.cursors[upstream.id]) || {}
   state.cursors = state.cursors || {}
   state.lastRun = state.lastRun || {}
