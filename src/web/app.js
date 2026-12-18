@@ -914,41 +914,58 @@
     toast('批量审核完成'); loadWorkQueue(); loadGovOverview()
   }
 
-  // ===== 发布 =====
+  // ===== 发布 / 我的订阅 =====
+  // 订阅入口白名单：只展示对"手机装进书源"真正有用的入口；站点/标签/题材/旧别名不再展示但链接继续有效
+  const SUB_GROUPS = [
+    { title: '全部书源', hint: '一次导入，全库可搜；大多数人选这条', keys: ['sources.json'] },
+    { title: '按内容挑', hint: '只想看小说、漫画或听书？选一类', keys: ['sources-text.json', 'sources-comic.json', 'sources-audio.json'] },
+    { title: '按人群挑', hint: '普通 / 成人 / 女频', keys: ['__normal__', 'sources-adult.json', 'sources-female.json'] },
+    { title: '换对象类型', hint: '订阅源 / 替换规则 / 网络朗读', keys: ['rss.json', 'rules.json', 'tts.json'] }
+  ]
+  const SUB_LABEL = {
+    'sources.json': '全部书源',
+    'sources-text.json': '小说文本', 'sources-comic.json': '漫画', 'sources-audio.json': '有声书',
+    '__normal__': '普通书源', 'sources-adult.json': '成人书源', 'sources-female.json': '女频书源',
+    'rss.json': '订阅源', 'rules.json': '替换规则', 'tts.json': '网络朗读'
+  }
+  function subEntry(label, url) {
+    return `<div class="sub-entry"><div class="sub-entry-main"><b>${esc(label)}</b><code>${esc(url)}</code></div>
+      <div class="sub-entry-actions">
+        <button class="ghost" data-copyurl="${esc(url)}" title="复制订阅链接">复制</button>
+        <button class="ghost qr-btn" data-qrurl="${esc(url)}" data-qrlabel="${esc(label)}" title="显示二维码">二维码</button>
+        <a class="ghost sub-scheme" href="yuedu://booksource/importonline?src=${encodeURIComponent(url)}" title="Legado 一键导入">一键导入</a>
+      </div></div>`
+  }
+  function renderPublishGroups(urls) {
+    const box = $('subGroups'); if (!box) return
+    const host = location.origin
+    const resolve = k => {
+      if (k === '__normal__') return host + '/publish/filter.json?category=normal'
+      if (urls && urls[k]) return urls[k].startsWith('http') ? urls[k] : host + '/publish/' + k
+      return host + '/publish/' + k
+    }
+    box.innerHTML = SUB_GROUPS.map((g, gi) => {
+      const entries = g.keys.map(k => subEntry(SUB_LABEL[k] || k, resolve(k))).join('')
+      return `<div class="card sub-group${gi === 0 ? ' sub-group-primary' : ''}">
+        <div class="page-head" style="margin-bottom:8px"><div><h3 style="font-size:15px;margin:0">${esc(g.title)}</h3><div class="sub">${esc(g.hint)}</div></div></div>
+        ${entries}</div>`
+    }).join('')
+  }
   $('pubBtn').onclick = async e => {
     e.target.disabled = true
     const r = await api.publish()
     if (!r.ok) { $('pubResult').textContent = '失败：' + r.error }
     else {
-      const urls = r.urls || {}
-      const sub = r.subscribe || {}
-      const line = (k, v) => `<div class="sub-row"><b>${esc((sub[k] && sub[k].label) || k)}</b>: <code>${esc(v)}</code> <button class="ghost qr-btn" data-qrurl="${esc(v)}" data-qrlabel="${esc((sub[k] && sub[k].label) || k)}" title="显示二维码">二维码</button></div>`
-      $('pubResult').innerHTML = `<div>发布成功：${esc((r.manifest && r.manifest.release_id) || '')}　书源 ${(r.manifest && r.manifest.files && r.manifest.files['sources.json'] && r.manifest.files['sources.json'].count) || 0} 条</div>
-        <div style="margin-top:10px">${Object.entries(urls).filter(([k]) => k !== 'manifest').map(([k, v]) => line(k, v)).join('')}</div>
-        <div class="sub" style="margin-top:10px">手机 Legado APP 网络导入/规则订阅这些 URL 即可。按类型订阅请选对应分类 URL（如漫画/有声/成人），不想订某类就不订。分类在书源页「改分类」里可随时调。点每行「二维码」按钮可弹出大图供手机扫码。</div>`
+      const mf = r.manifest || {}
+      const cnt = mf.files && mf.files['sources.json'] && mf.files['sources.json'].count || 0
+      $('pubResult').innerHTML = `发布成功：${esc((mf.release_id) || '')}　书源 ${cnt} 条。下方订阅链接已刷新。`
+      renderPublishGroups(r.urls || {})
       toast('发布完成')
-      loadTagSubscribeList()
     }
     e.target.disabled = false
   }
-  // 标签订阅入口：列出所有可订阅标签，点标签复制手机订阅链接；点二维码弹码
-  async function loadTagSubscribeList() {
-    const box = $('tagSubscribeList')
-    if (!box) return
-    box.textContent = '加载中…'
-    const r = await api.publishTags()
-    if (!r.ok || !Array.isArray(r.tags) || !r.tags.length) { box.textContent = '暂无可订阅标签（先发布一次）'; return }
-    const host = location.origin
-    box.innerHTML = r.tags.slice(0, 80).map(t => {
-      const url = `${host}/publish/tag/${encodeURIComponent(t.tag)}.json`
-      return `<span class="tag-sub-item"><span class="badge brand" style="cursor:pointer" data-tagurl="${esc(url)}" title="点击复制订阅链接">${esc(t.tag)} (${t.count})</span><button class="ghost qr-btn" data-qrurl="${esc(url)}" data-qrlabel="${esc(t.tag)} 标签" title="显示二维码">码</button></span>`
-    }).join('')
-    box.querySelectorAll('[data-tagurl]').forEach(el => el.onclick = async () => {
-      try { await navigator.clipboard.writeText(el.dataset.tagurl); toast('已复制：' + el.dataset.tagurl) }
-      catch (_) { toast('复制失败，请手动复制：' + el.dataset.tagurl) }
-    })
-  }
-  loadTagSubscribeList()
+  // 一进页面就用固定路径渲染（未发布时也能复制链接；发布后 urls 刷新）
+  renderPublishGroups({})
 
   // ===== 二维码弹层：本地生成，零依赖、离线可用 =====
   function drawQrCanvas(canvas, url, ecc) {
@@ -984,6 +1001,14 @@
   document.addEventListener('click', e => {
     const btn = e.target && e.target.closest && e.target.closest('[data-qrurl]')
     if (btn) { showQr(btn.dataset.qrurl, btn.dataset.qrlabel); return }
+    const cp = e.target && e.target.closest && e.target.closest('[data-copyurl]')
+    if (cp) {
+      const url = cp.dataset.copyurl
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(url).then(() => toast('已复制：' + url)).catch(() => toast('复制失败，请手动复制：' + url))
+      } else { toast('请手动复制：' + url) }
+      return
+    }
   })
   $('qrClose').onclick = closeQr
   $('qrOverlay').onclick = e => { if (e.target === $('qrOverlay')) closeQr() }
@@ -1040,6 +1065,100 @@
     catch (_) { $('subLinkUrl').select(); toast('请手动复制选中的链接') }
   }
   document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeQr(); closeSubLink() } })
+
+  // ===== 导入（书源/订阅源/规则/上游共享弹窗；类型由后端自动识别，上游走独立分支） =====
+  let importFileText = ''
+  let importReload = null // 导入成功后刷新当前页列表的函数
+  function openImport(kind) {
+    importFileText = ''
+    const isUp = kind === 'upstreams'
+    $('importTitle').textContent = isUp ? '导入上游 JSON'
+      : '导入' + ({ sources: '书源', subscriptions: '订阅源', rules: '替换规则' }[kind] || '')
+    $('importUrlRow').style.display = isUp ? 'none' : '' // 上游配置不是订阅，只留文件入口
+    $('importUrl').value = ''
+    $('importFile').value = ''
+    $('importFileInfo').textContent = ''
+    $('importResult').textContent = ''
+    $('importOverlay').style.display = 'flex'
+  }
+  function closeImport() { $('importOverlay').style.display = 'none' }
+  function importResult(msg) { $('importResult').textContent = msg }
+
+  // 书源/订阅/规则：贴链接或选文件，都交给 /api/import 自动识别类型、整批去重入库
+  async function submitImport() {
+    const url = $('importUrl').value.trim()
+    const body = { kind: 'auto' }
+    if (importFileText) body.text = importFileText
+    else if (url) body.url = url
+    else { toast('请贴链接或选择文件'); return }
+    importResult('正在抓取并入库，请稍候…')
+    $('importSubmit').disabled = true
+    try {
+      const r = await api.importData(body)
+      if (!r.ok) { importResult('失败：' + (r.error || '未知错误')); toast('导入失败'); return }
+      const seg = []
+      seg.push(`解析 ${r.parsed} 条`)
+      if (r.added || r.updated) seg.push(`书源 新增${r.added || 0}/更新${r.updated || 0}`)
+      if (r.addedSubscriptions) seg.push(`订阅 新增${r.addedSubscriptions}`)
+      if (r.addedRules) seg.push(`规则 新增${r.addedRules}`)
+      seg.push(`跳过重复 ${r.skipped || 0}`)
+      if (r.blocked) seg.push(`黑名单拦截 ${r.blocked}`)
+      importResult('导入完成：' + seg.join('；') + `。当前池共 ${r.total} 条。`)
+      toast('导入完成')
+      if (importReload) importReload()
+    } catch (e) {
+      importResult('失败：' + String(e && e.message || e))
+      toast('导入失败')
+    } finally { $('importSubmit').disabled = false }
+  }
+
+  // 上游：读本地 upstreams.json → 逐条 saveUpstream（同 id 覆盖，幂等）
+  async function submitUpstreamImport() {
+    if (!importFileText) { toast('请选择 upstreams.json 文件'); return }
+    let arr
+    try {
+      const data = JSON.parse(importFileText)
+      arr = Array.isArray(data) ? data : (data && Array.isArray(data.upstreams) ? data.upstreams : null)
+    } catch (e) { importResult('失败：不是合法 JSON — ' + String(e.message || e)); return }
+    if (!arr) { importResult('失败：JSON 里找不到 upstreams 数组'); return }
+    let ok = 0, fail = 0
+    importResult(`正在导入 ${arr.length} 个上游…`)
+    $('importSubmit').disabled = true
+    try {
+      for (const u of arr) {
+        if (!u || !u.id) { fail++; continue }
+        try { const r = await api.saveUpstream(u); if (r.ok) ok++; else fail++ }
+        catch (e) { fail++ }
+      }
+      importResult(`导入完成：成功 ${ok}，失败 ${fail}（同 ID 覆盖，不会重复）。`)
+      toast('上游导入完成')
+      loadUpstreamsView()
+    } finally { $('importSubmit').disabled = false }
+  }
+
+  if ($('importFile')) $('importFile').onchange = e => {
+    const f = e.target.files && e.target.files[0]
+    if (!f) return
+    const reader = new FileReader()
+    reader.onload = () => {
+      importFileText = String(reader.result || '')
+      $('importFileInfo').textContent = `已选 ${f.name}（${importFileText.length} 字符），点"开始导入"提交`
+    }
+    reader.onerror = () => { importFileText = ''; importResult('文件读取失败') }
+    reader.readAsText(f)
+  }
+  if ($('srcImport')) $('srcImport').onclick = () => { importReload = loadSources; openImport('sources') }
+  if ($('subImport')) $('subImport').onclick = () => { importReload = loadSubs; openImport('subscriptions') }
+  if ($('ruleImport')) $('ruleImport').onclick = () => { importReload = loadRules; openImport('rules') }
+  if ($('upImport')) $('upImport').onclick = () => openImport('upstreams')
+  if ($('importSubmit')) $('importSubmit').onclick = () => {
+    if ($('importUrlRow').style.display === 'none') submitUpstreamImport()
+    else submitImport()
+  }
+  if ($('importClose')) $('importClose').onclick = closeImport
+  if ($('importCancel')) $('importCancel').onclick = closeImport
+  if ($('importOverlay')) $('importOverlay').onclick = e => { if (e.target === $('importOverlay')) closeImport() }
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeImport() })
 
   // ===== 上游管理 =====
   let upstreamCache = []

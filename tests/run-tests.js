@@ -2664,6 +2664,32 @@ console.log('\n隐私防护:')
     assert.ok(poolAdmin.KINDS.includes('tts'))
   })
 
+  console.log('import auto 分流（贴链接/文件导入的类型互斥）:')
+  t('auto分流：纯RssSource(只有sourceUrl)不会被当书源', () => {
+    const raw = { sourceUrl: 'https://a.com/rss.json', sourceName: '订阅A' }
+    assert.equal(parser.normalizeBookSource(raw, 'import'), null, '书源归一应拒绝')
+    assert.ok(parser.normalizeRssSource(raw, 'import'), '订阅归一应接受')
+  })
+  t('auto分流：纯书源(searchUrl+bookSourceUrl)不会被当订阅源', () => {
+    const raw = { bookSourceUrl: 'https://a.com/src.json', bookSourceName: '书源A', searchUrl: '/s?k={{key}}' }
+    assert.ok(parser.normalizeBookSource(raw, 'import'), '书源归一应接受')
+    assert.equal(parser.normalizeRssSource(raw, 'import'), null, '订阅归一应拒绝(无sourceUrl)')
+  })
+  t('auto分流：替换规则(pattern)不被当书源/订阅', () => {
+    const raw = { name: '净化', pattern: '广告', replacement: '' }
+    assert.ok(parser.normalizeReplaceRule(raw, 'import'), '规则归一应接受')
+    assert.equal(parser.normalizeBookSource(raw, 'import'), null)
+    assert.equal(parser.normalizeRssSource(raw, 'import'), null)
+  })
+  t('auto分流：混合字段(书源+订阅)按命中顺序只归一类(书源优先)', () => {
+    const raw = { bookSourceUrl: 'https://a.com/src.json', bookSourceName: 'X', searchUrl: '/s?k={{key}}', sourceUrl: 'https://a.com/rss.json', sourceName: 'Y' }
+    const norm = { sources: parser.normalizeBookSource, subscriptions: parser.normalizeRssSource, rules: parser.normalizeReplaceRule }
+    const kinds = ['sources', 'subscriptions', 'rules']
+    let hitKind = null
+    for (const k of kinds) { if (norm[k](raw, 'import')) { hitKind = k; break } }
+    assert.equal(hitKind, 'sources', '第一条命中即停，不应同时进订阅池')
+  })
+
   console.log(`\n结果: ${pass} 通过 / ${fail} 失败`)
   process.exit(fail ? 1 : 0)
 })()

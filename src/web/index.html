@@ -91,6 +91,7 @@
           <button id="srcCheck" class="ghost">测活当前页</button>
           <span id="checkLimitSlot"></span>
           <button id="btnGenSubscribe" class="ghost">🔗 生成订阅链接</button>
+          <button id="srcImport" class="ghost">导入</button>
           <span class="sub" id="srcCount"></span>
         </div>
         <div id="srcTableView">
@@ -111,6 +112,7 @@
         <div class="toolbar">
           <input type="search" id="subSearch" placeholder="搜索订阅名称或 URL…">
           <button id="subCheck" class="ghost">测活当前页</button>
+          <button id="subImport" class="ghost">导入</button>
           <span class="sub" id="subCount"></span>
         </div>
         <table><thead><tr><th>名称</th><th>URL</th><th>分组</th><th>状态</th><th>操作</th></tr></thead><tbody id="subBody"></tbody></table>
@@ -125,6 +127,7 @@
         <div class="toolbar">
           <input type="search" id="ruleSearch" placeholder="搜索规则名…">
           <button id="ruleCheck" class="ghost">检测当前页</button>
+          <button id="ruleImport" class="ghost">导入</button>
           <span class="sub" id="ruleCount"></span>
         </div>
         <table><thead><tr><th>名称</th><th>分组</th><th>正则</th><th>作用域</th><th>状态</th><th>操作</th></tr></thead><tbody id="ruleBody"></tbody></table>
@@ -137,7 +140,7 @@
       <div class="page-head"><div><h1>上游管理</h1><div class="sub">采集源白名单：增删改查 / 启停 / 试采（改动落 data，不动镜像）</div></div>
         <button id="upAdd">+ 新增上游</button></div>
       <div class="card">
-        <div class="toolbar"><span class="sub" id="upCount"></span><button id="upExport" class="ghost">导出 JSON</button></div>
+        <div class="toolbar"><span class="sub" id="upCount"></span><button id="upExport" class="ghost">导出 JSON</button><button id="upImport" class="ghost">导入 JSON</button></div>
         <table><thead><tr><th>ID</th><th>名称</th><th>类型</th><th>启停</th><th>间隔(h)</th><th>贡献</th><th>健康(已测)</th><th>站点</th><th>来源</th><th>操作</th></tr></thead><tbody id="upBody"></tbody></table>
       </div>
     </section>
@@ -216,15 +219,14 @@
 
     <!-- 发布 -->
     <section class="view" id="view-publish">
-      <div class="page-head"><div><h1>发布</h1><div class="sub">生成供手机 Legado APP 订阅的稳定 URL</div></div></div>
-      <div class="card">
-        <button id="pubBtn">生成发布产物</button>
-        <div id="pubResult" class="sub" style="margin-top:14px">尚未发布。</div>
+      <div class="page-head"><div><h1>我的订阅</h1><div class="sub">把书源装进手机：复制一条稳定链接，或扫码一键导入。链接长期有效，内容随发布自动更新。</div></div></div>
+      <div id="subGroups"></div>
+      <div class="card subtle-card" style="margin-top:14px">
+        <div class="page-head" style="margin-bottom:8px"><div><h3 style="font-size:14px;margin:0">发布产物管理</h3><div class="sub">重新生成全部订阅文件；一般无需手动操作</div></div></div>
+        <button id="pubBtn" class="ghost">重新生成发布产物</button>
+        <div id="pubResult" class="sub" style="margin-top:10px">尚未发布。</div>
       </div>
-      <div class="card" style="margin-top:12px">
-        <div class="page-head" style="margin-bottom:8px"><div><h2 style="font-size:16px;margin:0">按标签订阅</h2><div class="sub">点标签复制对应的手机订阅链接；任意标签都可订阅</div></div></div>
-        <div id="tagSubscribeList" class="sub">加载中…</div>
-      </div>
+      <div class="sub" style="margin-top:12px;line-height:1.7">说明：「按站点 / 按标签 / 按题材 / 旧别名」等订阅入口已从本页移除，但链接继续有效——手机里已保存的旧链接照常可用，不受影响。</div>
     </section>
 
     <!-- 二维码弹层 -->
@@ -253,6 +255,28 @@
           <div class="sub" style="margin-bottom:4px">或点此直接唤起阅读 App 导入</div>
           <a id="subLinkScheme" class="sub-link-scheme" href="#">yuedu:// 打开阅读导入</a>
           <div class="sub" style="margin-top:12px;font-size:11px">说明：订阅含所选的可用/待验证源；不可用源不进订阅。订阅链接公开免密码。</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 通用导入弹窗（书源/订阅源/规则/上游共享；复用二维码弹层样式） -->
+    <div id="importOverlay" class="qr-overlay" style="display:none" role="dialog" aria-modal="true" aria-label="导入">
+      <div class="qr-modal" style="width:min(560px,94vw)">
+        <div class="qr-modal-head"><span id="importTitle">导入</span><button class="qr-close" id="importClose" aria-label="关闭">×</button></div>
+        <div class="qr-modal-body" style="text-align:left">
+          <div id="importUrlRow">
+            <div class="sub" style="margin-bottom:6px">方式一：贴一个订阅链接，抓取其中全部条目，自动识别类型并去重入库</div>
+            <input id="importUrl" type="url" placeholder="https://.../sources.json" style="width:100%">
+          </div>
+          <div class="sub" style="margin:10px 0 6px">方式二：选一个本地 JSON 文件</div>
+          <input id="importFile" type="file" accept=".json,application/json">
+          <div id="importFileInfo" class="sub" style="margin-top:4px"></div>
+          <div id="importResult" class="sub" style="margin-top:10px;white-space:pre-wrap"></div>
+          <div style="margin-top:12px">
+            <button id="importSubmit">开始导入</button>
+            <button id="importCancel" class="ghost">取消</button>
+          </div>
+          <div class="sub" style="margin-top:10px;font-size:11px">说明：两种方式二选一（同时填写时以文件为准）。重复条目自动跳过或原位更新，不会删除已有数据；被拉黑的源不会导入。</div>
         </div>
       </div>
     </div>

@@ -161,6 +161,18 @@ tr:hover td { background: var(--bg); }
 .sub-link-scheme { display: inline-block; padding: 9px 14px; background: var(--brand); color: #fff; border-radius: 8px; text-decoration: none; font-size: 13px; }
 .sub-link-scheme:hover { opacity: .9; }
 
+/* 我的订阅：分组订阅入口 */
+.sub-group-primary { border-color: var(--brand); box-shadow: 0 2px 12px rgba(59,110,245,.12); }
+.sub-entry { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 9px 0; border-top: 1px solid var(--border); }
+.sub-entry:first-of-type { border-top: none; }
+.sub-entry-main { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.sub-entry-main b { color: var(--text); font-size: 13px; }
+.sub-entry-main code { color: var(--muted); font-size: 11px; word-break: break-all; }
+.sub-entry-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.sub-entry-actions button, .sub-entry-actions .sub-scheme { font-size: 11px; padding: 4px 10px; text-decoration: none; }
+.sub-scheme { background: var(--brand-soft); color: var(--brand); border-radius: 6px; }
+.subtle-card { opacity: .92; }
+
 /* 日志 */
 .logs { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.7; max-height: 60vh; overflow: auto; background: var(--bg); border-radius: 8px; padding: 12px; }
 .logs .lv-error { color: var(--fail); } .logs .lv-warn { color: var(--warn); } .logs .lv-info { color: var(--muted); }

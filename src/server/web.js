@@ -637,6 +637,88 @@ const routes = {
       return poolAdmin.add(body.kind || 'sources', body.item || body)
     })
   },
+
+  // ---- 链接 / 文件批量导入（抓整批 → 归一 → 交给 mergeCollected 去重入库） ----
+  'POST /api/import': async (req) => {
+    const body = await readBody(req)
+    // 显式 kind 用指定的；auto/未指定则三类都试，靠 normalize* 的天然过滤自动分流
+    const kind = String(body.kind || 'auto')
+    if (!['auto', 'sources', 'subscriptions', 'rules'].includes(kind)) return { ok: false, error: '未知导入类型：' + kind }
+    let text = String(body.text || '')
+    const url = String(body.url || '').trim()
+
+    // 链接导入：首跳私网校验（防 SSRF，口径同 checker.js）；fetchWithTimeout 自带重定向私网防护
+    if (!text && url) {
+      if (!/^https?:\/\//i.test(url)) return { ok: false, error: '只支持 http(s) 链接' }
+      let host = ''
+      try { host = new URL(url).hostname } catch (e) { return { ok: false, error: '链接格式非法' } }
+      try {
+        const resolved = await net.resolveHostIps(host)
+        if (!resolved.ok || (resolved.ips || []).some(x => net.isPrivateIp(String(x).replace(/^::ffff:/, ''))))
+          return { ok: false, error: '目标为内网/回环地址，已拒绝' }
+      } catch (e) { return { ok: false, error: '目标地址校验失败：' + String(e.message || e).slice(0, 80) } }
+      const timeoutMs = Number(body.timeoutMs) || 15000
+      let res
+      try {
+        res = await net.fetchWithTimeout(url, { headers: { 'User-Agent': net.UA, Accept: 'application/json,*/*' } }, timeoutMs)
+      } catch (e) { return { ok: false, error: '抓取失败：' + String(e.message || e).slice(0, 100) } }
+      if (!res.ok) return { ok: false, error: '抓取失败：HTTP ' + res.status }
+      try { text = await net.readText(res, timeoutMs) }
+      catch (e) { return { ok: false, error: '读取响应失败：' + String(e.message || e).slice(0, 100) } }
+    }
+    if (!text.trim()) return { ok: false, error: '内容为空，请贴链接或选择文件' }
+
+    // 解析（兼容数组/包装对象/JSONL/单对象），链接清单不静默吞
+    let parsed
+    try { parsed = parser.parseSourceList(text) }
+    catch (e) { return { ok: false, error: '解析失败：' + String(e.message || e).slice(0, 100) } }
+    const items = parsed.items || []
+    if (!items.length) {
+      const msg = (parsed.errors && parsed.errors[0]) || '未解析出有效条目'
+      return { ok: false, error: msg, urlList: parsed.urlList || [] }
+    }
+
+    // 归一 + 类型分流：normalize* 自带类型判据，串不了类
+    const norm = { sources: parser.normalizeBookSource, subscriptions: parser.normalizeRssSource, rules: parser.normalizeReplaceRule }
+    const kindOf = { sources: 'bookSource', subscriptions: 'rssSource', rules: 'replaceRule' }
+    const kinds = kind === 'auto' ? ['sources', 'subscriptions', 'rules'] : [kind]
+    const tagged = []
+    // auto 模式：每条原始数据只归一一次，命中第一个类型就收下并跳出，避免同一条同时进多个池
+    for (const raw of items) {
+      let hit = false
+      for (const k of kinds) {
+        let it = null
+        try { it = norm[k](raw, 'import') } catch (e) { /* 单条归一异常跳过，不影响整批 */ }
+        if (it) { it._kind = kindOf[k]; tagged.push(it); hit = true; break }
+      }
+    }
+    if (!tagged.length) return { ok: false, error: '没有符合该类型的有效条目', parsed: items.length }
+
+    // 去重入库整段交给现成 mergeCollected（原位替换、继承人工分类/health、黑名单拦截）
+    return withLock('write:all', async () => {
+      store.backupPool('before-import', cfg.collect.keepBackups)
+      // 记录入库前各池长度，用于算"真实新增数"（mergeCollected 返回的是候选数，会虚高）
+      const before = {
+        sources: store.loadPool('sources').length,
+        subscriptions: store.loadPool('subscriptions').length,
+        rules: store.loadPool('rules').length
+      }
+      const r = mergeCollected(tagged)
+      const poolKind = tagged.length && tagged[0]._kind === 'rssSource' ? 'subscriptions'
+        : tagged.length && tagged[0]._kind === 'replaceRule' ? 'rules' : 'sources'
+      return {
+        ok: true, kind, parsed: items.length,
+        added: r.addedSources, updated: r.updatedSources,
+        addedSubscriptions: Math.max(0, store.loadPool('subscriptions').length - before.subscriptions),
+        addedRules: Math.max(0, store.loadPool('rules').length - before.rules),
+        addedSources: Math.max(0, store.loadPool('sources').length - before.sources),
+        skipped: Math.max(0, items.length - tagged.length),
+        blocked: r.blockedByBlacklist, errors: parsed.errors || [],
+        total: store.loadPool(poolKind).length
+      }
+    })
+  },
+
   'POST /api/pool/edit': async (req) => {
     const body = await readBody(req)
     return withLock('write:all', async () => {

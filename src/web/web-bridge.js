@@ -53,6 +53,7 @@
     poolTrash: () => call('/api/pool/trash'),
     poolRestore: (trashId) => call('/api/pool/restore', { method: 'POST', body: { trashId } }),
     poolAdd: (body) => call('/api/pool/add', { method: 'POST', body }),
+    importData: (body) => call('/api/import', { method: 'POST', body }),
     poolEdit: (body) => call('/api/pool/edit', { method: 'POST', body }),
     blacklist: () => call('/api/blacklist'),
     blacklistAdd: (kind, value) => call('/api/blacklist/add', { method: 'POST', body: { kind, value } }),
