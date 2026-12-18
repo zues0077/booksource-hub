@@ -1,7 +1,7 @@
 'use strict'
 /**
- * 池子单条管理：三类对象（书源/订阅/规则）通用的定位、标注、软删除、恢复、新增、编辑。
- * 主键：sources→bookSourceUrl，subscriptions→sourceUrl，rules→pattern。
+ * 池子单条管理：四类对象（书源/订阅/规则/TTS引擎）通用的定位、标注、软删除、恢复、新增、编辑。
+ * 主键：sources→bookSourceUrl，subscriptions→sourceUrl，rules→pattern，tts→key(name|url)。
  * 全部通过 store.loadPool/savePool 整池读写，由 web 层 withLock('write:all') 串行保护。
  */
 
@@ -9,7 +9,7 @@ const store = require('./store')
 const parser = require('./parser')
 const governance = require('./governance')
 
-const KEYS = { sources: 'bookSourceUrl', subscriptions: 'sourceUrl', rules: 'pattern' }
+const KEYS = { sources: 'bookSourceUrl', subscriptions: 'sourceUrl', rules: 'pattern', tts: 'key' }
 const KINDS = Object.keys(KEYS)
 
 function keyOf(kind) { return KEYS[kind] }
@@ -127,6 +127,7 @@ function add(kind, raw) {
   let item
   if (kind === 'sources') item = parser.normalizeBookSource(raw, 'manual')
   else if (kind === 'subscriptions') item = parser.normalizeRssSource(raw, 'manual')
+  else if (kind === 'tts') item = parser.normalizeTts(raw, 'manual')
   else item = parser.normalizeReplaceRule(raw)
   if (!item) return { ok: false, error: '数据不合法或缺少必填字段' }
   const arr = load(kind)

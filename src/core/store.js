@@ -54,7 +54,7 @@ function saveState(state) {
 function backupPool(tag = 'manual', keep = 5) {
   ensureDirs()
   const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-  for (const kind of ['sources', 'subscriptions', 'rules']) {
+  for (const kind of ['sources', 'subscriptions', 'rules', 'tts']) {
     const src = dataPath('pool', kind + '.json')
     if (fs.existsSync(src)) {
       fs.copyFileSync(src, dataPath('pool', kind + '.bak-' + stamp + '-' + tag + '.json'))
@@ -73,7 +73,7 @@ function rotateBackups(keep = 5, dryRun = false) {
   if (!fs.existsSync(poolDir)) return { removed: [], kept: [] }
   const keepN = Math.max(1, Number(keep) || 5)
   const report = { removed: [], kept: [] }
-  const files = fs.readdirSync(poolDir).filter(f => /^(sources|subscriptions|rules)\.bak-/.test(f)).sort()
+  const files = fs.readdirSync(poolDir).filter(f => /^(sources|subscriptions|rules|tts)\.bak-/.test(f)).sort()
   const byKind = {}
   for (const f of files) {
     const kind = f.split('.bak-')[0]

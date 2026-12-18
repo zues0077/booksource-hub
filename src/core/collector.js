@@ -459,6 +459,8 @@ async function collectOne(upstream, cfg, state, opts) {
     items = parsed.items.map(x => parser.normalizeRssSource(x, upstream.id)).filter(Boolean)
   } else if (upstream.kind === 'replaceRule') {
     items = parsed.items.map(x => parser.normalizeReplaceRule(x)).filter(Boolean)
+  } else if (upstream.kind === 'tts') {
+    items = parsed.items.map(x => parser.normalizeTts(x, upstream.id)).filter(Boolean)
   } else {
     items = parsed.items.map(x => parser.normalizeBookSource(x, upstream.id)).filter(Boolean)
   }

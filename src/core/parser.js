@@ -281,8 +281,33 @@ function normalizeReplaceRule(raw) {
   }
 }
 
+/** 归一网络 TTS 引擎（HttpTTS）。主键 name|url 落到稳定的 key 字段——上游 id 有重复(实测545条仅503唯一)，不能用。 */
+function normalizeTts(raw, upstreamId = '') {
+  if (!raw || typeof raw !== 'object') return null
+  const name = String(raw.name || '').trim()
+  const url = String(raw.url || '').trim()
+  if (!name || !url) return null
+  if (!/^https?:\/\//i.test(url) && !/^@js:/i.test(url)) return null // 只收 HTTP(S) 或 @js: 动态入口，过滤说明文档项
+  const out = {
+    key: name + '|' + url,
+    name,
+    url,
+    contentType: String(raw.contentType || ''),
+    header: String(raw.header || ''),
+    concurrentRate: String(raw.concurrentRate || ''),
+    enabled: raw.enabled !== false,
+    loginUrl: String(raw.loginUrl || ''),
+    loginUi: String(raw.loginUi || ''),
+    loginCheckJs: String(raw.loginCheckJs || ''),
+    jsLib: String(raw.jsLib || ''),
+    lastUpdateTime: Number(raw.lastUpdateTime || 0)
+  }
+  out._meta = { source: upstreamId, fetchedAt: Date.now(), sha256: crypto.createHash('sha256').update(JSON.stringify(raw)).digest('hex') }
+  return out
+}
+
 module.exports = {
   parseSourceList, normalizeSourceUrl, extractUrlNote, ruleFingerprint,
-  normalizeBookSource, normalizeRssSource, normalizeReplaceRule,
+  normalizeBookSource, normalizeRssSource, normalizeReplaceRule, normalizeTts,
   classifySource, classifyGroups, inferProfile, MEDIA_TYPE, MEDIA_LABEL, LIUBEI_GROUP, withLiubeiGroup
 }

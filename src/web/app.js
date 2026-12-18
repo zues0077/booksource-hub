@@ -964,7 +964,7 @@
   }
   function editUpstream(u) {
     u = u || { id: '', name: '', type: 'json', url: '', kind: 'bookSource', enabled: true, intervalHours: 24, headers: {}, note: '' }
-    const fields = [['id','ID'],['name','名称'],['type','类型(json/jsdelivr/github-api/gitee)'],['url','URL'],['kind','种类(bookSource/rssSource/replaceRule)'],['intervalHours','间隔(小时)'],['note','备注']]
+    const fields = [['id','ID'],['name','名称'],['type','类型(json/jsdelivr/github-api/gitee)'],['url','URL'],['kind','种类(bookSource/rssSource/replaceRule/tts)'],['intervalHours','间隔(小时)'],['note','备注']]
     const body = fields.map(([k,l]) => `<div class="field"><label>${l}</label><input data-uf="${k}" value="${esc(u[k] == null ? '' : u[k])}" ${k === 'id' && u.id ? 'readonly' : ''}></div>`).join('')
     const wrap = document.createElement('div')
     wrap.className = 'card'; wrap.style.cssText = 'position:fixed;top:80px;left:50%;transform:translateX(-50%);z-index:99;width:520px;background:var(--card,#fff)'

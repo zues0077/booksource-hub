@@ -1577,6 +1577,46 @@ console.log('\n隐私防护:')
   })
   delete process.env.BSH_NO_LISTEN
 
-console.log(`\n结果: ${pass} 通过 / ${fail} 失败`)
+  console.log('网络TTS朗读引擎(kind=tts):')
+  t('normalizeTts：合法HttpTTS归一+key字段(name|url)', () => {
+    const item = parser.normalizeTts({ name: '百度-女声', url: 'https://tts.baidu.com/text2audio?text={{speakText}}', contentType: 'audio/mpeg' }, 'co1dn1ght-tts')
+    assert.ok(item)
+    assert.equal(item.key, '百度-女声|https://tts.baidu.com/text2audio?text={{speakText}}')
+    assert.equal(item.url.includes('speakText'), true)
+    assert.equal(item._meta.source, 'co1dn1ght-tts')
+  })
+  t('normalizeTts：id重复不导致丢条——主键用name|url而非id', () => {
+    const a = parser.normalizeTts({ id: -1, name: 'A', url: 'https://a.com/t?t={{speakText}}' })
+    const b = parser.normalizeTts({ id: -1, name: 'B', url: 'https://b.com/t?t={{speakText}}' })
+    assert.ok(a && b)
+    assert.notEqual(a.key, b.key)
+  })
+  t('normalizeTts：过滤非HTTP说明项/缺必填字段，保留@js:动态入口', () => {
+    assert.equal(parser.normalizeTts({ name: '', url: 'https://a.com' }), null)
+    assert.equal(parser.normalizeTts({ name: 'X', url: '' }), null)
+    assert.ok(parser.normalizeTts({ name: '动态', url: '@js:apiurl(speakText)' }))
+  })
+  t('normalizeTts：相同name+url去重', () => {
+    const raw = { name: '思必驰-俞师', url: 'https://dds.dui.ai/synthesize?text={{speakText}}' }
+    const seen = new Set()
+    let kept = 0
+    for (const x of [raw, Object.assign({}, raw), { name: '思必驰-堂堂', url: raw.url }]) {
+      const n = parser.normalizeTts(x)
+      if (!seen.has(n.key)) { seen.add(n.key); kept++ }
+    }
+    assert.equal(kept, 2)
+  })
+  t('exportTts：静态配置免测活，排除失效/停用，去_meta', () => {
+    const mk = (name, status, disabled) => ({ key: name + '|u', name, url: 'https://a.com/t?t={{speakText}}', _meta: { ttsHealth: { status } }, ...(disabled ? { enabled: false } : {}) })
+    const out = publisher.exportTts([mk('ok项', 'ok'), mk('pending项', 'pending'), mk('失效项', 'dead'), mk('停用项', 'ok', true)])
+    assert.equal(out.length, 2, 'ok+pending发布，dead+停用排除')
+    assert.equal(out[0]._meta, undefined, '去_meta')
+  })
+  t('pool-admin：tts池主键为key，KINDS含tts', () => {
+    assert.equal(poolAdmin.keyOf('tts'), 'key')
+    assert.ok(poolAdmin.KINDS.includes('tts'))
+  })
+
+  console.log(`\n结果: ${pass} 通过 / ${fail} 失败`)
   process.exit(fail ? 1 : 0)
 })()

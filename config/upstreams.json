@@ -1,5 +1,5 @@
 {
-  "_comment": "采集白名单（调研修订版 2026-12）。活跃仓优先；jsdelivr 源最短12h间隔；停更仓默认关闭。三类对象 kind: bookSource/rssSource/replaceRule。",
+  "_comment": "采集白名单（调研修订版 2026-12）。活跃仓优先；jsdelivr 源最短12h间隔；停更仓默认关闭。四类对象 kind: bookSource/rssSource/replaceRule/tts。",
   "upstreams": [
     {
       "id": "tickmao-full",
@@ -135,6 +135,17 @@
       "intervalHours": 720,
       "headers": {},
       "note": "pushed_at 2023-08；书源陈旧，默认关闭。其 TgChannel.md 可作频道线索"
+    },
+    {
+      "id": "co1dn1ght-tts",
+      "name": "Co1dN1ght 网络TTS朗读引擎",
+      "type": "json",
+      "url": "https://raw.githubusercontent.com/Co1dN1ght/yuedu-shuyuan/main/tts.json",
+      "kind": "tts",
+      "enabled": true,
+      "intervalHours": 168,
+      "headers": {},
+      "note": "545条标准HttpTTS(name|url主键)，文字送合成API播报；github raw 直连稳定；含公共接口(百度/思必驰/搜狗)，静态配置免测活"
     },
     {
       "id": "gitee-custom",

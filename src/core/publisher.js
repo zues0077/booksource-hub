@@ -10,6 +10,7 @@
  *   sources-needs-login.json / sources-unsupported.json  待验源的两个子类视图（含义不同，可分别订阅）
  *   rss.json      订阅源数组
  *   rules.json    替换规则数组
+ *   tts.json      网络TTS朗读引擎数组（HttpTTS，静态配置免测活）
  *   manifest.json release_id / generated_at / 每文件 sha256+count（版本/幂等）
  *
  * 关键点：每条书源的 lastUpdateTime 必须随内容变化"严格递增"——APP 靠
@@ -184,6 +185,21 @@ function exportRules(pool) {
     })
 }
 
+/** 网络 TTS 引擎：静态配置免测活（同替换规则），去 _meta 原样发布给 Legado 在线朗读音色导入 */
+function exportTts(pool) {
+  return pool
+    .filter(t => {
+      if (governance.isExcludedFromPublish(t)) return false
+      const st = (t._meta && t._meta.ttsHealth && t._meta.ttsHealth.status) || ''
+      return st !== 'invalid' && st !== 'dead'
+    })
+    .map(t => {
+      const out = {}
+      for (const k of Object.keys(t)) if (k !== '_meta') out[k] = t[k]
+      return out
+    })
+}
+
 /** 生成全部产物，返回 manifest */
 function publishAll() {
   store.ensureDirs()
@@ -199,7 +215,8 @@ function publishAll() {
     'sources.json': allSources,
     'sources-unverified.json': allUnverified,
     'rss.json': exportRss(store.loadPool('subscriptions'), ledger, dirty),
-    'rules.json': exportRules(store.loadPool('rules'))
+    'rules.json': exportRules(store.loadPool('rules')),
+    'tts.json': exportTts(store.loadPool('tts'))
   }
   // 待验源两个子类视图：含义不同（需交互 vs 引擎不支持），可分别订阅；从已导出的待验数组派生，共享时间戳。
   for (const kind of facets.VERIFY_KINDS) {
@@ -301,7 +318,8 @@ function publishAll() {
   const subscribe = {
     'sources.json': { label: '全部书源', kind: 'sources', url: 'sources.json' },
     'rss.json': { label: '全部订阅', kind: 'rss', url: 'rss.json' },
-    'rules.json': { label: '替换规则', kind: 'rules', url: 'rules.json' }
+    'rules.json': { label: '替换规则', kind: 'rules', url: 'rules.json' },
+    'tts.json': { label: '网络TTS朗读源', kind: 'tts', url: 'tts.json' }
   }
   // 待验订阅：整批 + 两个子类（需交互 / 引擎不支持），手机端可分别订阅自行验证。
   if (files['sources-unverified.json'] && files['sources-unverified.json'].length) {
@@ -333,7 +351,8 @@ function publishAll() {
   const excluded = {
     sources: sourcePool.filter(governance.isExcludedFromPublish).length,
     subscriptions: store.loadPool('subscriptions').filter(governance.isExcludedFromPublish).length,
-    rules: store.loadPool('rules').filter(governance.isExcludedFromPublish).length
+    rules: store.loadPool('rules').filter(governance.isExcludedFromPublish).length,
+    tts: store.loadPool('tts').filter(governance.isExcludedFromPublish).length
   }
   const manifest = {
     schema_version: 2,
@@ -345,7 +364,7 @@ function publishAll() {
     excluded: excluded
   }
   store.atomicWriteJson(path.join(pubDir, 'manifest.json'), manifest)
-  pushLog({ module: '发布', level: 'info', msg: `发布完成：书源 ${fileMeta['sources.json'].count} / 订阅 ${fileMeta['rss.json'].count} / 规则 ${fileMeta['rules.json'].count} / 分类订阅 ${Object.keys(subscribe).length - 3} 个` })
+  pushLog({ module: '发布', level: 'info', msg: `发布完成：书源 ${fileMeta['sources.json'].count} / 订阅 ${fileMeta['rss.json'].count} / 规则 ${fileMeta['rules.json'].count} / TTS ${fileMeta['tts.json'].count} / 分类订阅 ${Object.keys(subscribe).length - 3} 个` })
   return manifest
 }
 
@@ -398,4 +417,4 @@ function listPublishedTags() {
     .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag))
 }
 
-module.exports = { publishAll, exportSources, exportUnverified, exportRss, exportRules, fingerprintTimestamp, stableStringify, contentFingerprint, allocateUpdateTime, loadUpdateLedger, sourceTags, exportByTag, listPublishedTags }
+module.exports = { publishAll, exportSources, exportUnverified, exportRss, exportRules, exportTts, fingerprintTimestamp, stableStringify, contentFingerprint, allocateUpdateTime, loadUpdateLedger, sourceTags, exportByTag, listPublishedTags }

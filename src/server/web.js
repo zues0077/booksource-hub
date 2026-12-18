@@ -1221,7 +1221,7 @@ function applyScheduler() {
 function mergeCollected(items) {
   const pool = store.loadPool('sources')
   let addedSources = 0, updatedSources = 0
-  const subItems = [], ruleItems = [], sourceItems = []
+  const subItems = [], ruleItems = [], ttsItems = [], sourceItems = []
   let blockedByBlacklist = 0
   for (const it of items || []) {
     // 黑名单拦截：命中的候选直接丢弃，不进任何池
@@ -1229,6 +1229,7 @@ function mergeCollected(items) {
     if (u && blacklist.isBlacklisted(u)) { blockedByBlacklist++; continue }
     if (it._kind === 'rssSource') { subItems.push(it); continue }
     if (it._kind === 'replaceRule') { ruleItems.push(it); continue }
+    if (it._kind === 'tts') { ttsItems.push(it); continue }
     sourceItems.push(it)
   }
   // 一次性批量去重：采集项之间先按 better 合并，再按 URL 与现有池比较。
@@ -1277,7 +1278,13 @@ function mergeCollected(items) {
     for (const r of ruleItems) { const k = r.name + '|' + r.pattern; if (!seen.has(k)) { cur.push(r); seen.add(k) } }
     store.savePool('rules', cur)
   }
-  return { addedSources, updatedSources, addedSubscriptions: subItems.length, addedRules: ruleItems.length, blockedByBlacklist }
+  if (ttsItems.length) {
+    const cur = store.loadPool('tts')
+    const seen = new Set(cur.map(x => x.key))
+    for (const t of ttsItems) { if (!seen.has(t.key)) { cur.push(t); seen.add(t.key) } }
+    store.savePool('tts', cur)
+  }
+  return { addedSources, updatedSources, addedSubscriptions: subItems.length, addedRules: ruleItems.length, addedTts: ttsItems.length, blockedByBlacklist }
 }
 
 // ---------- 服务器 ----------
