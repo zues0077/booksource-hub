@@ -2135,6 +2135,158 @@ ta('SSRF：IPv6字面量回环/映射地址被挡', async () => {
   }
 })
 
+// 方案A双通道测活（全 mock 不联网）
+ta('双通道：全局有代理时 channel=direct 强制直连，不发 CONNECT', async () => {
+  const http = require('node:http')
+  const oHttp = http.request, oGet = net.getProxy, oFetch = globalThis.fetch
+  let connectCalls = 0
+  http.request = () => { connectCalls++; return { on() { return this }, end() {} } }
+  const origProxy = net.getProxy()
+  net.setProxy('http://proxy.example.invalid:8080')
+  globalThis.fetch = async () => ({ status: 200, ok: true })
+  try {
+    const res = await net.fetchWithTimeout('https://direct.example.com/', {}, 1000, 'direct')
+    assert.equal(res.status, 200)
+    assert.equal(connectCalls, 0, '强制直连不应发起代理 CONNECT')
+  } finally {
+    http.request = oHttp; globalThis.fetch = oFetch; net.setProxy(origProxy)
+  }
+})
+ta('双通道：3参旧行为不变（有代理仍走代理，不发直连fetch）', async () => {
+  const tls = require('node:tls'); const oTls = tls.connect
+  const https = require('node:https'); const oHttps = https.request
+  const { EventEmitter } = require('node:events')
+  const oGet = net.getProxy, oFetch = globalThis.fetch
+  const http = require('node:http'); const oHttp = http.request
+  let connectCalls = 0, directCalls = 0
+  tls.connect = (opts) => opts.socket // 避免用假 socket 触发 JSStreamSocket 崩溃
+  net.setProxy('http://proxy.example.invalid:8080')
+  globalThis.fetch = async () => { directCalls++; return { status: 200, ok: true } }
+  // CONNECT 返回200
+  http.request = (opts, cb) => {
+    connectCalls++
+    return { on(ev, fn) { if (ev === 'connect') this._c = fn; return this }, end() { if (this._c) setImmediate(() => this._c({ statusCode: 200 }, new EventEmitter())) } }
+  }
+  // finish() 里的 https.request 返回 200
+  https.request = (opts, cb) => ({ on() { return this }, write() {}, end() { if (cb) setImmediate(() => cb({
+    statusCode: 200, headers: {},
+    on(ev, fn) { if (ev === 'data') setImmediate(() => fn(Buffer.from('ok'))); if (ev === 'end') setImmediate(() => fn()); return this }
+  })) } })
+  try {
+    const res = await net.fetchWithTimeout('https://proxy.example.com/', {}, 1000)
+    assert.equal(res.status, 200, '代理路径应成功拿到200')
+    assert.ok(connectCalls >= 1, '3参有代理应走代理 CONNECT')
+    assert.equal(directCalls, 0, '代理成功后不应回退直连')
+  } finally {
+    http.request = oHttp; https.request = oHttps; globalThis.fetch = oFetch; net.setProxy(oGet()); tls.connect = oTls
+  }
+})
+ta('双通道：主通道代理network失败→强制直连复测成功→用复测结果+evidence', async () => {
+  const orig = { resolve: net.resolveHostIps, rl: net.rateLimitAcquire, fetch: net.fetchWithTimeout, read: net.readText, get: net.getProxy }
+  net.resolveHostIps = async () => ({ ok: true, ips: ['8.8.8.8'] })
+  net.rateLimitAcquire = async () => {}
+  net.setProxy('http://proxy.example.invalid:8080')
+  const page = JSON.stringify({ data: { books: [{ name: '重生之门', url: '/b/1' }] } })
+  let call = 0
+  net.fetchWithTimeout = async (url, opts, tmo, channel) => {
+    call++
+    if (channel === 'direct') return { status: 200, ok: true } // 直连复测成功
+    throw new Error('fetch failed') // 主通道代理失败
+  }
+  net.readText = async () => page
+  try {
+    const src = {
+      bookSourceUrl: 'https://dual.example.com', bookSourceName: 'D',
+      searchUrl: 'https://dual.example.com/s?q={{key}}',
+      ruleSearch: { bookList: '$.data.books', name: '$.name', bookUrl: '$.url' },
+      _meta: { sha256: 'H', mediaType: 'text' }
+    }
+    const r = await checker.checkOne(src, { timeoutMs: 1000, fastScan: false }, { generic: ['重生'] })
+    assert.equal(call, 2, '主通道失败后应复测1次（共2次请求）')
+    assert.equal(r.status, 'ok', '复测成功应切判定为ok')
+    assert.equal(r.evidence.channelSwitched, true)
+    assert.equal(r.evidence.finalChannel, 'direct')
+    assert.ok(r.evidence.originalFailure, '应记原失败原因')
+  } finally {
+    net.resolveHostIps = orig.resolve; net.rateLimitAcquire = orig.rl; net.fetchWithTimeout = orig.fetch
+    net.readText = orig.read; net.setProxy(orig.get())
+  }
+})
+ta('双通道：复测也失败→保留原判定+evidence.dualChecked', async () => {
+  const orig = { resolve: net.resolveHostIps, rl: net.rateLimitAcquire, fetch: net.fetchWithTimeout, get: net.getProxy }
+  net.resolveHostIps = async () => ({ ok: true, ips: ['8.8.8.8'] })
+  net.rateLimitAcquire = async () => {}
+  net.setProxy('http://proxy.example.invalid:8080')
+  let call = 0
+  net.fetchWithTimeout = async (url, opts, tmo, channel) => { call++; throw new Error('fetch failed') }
+  try {
+    const src = {
+      bookSourceUrl: 'https://dualfail.example.com', bookSourceName: 'D',
+      searchUrl: 'https://dualfail.example.com/s?q={{key}}',
+      ruleSearch: { bookList: '$.data.books' }, _meta: { sha256: 'H', mediaType: 'text' }
+    }
+    const r = await checker.checkOne(src, { timeoutMs: 1000, fastScan: false }, { generic: ['重生'] })
+    assert.equal(call, 2, '应复测1次')
+    assert.equal(r.status, 'dead', '复测失败保留原判定')
+    assert.equal(r.evidence.dualChecked, true)
+  } finally {
+    net.resolveHostIps = orig.resolve; net.rateLimitAcquire = orig.rl; net.fetchWithTimeout = orig.fetch; net.setProxy(orig.get())
+  }
+})
+ta('双通道：复测异常消息里的私网IP被sanitizeDetail清洗', async () => {
+  const orig = { resolve: net.resolveHostIps, rl: net.rateLimitAcquire, fetch: net.fetchWithTimeout, get: net.getProxy }
+  net.resolveHostIps = async () => ({ ok: true, ips: ['8.8.8.8'] })
+  const lanIp = '192' + '.168.1.246'
+  let rlCall = 0
+  // 主通道正常；复测时 rateLimitAcquire（doSearch 未捕获的调用）抛带私网IP的异常 → 触发 checkOne 的 catch
+  net.rateLimitAcquire = async () => { rlCall++; if (rlCall === 2) throw new Error('connect ' + lanIp + ' failed') }
+  net.setProxy('http://proxy.example.invalid:8080')
+  net.fetchWithTimeout = async () => ({ status: 403, ok: false }) // 主通道 blocked/anti_bot，属可复测
+  try {
+    const src = {
+      bookSourceUrl: 'https://dualerr.example.com', bookSourceName: 'D',
+      searchUrl: 'https://dualerr.example.com/s?q={{key}}',
+      ruleSearch: { bookList: '$.data.books' }, _meta: { sha256: 'H', mediaType: 'text' }
+    }
+    const r = await checker.checkOne(src, { timeoutMs: 1000, fastScan: false }, { generic: ['重生'] })
+    assert.equal(r.evidence.dualChecked, true)
+    assert.ok(!r.evidence.dualCheckError.includes(lanIp), '私网IP不应出现在 dualCheckError')
+    assert.ok(r.evidence.dualCheckError.includes('<internal-ip>'), '应替换为占位符')
+  } finally {
+    net.resolveHostIps = orig.resolve; net.rateLimitAcquire = orig.rl; net.fetchWithTimeout = orig.fetch; net.setProxy(orig.get())
+  }
+})
+ta('双通道：复测超时更短（≤主超时一半，min3000）+ 每源最多1次', async () => {
+  const orig = { resolve: net.resolveHostIps, rl: net.rateLimitAcquire, fetch: net.fetchWithTimeout, get: net.getProxy }
+  net.resolveHostIps = async () => ({ ok: true, ips: ['8.8.8.8'] })
+  net.rateLimitAcquire = async () => {}
+  net.setProxy('http://proxy.example.invalid:8080')
+  const timeouts = []
+  let call = 0
+  net.fetchWithTimeout = async (url, opts, tmo, channel) => { call++; timeouts.push(tmo); throw new Error('fetch failed') }
+  try {
+    const src = {
+      bookSourceUrl: 'https://timeout.example.com', bookSourceName: 'T',
+      searchUrl: 'https://timeout.example.com/s?q={{key}}',
+      ruleSearch: { bookList: '$.data.books' }, _meta: { sha256: 'H', mediaType: 'text' }
+    }
+    await checker.checkOne(src, { timeoutMs: 10000, fastScan: false }, { generic: ['重生'] })
+    assert.equal(call, 2, '每源最多主测1次+复测1次=2')
+    assert.equal(timeouts[0], 10000, '主通道用原超时')
+    assert.equal(timeouts[1], 5000, '复测用一半超时')
+  } finally {
+    net.resolveHostIps = orig.resolve; net.rateLimitAcquire = orig.rl; net.fetchWithTimeout = orig.fetch; net.setProxy(orig.get())
+  }
+})
+ta('双通道：结构性失败(no_url/js/private_ip)不触发复测', async () => {
+  const base = { status: 'dead', evidence: { failureReason: 'network' } }
+  assert.equal(checker.isSwitchableFailure(base), true, 'network 应可复测')
+  assert.equal(checker.isSwitchableFailure({ status: 'dead', evidence: { failureReason: 'no_url' } }), false)
+  assert.equal(checker.isSwitchableFailure({ status: 'js_error', evidence: { failureReason: 'js_engine_capability' } }), false)
+  assert.equal(checker.isSwitchableFailure({ status: 'blocked', evidence: { failureReason: '', blockReason: 'private_ip' } }), false)
+  assert.equal(checker.isSwitchableFailure({ status: 'ok', evidence: {} }), false, 'ok 不复测')
+})
+
 // 统一执行异步断言
 ;(async () => {
   for (const { name, fn } of asyncTests) {

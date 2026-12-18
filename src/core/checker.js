@@ -363,7 +363,7 @@ async function doSearch(source, keyword, cfg, mediaType, ctx) {
   try {
     const opts = { method: req.method, headers: req.headers, redirect: 'follow' }
     if (req.body) opts.body = req.body
-    res = await net.fetchWithTimeout(req.url, opts, Number(cfg.timeoutMs) || 15000)
+    res = await net.fetchWithTimeout(req.url, opts, Number(cfg.timeoutMs) || 15000, ctx.channel)
   } catch (e) {
     const reason = classifyFailure({ err: e })
     const msg = String(e.message || '')
@@ -427,6 +427,23 @@ async function doSearch(source, keyword, cfg, mediaType, ctx) {
     books: extracted.items.slice(0, 3),
     evidence: { httpStatus: res.status, resultCount: extracted.items.length, mediaType }
   }
+}
+
+/**
+ * 双通道测活（方案A）：判断某次失败是否值得"换条通道再试一次"。
+ * 只有网络类失败（换通道可能就好了）才复测；结构性失败（no_url/js引擎/私网等）换通道也没用，排除。
+ */
+const SWITCHABLE_REASONS = new Set([
+  'network', 'timeout', 'dns', 'tls', 'anti_bot', 'http_4xx', 'http_5xx', 'redirect_unfollowed', ''
+])
+function isSwitchableFailure(r) {
+  if (!r || (r.status !== 'dead' && r.status !== 'blocked')) return false
+  const reason = (r.evidence && r.evidence.failureReason) || ''
+  // 结构性失败换通道也没用
+  if (reason === 'no_url' || reason === 'js_engine_capability' || reason === 'private_host') return false
+  // DNS 解析失败(net层判 blocked/dns_fail)——换出口 DNS 可能不同，值得试；私网拦截不试
+  if (r.evidence && r.evidence.blockReason === 'private_ip') return false
+  return SWITCHABLE_REASONS.has(reason)
 }
 
 /**
@@ -553,6 +570,38 @@ async function checkOne(source, cfg, kwConfig) {
     if (r.status === 'ok') break
   }
 
+  // 双通道测活（方案A）：主通道网络类失败时，换另一条通道复测1次（更短超时）。
+  // 主通道：有全局代理=代理，无代理=直连；另一通道=强制直连/强制代理。
+  // 只复测网络类失败；复测成功(ok/weak)用复测结果，失败保留原判定（不变差）。
+  if (isSwitchableFailure(best) && !(cfg && cfg.dualChannel === false)) {
+    const hasProxy = !!net.getProxy()
+    const altChannel = hasProxy ? 'direct' : 'proxy'
+    // 无代理又要强制代理时跳过（拿不到代理 URL）
+    if (altChannel === 'direct' || hasProxy) {
+      const originalReason = (best.evidence && best.evidence.failureReason) || ''
+      const altCtx = Object.assign({}, ctx, { channel: altChannel })
+      const altTimeout = Math.max(3000, Math.floor((Number(cfg && cfg.timeoutMs) || 15000) / 2))
+      const altCfg = Object.assign({}, cfg, { timeoutMs: altTimeout })
+      try {
+        const r2 = await doSearch(source, keywords[0], altCfg, mediaType, altCtx)
+        if (STATUS_RANK[r2.status] > STATUS_RANK[best.status]) {
+          // 换通道后判定了（或更好）→ 用复测结果，记切换证据
+          r2.evidence = Object.assign({}, r2.evidence || {}, {
+            channelSwitched: true, finalChannel: altChannel, originalFailure: originalReason
+          })
+          best = r2
+        } else {
+          best.evidence = Object.assign({}, best.evidence || {}, {
+            dualChecked: true, finalChannel: hasProxy ? 'proxy' : 'direct', originalFailure: originalReason
+          })
+        }
+      } catch (e) {
+        // 复测异常不影响原判定
+        best.evidence = Object.assign({}, best.evidence || {}, { dualChecked: true, dualCheckError: sanitizeDetail(String(e.message || e).slice(0, 80)) })
+      }
+    }
+  }
+
   // 静态列表探测、全链路只针对文本源（漫画/有声/视频/文件走轻量搜索校验即可）
   if (isText && best.status === 'ok' && cfg.staticListCheck) {
     const probeKw = ((kwConfig && kwConfig.staticProbe) || ['zzzzz'])[0]
@@ -649,4 +698,4 @@ async function checkAll(sources, cfg, kwConfig, onResult) {
   return results
 }
 
-module.exports = { checkOne, checkAll, applyHealth, detectStaticList, backoffHours, precheck, doSearch, fullChainCheck, resolveMediaType, classifyFailure, jsDomainFallback, fastScan, tcpProbe, STATUS_RANK, VERIFIED, COOL_DOWN_HOURS }
+module.exports = { checkOne, checkAll, applyHealth, detectStaticList, backoffHours, precheck, doSearch, fullChainCheck, resolveMediaType, classifyFailure, jsDomainFallback, fastScan, tcpProbe, STATUS_RANK, VERIFIED, COOL_DOWN_HOURS, isSwitchableFailure }

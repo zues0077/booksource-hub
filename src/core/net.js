@@ -312,14 +312,25 @@ async function testProxy(proxyUrl, target, timeoutMs) {
   return out
 }
 
-/** 带超时的 fetch（AbortController），支持自定义 headers / method / body；配置代理时走隧道 */
-async function fetchWithTimeout(url, opts = {}, timeoutMs = 15000) {
+/**
+ * 带超时的 fetch（AbortController），支持自定义 headers / method / body；配置代理时走隧道。
+ * 第4参 channel（可选，双通道测活用）：'direct'=强制直连、'proxy'=强制走当前代理；
+ * 不传时保持原行为（有全局代理走代理、失败回退直连）。
+ */
+async function fetchWithTimeout(url, opts = {}, timeoutMs = 15000, channel) {
+  const forceDirect = channel === 'direct'
+  const forceProxy = channel === 'proxy'
   let proxyFailure = null
-  if (HTTP_PROXY_URL) {
-    try { return await proxyFetch(url, opts, timeoutMs) }
-    catch (e) {
-      // 代理失败时回退直连（保证内网/直连可达目标仍可用），但记下原因供诊断，不改判定
-      proxyFailure = classifyProxyFailure(e)
+  // 强制直连：跳过代理，直接走 globalThis.fetch
+  if (!forceDirect && (forceProxy || HTTP_PROXY_URL)) {
+    const override = forceProxy ? HTTP_PROXY_URL : undefined
+    // 强制代理但全局无代理 URL：无法走代理，落到直连
+    if (!forceProxy || HTTP_PROXY_URL) {
+      try { return await proxyFetch(url, opts, timeoutMs, override) }
+      catch (e) {
+        // 代理失败时回退直连（保证内网/直连可达目标仍可用），但记下原因供诊断，不改判定
+        proxyFailure = classifyProxyFailure(e)
+      }
     }
   }
   const ac = new AbortController()
