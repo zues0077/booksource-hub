@@ -114,12 +114,253 @@ async function assertSafeRequestUrl(rawUrl, reqUrl, cfg) {
   return null
 }
 
+/** yck 列表页提 id：兼容 name/value 两种顺序，全局去重保序 */
+function extractYckIds(html) {
+  const s = String(html || '')
+  const ids = []
+  const seen = new Set()
+  const regs = [
+    /name="ids\[\]"[^>]*value="(\d+)"/g,
+    /value="(\d+)"[^>]*name="ids\[\]"/g
+  ]
+  for (const re of regs) {
+    let m
+    while ((m = re.exec(s))) {
+      if (!seen.has(m[1])) { seen.add(m[1]); ids.push(m[1]) }
+    }
+  }
+  return ids
+}
+
+/** yck 批量取详情 URL：每批 id 用 '-' 拼（站点契约只认 '-'） */
+function buildYckBatchUrl(base, app, sub, ids) {
+  const b = String(base || '').replace(/\/+$/, '')
+  return b + '/' + app + '/' + sub + '/jsons?id=' + (Array.isArray(ids) ? ids.join('-') : String(ids || ''))
+}
+
+/** 裸 IP:端口源判定（IPv4，含端口）——这类源高风险，采集时过滤 */
+function isBareIpUrl(u) {
+  try {
+    const h = new URL(String(u || '')).hostname
+    return /^\d{1,3}(\.\d{1,3}){3}$/.test(h)
+  } catch (e) { return false }
+}
+
+function safeJsonArray(txt) {
+  try { const j = JSON.parse(String(txt || '')); return Array.isArray(j) ? j : null }
+  catch (e) { return null }
+}
+
+async function defaultFetchText(url, headers, timeoutMs) {
+  const res = await net.fetchWithTimeout(url, { headers, redirect: 'follow' }, timeoutMs)
+  if (!res.ok) throw new Error('HTTP ' + res.status)
+  return net.readText(res, timeoutMs)
+}
+
+/**
+ * yck 两段式采集：列表页翻页取全部 id → jsons?id= 批量取详情 → 归一入池。
+ * 主域失败自动切备域；裸IP源过滤；批间/页间限速。deps 用于离线测试注入 fetch/sleep。
+ */
+async function fetchYckSite(upstream, cfg, state, opts, deps) {
+  cfg = cfg || {}
+  opts = opts || {}
+  const base = String(upstream.url || '').trim().replace(/\/+$/, '')
+  if (!base) return { ok: false, error: 'yck 上游 URL 为空', items: [] }
+  const fetchText = (deps && deps.fetchText) || defaultFetchText
+  const sleepFn = (deps && deps.sleep) || net.sleep
+  const timeoutMs = Number(cfg.timeoutMs) || 20000
+  const batchSize = Math.max(1, Number(upstream.batchSize) || 25)
+  const maxPages = Math.max(1, Number(upstream.maxPages) || 10)
+  const pageInterval = Number(upstream.pageIntervalMs) || 1200
+  const batchInterval = Number(upstream.batchIntervalMs) || 900
+  const backup = String(upstream.backupUrl || '').trim().replace(/\/+$/, '')
+  const bases = [base, backup].filter(Boolean)
+  const headers = Object.assign({ 'User-Agent': net.UA, Accept: 'application/json,text/html,*/*' }, upstream.headers || {})
+  const endpoints = (Array.isArray(upstream.endpoints) && upstream.endpoints.length)
+    ? upstream.endpoints
+    : [{ app: 'yuedu', sub: 'shuyuan', kind: upstream.kind || 'bookSource' }]
+
+  const rawItems = []
+  const seenUrl = new Set()
+  const allIds = []
+  const stats = []
+  let usedBase = base
+
+  for (const ep of endpoints) {
+    const app = String(ep.app || 'yuedu')
+    const sub = String(ep.sub || 'shuyuan')
+    const epKind = ep.kind || upstream.kind || 'bookSource'
+    const seenIds = new Set()
+    const ids = []
+    let declared = Infinity
+    for (let page = 1; page <= maxPages; page++) {
+      let html = '', curBase = ''
+      for (const b of bases) {
+        try {
+          const listUrl = b + '/' + app + '/' + sub + '/index.html?page=' + page
+          const t = await fetchText(listUrl, headers, timeoutMs)
+          if (extractYckIds(t).length) { html = t; curBase = b; break }
+        } catch (e) { /* 主域失败切备域 */ }
+      }
+      if (!html) {
+        if (page === 1) pushLog({ module: '采集', level: 'warn', msg: upstream.name + ' ' + app + '/' + sub + ' 列表页取不到 id，跳过该端点' })
+        break
+      }
+      usedBase = curBase
+      const m = String(html).match(/共有\s*(\d+)\s*条/)
+      if (m) declared = Math.min(declared, Number(m[1]))
+      const pageIds = extractYckIds(html).filter(id => !seenIds.has(id))
+      if (!pageIds.length) break
+      pageIds.forEach(id => seenIds.add(id))
+      ids.push(...pageIds)
+      if (ids.length >= declared) break
+      if (page < maxPages) await sleepFn(pageInterval)
+    }
+    allIds.push(...ids)
+    stats.push(app + '/' + sub + ':' + ids.length + 'id')
+    for (let i = 0; i < ids.length; i += batchSize) {
+      const batchUrl = buildYckBatchUrl(usedBase, app, sub, ids.slice(i, i + batchSize))
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const txt = await fetchText(batchUrl, headers, timeoutMs)
+          const arr = safeJsonArray(txt)
+          if (arr) {
+            for (const x of arr) {
+              const u = String((x && (x.bookSourceUrl || x.url)) || '')
+              if (!u || isBareIpUrl(u) || seenUrl.has(u)) continue
+              seenUrl.add(u)
+              rawItems.push(Object.assign({}, x, { _kind: epKind }))
+            }
+            break
+          }
+        } catch (e) { /* 失败重试一次 */ }
+        if (attempt === 0) await sleepFn(batchInterval)
+      }
+      if (i + batchSize < ids.length) await sleepFn(batchInterval)
+    }
+  }
+
+  const hash = sha256(allIds.join('-') + '|' + rawItems.length)
+  const prev = (state.cursors && state.cursors[upstream.id]) || {}
+  state.cursors = state.cursors || {}
+  state.lastRun = state.lastRun || {}
+  state.lastRun[upstream.id] = Date.now()
+  if (prev.sha256 === hash && !opts.dryRun) {
+    pushLog({ module: '采集', level: 'info', msg: upstream.name + ' yck 无新增 id，跳过' })
+    return { ok: true, added: 0, updated: 0, failed: 0, items: [], sha256: hash, unchanged: true }
+  }
+
+  const items = []
+  for (const x of rawItems) {
+    const n = x._kind === 'rssSource'
+      ? parser.normalizeRssSource(x, upstream.id)
+      : parser.normalizeBookSource(x, upstream.id)
+    if (n) items.push(Object.assign({ _kind: x._kind || 'bookSource' }, n))
+  }
+  state.cursors[upstream.id] = Object.assign({}, prev, {
+    sha256: hash, fetchedAt: Date.now(), total: rawItems.length, kept: items.length,
+    yckStats: stats.join(' | ')
+  })
+  pushLog({ module: '采集', level: 'info', msg: upstream.name + ' yck 采到 ' + rawItems.length + ' 条(' + stats.join(',') + ')，归一保留 ' + items.length + ' 条' })
+  return { ok: true, added: items.length, failed: 0, items, sha256: hash }
+}
+
+/**
+ * yiove API 两段式采集：metaUrl 取 total/pages → import 模板分批取标准 Legado 数组。
+ * 单次区间 20~40 条（更大 422/超时），串行控频。deps 用于离线测试注入。
+ */
+async function fetchYioveSite(upstream, cfg, state, opts, deps) {
+  cfg = cfg || {}
+  opts = opts || {}
+  const tpl = String(upstream.url || '').trim()
+  const metaTpl = String(upstream.metaUrl || '').trim()
+  if (!tpl || tpl.indexOf('{start}') < 0 || tpl.indexOf('{end}') < 0) {
+    return { ok: false, error: 'yioveApi 上游 URL 需含 {start}-{end} 模板', items: [] }
+  }
+  const fetchText = (deps && deps.fetchText) || defaultFetchText
+  const sleepFn = (deps && deps.sleep) || net.sleep
+  const timeoutMs = Number(cfg.timeoutMs) || 30000
+  const batchSize = Math.max(1, Number(upstream.batchSize) || 40)
+  const maxItems = Math.max(0, Number(upstream.maxItems) || 0) // 0=不限（全量）
+  const batchInterval = Number(upstream.batchIntervalMs) || 800
+  const headers = Object.assign({ 'User-Agent': net.UA, Accept: 'application/json' }, upstream.headers || {})
+
+  // 1) 元数据：total / pages
+  let total = 0
+  if (metaTpl) {
+    const metaUrl = metaTpl.replace(/\{page\}/g, '1')
+    try {
+      const metaText = await fetchText(metaUrl, headers, timeoutMs)
+      const j = safeJsonArray(metaText) || (() => { try { return JSON.parse(metaText) } catch (e) { return null } })()
+      if (j && typeof j === 'object') total = Number(j.total) || 0
+    } catch (e) { return { ok: false, error: 'yiove meta 请求失败: ' + String(e.message).slice(0, 80), items: [] } }
+  }
+  if (!total) return { ok: false, error: 'yiove meta 未取到 total（无法分页）', items: [] }
+
+  const limit = maxItems > 0 ? Math.min(total, maxItems) : total
+  const rawItems = []
+  const seenUrl = new Set()
+  for (let start = 1; start <= limit; start += batchSize) {
+    const end = Math.min(start + batchSize - 1, limit)
+    const url = tpl.replace(/\{start\}/g, String(start)).replace(/\{end\}/g, String(end))
+    let arr = null
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const txt = await fetchText(url, headers, timeoutMs)
+        arr = safeJsonArray(txt)
+        if (arr) break
+      } catch (e) { /* 重试一次 */ }
+      if (attempt === 0) await sleepFn(batchInterval)
+    }
+    if (!arr) {
+      pushLog({ module: '采集', level: 'warn', msg: upstream.name + ' yiove ' + start + '-' + end + ' 取不到数组，跳过该批' })
+    } else {
+      for (const x of arr) {
+        const u = String((x && (x.bookSourceUrl || x.url)) || '')
+        if (!u || isBareIpUrl(u) || seenUrl.has(u)) continue
+        seenUrl.add(u)
+        rawItems.push(Object.assign({}, x, { _kind: upstream.kind || 'bookSource' }))
+      }
+    }
+    if (end < limit) await sleepFn(batchInterval)
+  }
+
+  const hash = sha256(upstream.id + '|' + limit + '|' + rawItems.length)
+  const prev = (state.cursors && state.cursors[upstream.id]) || {}
+  state.cursors = state.cursors || {}
+  state.lastRun = state.lastRun || {}
+  state.lastRun[upstream.id] = Date.now()
+  if (prev.sha256 === hash && !opts.dryRun) {
+    pushLog({ module: '采集', level: 'info', msg: upstream.name + ' yiove 区间无变化，跳过' })
+    return { ok: true, added: 0, updated: 0, failed: 0, items: [], sha256: hash, unchanged: true }
+  }
+
+  const items = []
+  for (const x of rawItems) {
+    const n = x._kind === 'rssSource'
+      ? parser.normalizeRssSource(x, upstream.id)
+      : parser.normalizeBookSource(x, upstream.id)
+    if (n) items.push(Object.assign({ _kind: x._kind || 'bookSource' }, n))
+  }
+  state.cursors[upstream.id] = Object.assign({}, prev, {
+    sha256: hash, fetchedAt: Date.now(), total: rawItems.length, kept: items.length, yioveTotal: total
+  })
+  pushLog({ module: '采集', level: 'info', msg: upstream.name + ' yiove 取 ' + rawItems.length + ' 条(共' + total + ')，归一保留 ' + items.length + ' 条' })
+  return { ok: true, added: items.length, failed: 0, items, sha256: hash }
+}
+
 /**
  * 采集单个上游
  * @returns {Promise<{ok, added, updated, failed, items, error, sha256}>}
  */
 async function collectOne(upstream, cfg, state, opts) {
   const dryRun = !!(opts && opts.dryRun)
+  if (String(upstream.type || '').toLowerCase() === 'yck') {
+    return fetchYckSite(upstream, cfg, state, opts)
+  }
+  if (String(upstream.type || '').toLowerCase() === 'yioveapi') {
+    return fetchYioveSite(upstream, cfg, state, opts)
+  }
   const url = String(upstream.url || '').trim()
   const isGitee = String(upstream.type || '').toLowerCase() === 'gitee'
   if (!url && !isGitee) return { ok: false, error: '上游 URL 为空', items: [] }
@@ -254,4 +495,4 @@ async function collectAll(cfg, upstreams, state, opts) {
   return { results, items: allItems }
 }
 
-module.exports = { collectOne, collectAll, sha256, fetchGiteeContent, decodeGiteeContent, giteeApiUrl, applyMirror, assertSafeRequestUrl }
+module.exports = { collectOne, collectAll, sha256, fetchGiteeContent, decodeGiteeContent, giteeApiUrl, applyMirror, assertSafeRequestUrl, extractYckIds, buildYckBatchUrl, isBareIpUrl, fetchYckSite, fetchYioveSite }

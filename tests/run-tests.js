@@ -750,6 +750,79 @@ t('collector.applyMirror：前缀/模板/替换三种通道', () => {
   assert.equal(collector.applyMirror(u, [{ type: 'replace', value: 'https://raw.githubusercontent.com=>https://ghproxy.net/https://raw.githubusercontent.com' }]).startsWith('https://ghproxy.net/'), true)
   assert.equal(collector.applyMirror(u, []), u)
 })
+t('yck.extractYckIds：提 id 去重保序（两种属性顺序）', () => {
+  const html = '<input name="ids[]" value="7814"><input name="ids[]" value="8472"><input value="7814" name="ids[]"><input value="8412" name="ids[]">共有 6073 条数据'
+  assert.deepEqual(collector.extractYckIds(html), ['7814', '8472', '8412'])
+})
+t('yck.buildYckBatchUrl：id 用 - 拼接，去尾斜杠', () => {
+  assert.equal(collector.buildYckBatchUrl('https://yck2027.vip/', 'yuedu', 'shuyuan', ['1', '2', '3']), 'https://yck2027.vip/yuedu/shuyuan/jsons?id=1-2-3')
+})
+t('yck.isBareIpUrl：裸 IPv4(:port) 命中，域名/带路径不误判', () => {
+  assert.equal(collector.isBareIpUrl('http://101.35.133.34:5000'), true)
+  assert.equal(collector.isBareIpUrl('https://a.com/x'), false)
+  assert.equal(collector.isBareIpUrl('http://sub.example.com:8080'), false)
+})
+ta('yck.fetchYckSite：翻页取 id → 批量取 → 归一 → 过滤裸IP与重复 → 主备域 failover', async () => {
+  const calls = []
+  const fetchText = async (url) => {
+    calls.push(url)
+    if (url.includes('/index.html?page=1') && url.includes('yck2027.vip')) throw new Error('主域挂了')
+    if (url.includes('/index.html?page=1') && url.includes('yck2026.fun'))
+      return '<input name="ids[]" value="1"><input name="ids[]" value="2"><input name="ids[]" value="3">共有 3 条数据'
+    if (url.includes('jsons?id=1-2-3'))
+      return JSON.stringify([
+        { bookSourceUrl: 'https://a.com', bookSourceName: 'A', searchUrl: 'https://a.com/s?q={{key}}' },
+        { bookSourceUrl: 'http://101.35.133.34:5000', bookSourceName: '裸IP', searchUrl: 'http://101.35.133.34:5000/s?q={{key}}' },
+        { bookSourceUrl: 'https://a.com', bookSourceName: '重复', searchUrl: 'https://a.com/x?q={{key}}' }
+      ])
+    throw new Error('意外 URL: ' + url)
+  }
+  const up = { id: 'yck-test', name: 'yck测试', type: 'yck', url: 'https://yck2027.vip', backupUrl: 'https://yck2026.fun', kind: 'bookSource', batchSize: 25, endpoints: [{ app: 'yuedu', sub: 'shuyuan', kind: 'bookSource' }] }
+  const state = { cursors: {}, lastRun: {} }
+  const r = await collector.fetchYckSite(up, {}, state, {}, { fetchText, sleep: async () => {} })
+  assert.equal(r.ok, true)
+  assert.equal(r.items.length, 1, '裸IP过滤+重复合并后只剩 a.com 一条')
+  assert.equal(r.items[0].bookSourceUrl, 'https://a.com')
+  assert.ok(calls.some(c => c.includes('yck2026.fun')), '主域失败应切备域')
+  assert.ok(calls.some(c => c.includes('jsons?id=1-2-3')), '应批量取详情')
+  // 二次采集：同样的 id 应判无变化
+  const r2 = await collector.fetchYckSite(up, {}, state, {}, { fetchText, sleep: async () => {} })
+  assert.equal(r2.unchanged, true, 'sha256 未变应跳过')
+})
+ta('yiove.fetchYioveSite：meta取total → import分批取 → 归一 → 过滤裸IP/重复 → maxItems限流', async () => {
+  const calls = []
+  const fetchText = async (url) => {
+    calls.push(url)
+    if (url.includes('/shuyuan/book-sources')) return JSON.stringify({ total: 5, page: 1, pages: 1 })
+    if (url.includes('/import/book-sources/1-2')) return JSON.stringify([
+      { bookSourceUrl: 'https://y1.com', bookSourceName: 'Y1', searchUrl: 'https://y1.com/s?q={{key}}' },
+      { bookSourceUrl: 'http://101.35.133.34:5000', bookSourceName: '裸IP', searchUrl: 'http://101.35.133.34:5000/s?q={{key}}' }
+    ])
+    if (url.includes('/import/book-sources/3-4')) return JSON.stringify([
+      { bookSourceUrl: 'https://y1.com', bookSourceName: '重复', searchUrl: 'https://y1.com/x?q={{key}}' },
+      { bookSourceUrl: 'https://y2.com', bookSourceName: 'Y2', searchUrl: 'https://y2.com/s?q={{key}}' }
+    ])
+    throw new Error('意外 URL: ' + url)
+  }
+  const up = { id: 'yiove-test', name: 'yiove测试', type: 'yioveApi', url: 'https://api.x/import/book-sources/{start}-{end}', metaUrl: 'https://api.x/shuyuan/book-sources?page={page}&page_size=20', kind: 'bookSource', batchSize: 2 }
+  const state = { cursors: {}, lastRun: {} }
+  const r = await collector.fetchYioveSite(up, {}, state, {}, { fetchText, sleep: async () => {} })
+  assert.equal(r.ok, true)
+  assert.equal(r.items.length, 2, '裸IP过滤+重复合并后 y1/y2 各一条')
+  assert.ok(calls.some(c => c.includes('1-2')) && calls.some(c => c.includes('3-4')), '应按 batchSize 分批')
+  assert.equal(state.cursors['yiove-test'].yioveTotal, 5)
+  // maxItems=2：只取第一批
+  const up2 = Object.assign({}, up, { id: 'yiove-test2', maxItems: 2 })
+  const calls2 = []
+  const fetch2 = async (url) => {
+    calls2.push(url)
+    if (url.includes('/shuyuan/book-sources')) return JSON.stringify({ total: 5 })
+    if (url.includes('/import/book-sources/1-2')) return JSON.stringify([{ bookSourceUrl: 'https://y1.com', bookSourceName: 'Y1', searchUrl: 'https://y1.com/s?q={{key}}' }])
+    throw new Error('意外 URL: ' + url)
+  }
+  await collector.fetchYioveSite(up2, {}, { cursors: {}, lastRun: {} }, {}, { fetchText: fetch2, sleep: async () => {} })
+  assert.ok(!calls2.some(c => c.includes('3-4')), 'maxItems=2 不应取第二批')
+})
 ta('collector SSRF：默认关闭零影响；开启后拦私网/放行公网/白名单/mirror绕过', async () => {
   const origResolve = net.resolveHostIps, origPrivate = net.isPrivateIp
   // mock：按 host 返回 IP
