@@ -1520,6 +1520,37 @@ t('facets：siteKey 可用于站点筛选', () => {
   assert.equal(facets.siteKey(m), 'uaa.com', 'm 子域归一后等于主域，筛选/分组一致')
 })
 
+// net per-domain 限速并发串行化（修 read→await→write 竞态）
+ta('net：同 host 多并发 acquire 串行化，实际间隔 >= interval', async () => {
+  const host = 'ratelimit-same.test.invalid'
+  const interval = 60
+  net.setRateLimit(host, interval)
+  const times = []
+  const tasks = []
+  for (let i = 0; i < 4; i++) {
+    tasks.push(net.rateLimitAcquire(host).then(() => { times.push(Date.now()) }))
+  }
+  await Promise.all(tasks)
+  assert.equal(times.length, 4, '4 个 acquire 都应完成')
+  for (let i = 1; i < times.length; i++) {
+    assert.ok(times[i] - times[i - 1] >= interval - 10, `相邻请求间隔应 >= ${interval}ms，实际 ${times[i] - times[i - 1]}ms`)
+  }
+})
+ta('net：不同 host 的 acquire 互不阻塞', async () => {
+  const h1 = 'ratelimit-a.test.invalid', h2 = 'ratelimit-b.test.invalid'
+  net.setRateLimit(h1, 600)
+  net.setRateLimit(h2, 50)
+  // h1 刚领过、需等 600ms；h2 从未领过、无需等待。
+  // 先启动 h1（进入长等待），再立刻启动 h2——h2 应几乎立即返回，不被 h1 拖住。
+  await net.rateLimitAcquire(h1) // 种下 h1 的 lastRequest
+  const p1 = net.rateLimitAcquire(h1) // 这个会等 ~600ms
+  const t0 = Date.now()
+  await net.rateLimitAcquire(h2) // 不同 host：应立刻返回
+  const elapsed = Date.now() - t0
+  assert.ok(elapsed < 300, `不同 host 不应互相等待，实际 ${elapsed}ms`)
+  await p1 // 收尾，避免悬空 promise
+})
+
 // 统一执行异步断言
 ;(async () => {
   for (const { name, fn } of asyncTests) {

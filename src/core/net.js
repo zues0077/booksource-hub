@@ -14,6 +14,7 @@ function getProxy() { return HTTP_PROXY_URL }
 // 每个 host 的最小请求间隔（ms），由书源 concurrentRate 换算；默认不限速
 const rateLimits = new Map()      // host -> minIntervalMs
 const lastRequest = new Map()     // host -> timestamp
+const rateChains = new Map()      // host -> 该 host 的 acquire 链尾 Promise（把 read→sleep→write 串行化）
 const dnsCache = new Map()        // hostname -> { at, nx, ips }
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)) }
@@ -34,16 +35,29 @@ function setRateLimit(host, minIntervalMs) {
   rateLimits.set(h, Math.max(interval, rateLimits.get(h) || 0))
 }
 
-/** 请求前排队：确保距上次请求 >= 最小间隔 */
-async function rateLimitAcquire(host) {
-  const h = normalizeHost(host)
-  if (!h) return
-  const interval = rateLimits.get(h) || 0
-  if (!interval) return
+/** 单次 acquire 的实际间隔逻辑（原样保留，仅在串行链内被调用，保证 read→sleep→write 原子） */
+async function rateLimitAcquireOnce(h, interval) {
   const last = lastRequest.get(h) || 0
   const wait = interval - (Date.now() - last)
   if (wait > 0) await sleep(wait)
   lastRequest.set(h, Date.now())
+}
+
+/** 请求前排队：确保距上次请求 >= 最小间隔。
+ *  同一 host 的 acquire 串成一条 Promise 链：前一个释放后一个才读 lastRequest，
+ *  避免并发 workers 下 read→await→write 非原子导致限速失效；不同 host 互不阻塞。 */
+function rateLimitAcquire(host) {
+  const h = normalizeHost(host)
+  if (!h) return Promise.resolve()
+  const interval = rateLimits.get(h) || 0
+  if (!interval) return Promise.resolve()
+  // 把本次 acquire 接到该 host 链尾；无论成功失败都要让链继续（catch 掉，绝不让链断掉）
+  const prev = rateChains.get(h) || Promise.resolve()
+  const next = prev.then(() => rateLimitAcquireOnce(h, interval), () => rateLimitAcquireOnce(h, interval))
+  rateChains.set(h, next)
+  // 链尾清理：本条已是最后一条时移除 Map 条目，避免无限增长（用引用比较防止误删后来者）
+  next.then(() => { if (rateChains.get(h) === next) rateChains.delete(h) }, () => { if (rateChains.get(h) === next) rateChains.delete(h) })
+  return next
 }
 
 /**
