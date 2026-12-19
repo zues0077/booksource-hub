@@ -135,12 +135,23 @@ function markRssClaimed(items, now, cooldownMs) {
   return checkPlan.markClaimed(items, now, cooldownMs, 'rssHealth')
 }
 
+// 自动批次独立标记：runAutoCheckBatch 先领取（写 nextCheckAt 冷却 24h）再调 runBatched；
+// 若这期间有别的测活在跑（inflight），runBatched 会直接 skipped，但领取已经落库 → 这批源白锁 24h。
+// 所以在领取前先挡住：任一测活在跑，整轮直接返回 skipped，不入池、不领取。
+let autoInflight = false
+
 /**
  * 方案B 完整一轮：选到期订阅 → 锁内领取 → 分批测活合并。
  * 返回 { picked: 选中的 sourceUrl 数, checked, summary, batches } 或 { picked: 0 }（无到期）。
  * @param {object} o { loadPool, savePool, withLock, checkOne, cfg, rssAuto, now }
  */
 async function runAutoCheckBatch(o) {
+  if (inflight || autoInflight) return { picked: 0, checked: 0, summary: {}, batches: 0, skipped: 'inflight' }
+  autoInflight = true
+  try { return await runAutoCheckBatchInner(o) } finally { autoInflight = false }
+}
+
+async function runAutoCheckBatchInner(o) {
   const rc = o.rssAuto || {}
   const now = Number(o.now) || Date.now()
   const pool = o.loadPool() || []

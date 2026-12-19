@@ -2563,6 +2563,31 @@ ta('RSS修复：checkRssOne 顶层兜底——内部异常转 invalid 不冒泡'
     assert.equal(r2.picked, 0, '冷却中不应重复选')
   })
 
+  ta('订阅选源B：自动批次在别的测活进行中必须整轮跳过（不领取、不改 nextCheckAt）', async () => {
+    const now = Date.now()
+    let pool = [{ sourceUrl: 'https://p.com/3', _meta: { rssHealth: { status: 'pending', checkedAt: 0 } } }]
+    // 模拟有别的测活在跑：占住 inflight（用 runBatched 挂起一个 checkOne 实现）
+    let release
+    const gate = new Promise(res => { release = res })
+    const other = rssCheckBatch.runBatched({
+      loadPool: () => pool, savePool: arr => { pool = arr }, withLock: fn => fn(),
+      checkOne: async () => { await gate; return { status: 'ok', ruleHash: 'h', checkedAt: Date.now() } },
+      cfg: {}, urls: ['https://p.com/3']
+    })
+    assert.equal(rssCheckBatch.isRunning(), true, '应处于 inflight')
+    let called = 0
+    const r = await rssCheckBatch.runAutoCheckBatch({
+      loadPool: () => pool, savePool: arr => { pool = arr }, withLock: fn => fn(),
+      checkOne: async () => { called++; return { status: 'ok', ruleHash: 'h', checkedAt: Date.now() } },
+      cfg: {}, rssAuto: { batchSize: 100, claimCooldownHours: 24 }, now
+    })
+    assert.equal(r.skipped, 'inflight', '应整轮跳过')
+    assert.equal(called, 0, '不应发起任何测活')
+    assert.equal(pool[0]._meta.rssHealth.nextCheckAt, undefined, '不应写入 nextCheckAt（否则白锁 24h 冷却）')
+    release()
+    await other
+  })
+
   ta('RSS测活：DNS解析失败与私网拒绝必须分开（原合并成 blocked/私网文案）', async () => {
     const orig = { resolve: net.resolveHostIps, rl: net.rateLimitAcquire, fetch: net.fetchWithTimeout }
     net.rateLimitAcquire = async () => {}

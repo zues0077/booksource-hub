@@ -1285,7 +1285,8 @@ function buildSchedulerTasks() {
           cfg: cfg.check,
           rssAuto: rc
         })
-        log.pushLog({ module: '订阅测活', level: 'info', msg: r.picked ? `本批 ${r.picked} 条：${JSON.stringify(r.summary || {})}` : '本批无到期订阅源，跳过' })
+        if (r.skipped === 'inflight') log.pushLog({ module: '订阅测活', level: 'info', msg: '已有测活在跑，本轮跳过（未领取、不改 nextCheckAt）' })
+        else log.pushLog({ module: '订阅测活', level: 'info', msg: r.picked ? `本批 ${r.picked} 条：${JSON.stringify(r.summary || {})}` : '本批无到期订阅源，跳过' })
         return
       }
       await rssCheckBatch.runBatched({
