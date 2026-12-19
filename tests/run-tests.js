@@ -2563,6 +2563,28 @@ ta('RSS修复：checkRssOne 顶层兜底——内部异常转 invalid 不冒泡'
     assert.equal(r2.picked, 0, '冷却中不应重复选')
   })
 
+  ta('RSS测活：DNS解析失败与私网拒绝必须分开（原合并成 blocked/私网文案）', async () => {
+    const orig = { resolve: net.resolveHostIps, rl: net.rateLimitAcquire, fetch: net.fetchWithTimeout }
+    net.rateLimitAcquire = async () => {}
+    net.fetchWithTimeout = async () => ({ status: 200, ok: true })
+    const src = { sourceUrl: 'https://dnsdead.example.com/rss', sourceName: 'x', sortUrl: 'https://dnsdead.example.com/rss' }
+    try {
+      net.resolveHostIps = async () => ({ ok: false, ips: [], reason: 'dns_no_such_host' })
+      const r1 = await rssChecker.checkRssOne(src, { timeoutMs: 500 })
+      assert.equal(r1.status, 'blocked')
+      assert.ok(/DNS 解析失败/.test(r1.detail), '应说明 DNS 解析失败，实际: ' + r1.detail)
+      assert.ok(!/私网/.test(r1.detail), '不应误报成私网拒绝')
+      assert.equal(r1.evidence && r1.evidence.failureReason, 'dns_no_such_host')
+      net.resolveHostIps = async () => ({ ok: true, ips: ['127.0.0.1'] })
+      const r2 = await rssChecker.checkRssOne(src, { timeoutMs: 500 })
+      assert.equal(r2.status, 'blocked')
+      assert.ok(/私网\/回环/.test(r2.detail), '真私网仍应报私网，实际: ' + r2.detail)
+      assert.equal(r2.evidence && r2.evidence.failureReason, 'private_ip')
+    } finally {
+      net.resolveHostIps = orig.resolve; net.rateLimitAcquire = orig.rl; net.fetchWithTimeout = orig.fetch
+    }
+  })
+
 // 统一执行异步断言
 ;(async () => {
   for (const { name, fn } of asyncTests) {

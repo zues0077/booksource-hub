@@ -62,8 +62,16 @@ async function checkRssOneInner(rssSource, cfg) {
   let host
   try { host = new URL(listUrl).hostname } catch (e) { return Object.assign(base, { status: 'invalid', detail: '列表 URL 非法' }) }
   const resolved = await net.resolveHostIps(host)
-  if (!resolved.ok || resolved.ips.some(net.isPrivateIp)) {
-    return Object.assign(base, { status: 'blocked', detail: '列表目标私网/回环，拒绝' })
+  // 区分「DNS 解析失败」与「真解析到私网」：原来合并成 blocked/私网文案，会把域名解析不了的正常失效源误报成私网拒绝
+  if (!resolved.ok) {
+    return Object.assign(base, {
+      status: 'blocked',
+      detail: 'DNS 解析失败（当前网络无法解析域名）',
+      evidence: { host, resolved, failureReason: resolved.reason || 'dns_error' }
+    })
+  }
+  if (resolved.ips.some(net.isPrivateIp)) {
+    return Object.assign(base, { status: 'blocked', detail: '列表目标私网/回环，拒绝', evidence: { host, resolved, failureReason: 'private_ip' } })
   }
   await net.rateLimitAcquire(host)
 
