@@ -229,10 +229,11 @@
       const st = (mt.health || (s._meta && s._meta.health) || {}).status || 'pending'
       const lat = ((s._meta && s._meta.health) || {}).latencyMs || 0
       const manual = mt.manual ? '<span class="badge" style="background:#6a5">已改</span>' : ''
+      const leBadge = (mt.legadoError || (s._meta && s._meta.manual && s._meta.manual.legadoError)) ? '<span class="badge fail" title="手机 legado 端回传报错，已从主订阅剔除">legado报错</span>' : ''
       const appFam = facets.appFamily || ''
       const appBadge = appFam && appFam !== 'legado' ? `<span class="badge brand">${esc(FC_APP[appFam] || appFam)}</span> ` : ''
       return `<tr><td><div class="name">${esc(s.bookSourceName || '')}</div><div class="url">${esc(s.bookSourceUrl || '')}</div></td>
-        <td>${appBadge}<span class="badge ${MEDIA_BADGE[media] || 'gray'}">${esc(FC_KIND[media] || MEDIA[media] || media)}</span> ${catBadges}${genreBadges}${manual}</td>
+        <td>${appBadge}<span class="badge ${MEDIA_BADGE[media] || 'gray'}">${esc(FC_KIND[media] || MEDIA[media] || media)}</span> ${catBadges}${genreBadges}${manual}${leBadge}</td>
         <td>${tags || '<span class="sub">-</span>'}</td>
         <td>${statusBadge(st)}</td><td class="sub">${lat ? lat + 'ms' : '-'}</td><td class="sub">${esc((s._meta && s._meta.source) || '')}</td>
         <td><button class="ghost" data-src-cat="${esc(s.bookSourceUrl || '')}">改分类</button> ${govButtons('sources', s.bookSourceUrl || '', !!(s.enabled === false || (s._meta && s._meta.manual && s._meta.manual.disabled)))}</td></tr>`
@@ -967,6 +968,41 @@
   }
   // 一进页面就用固定路径渲染（未发布时也能复制链接；发布后 urls 刷新）
   renderPublishGroups({})
+
+  // ===== legado 报错回传：贴清单 → 标注+重测 → 待删清单 =====
+  async function loadLegadoErrors() {
+    const box = $('legadoErrorList'); if (!box) return
+    const r = await api.legadoErrors()
+    if (!r.ok) { box.textContent = '待删清单加载失败：' + (r.error || ''); return }
+    if (!r.total) { box.innerHTML = '<span class="sub">当前没有被 legado 报错标注的源。</span>'; return }
+    box.innerHTML = `<div class="sub" style="margin-bottom:4px">已标注并已从主订阅剔除（手机端订阅更新不会删本地已有条目，请按本清单手动删除）：共 ${r.total} 条</div>` +
+      `<div class="sub" style="max-height:180px;overflow:auto">` +
+      r.items.map(it => `<div>${esc(it.name || '(未命名)')} <span class="sub">${esc(it.url)}</span> <span class="badge gray">${esc(it.health || '')}</span>${it.legadoError && it.legadoError.reason ? ' <span class="sub">' + esc(it.legadoError.reason) + '</span>' : ''}</div>`).join('') +
+      `</div><div style="margin-top:6px"><button class="ghost" id="legadoClearAll">清空全部标注并恢复发布</button></div>`
+    const btn = $('legadoClearAll')
+    if (btn) btn.onclick = async () => {
+      if (!confirm('清除全部 legado 报错标注并重新发布？')) return
+      const cr = await api.legadoClear({ all: true })
+      if (!cr.ok) { toast('清除失败：' + cr.error); return }
+      toast('已清 ' + cr.cleared + ' 条并重新发布'); loadLegadoErrors()
+    }
+  }
+  if ($('legadoReportBtn')) $('legadoReportBtn').onclick = async e => {
+    const ta = $('legadoReportText'), out = $('legadoReportResult')
+    const text = ta.value.trim()
+    if (!text) { toast('先贴入失效清单或 JSON'); return }
+    e.target.disabled = true; out.textContent = '提交中…'
+    const r = await api.legadoReport({ text })
+    e.target.disabled = false
+    if (!r.ok) { out.textContent = '提交失败：' + (r.error || ''); return }
+    out.textContent = `解析 ${r.parsed} 条 / 命中池内 ${r.matched} 条（已标注 ${r.marked} 条）` +
+      (r.unmatched && r.unmatched.length ? ` / 未命中 ${r.unmatched.length} 条` : '') +
+      (r.recheckQueued ? ' / 已排队强制复测并重发布' : '')
+    toast(r.matched ? '已标注 ' + r.matched + ' 条并排队重测' : '未命中任何池内源')
+    loadLegadoErrors()
+  }
+  if ($('legadoRefreshBtn')) $('legadoRefreshBtn').onclick = loadLegadoErrors
+  loadLegadoErrors()
 
   // ===== 二维码弹层：本地生成，零依赖、离线可用 =====
   function drawQrCanvas(canvas, url, ecc) {

@@ -24,6 +24,8 @@ const parser = require('../core/parser')
 const category = require('../core/category')
 const classifier = require('../core/classifier')
 const governance = require('../core/governance')
+const legadoReport = require('../core/legadoReport')
+const legadoLink = require('../core/legadoLink')
 const poolAdmin = require('../core/pool-admin')
 const blacklist = require('../core/blacklist')
 const discovery = require('../core/discovery')
@@ -182,6 +184,55 @@ async function approveCandidate(c) {
   }
   store.savePool('sources', pool)
   return { ok: true, added, updated, blocked, healthNote, total: pool.length }
+}
+
+// ---------- legado 回传后的强制复测（异步队列，串行避免并发抢占） ----------
+const legadoRecheckQueue = []
+let legadoRecheckRunning = false
+function normalizeUrls(body) {
+  const list = (body && (body.urls || body.items)) || []
+  const out = new Set()
+  if (Array.isArray(list)) {
+    for (const x of list) {
+      if (typeof x === 'string') out.add(legadoLink.urlKey(x))
+      else if (x && (x.url || x.bookSourceUrl)) out.add(legadoLink.urlKey(x.url || x.bookSourceUrl))
+    }
+  }
+  return out
+}
+/** 把 urls 排进强制复测队列：跑 checkAll(force) → 保存池 → 重新发布 */
+function queueLegadoRecheck(urls) {
+  const set = new Set(urls.map(legadoLink.urlKey))
+  legadoRecheckQueue.push(set)
+  if (legadoRecheckRunning) return
+  legadoRecheckRunning = true
+  ;(async () => {
+    while (legadoRecheckQueue.length) {
+      const want = legadoRecheckQueue.shift()
+      try {
+        const kw = fs.existsSync(KW_PATH) ? JSON.parse(fs.readFileSync(KW_PATH, 'utf-8')) : {}
+        const checkCfg = Object.assign({}, cfg.check, { force: true })
+        await withLock('write:all', async () => {
+          const pool = store.loadPool('sources')
+          const targets = pool.filter(s => want.has(legadoLink.urlKey(s.bookSourceUrl)))
+          if (!targets.length) return
+          const summary = {}
+          await checker.checkAll(targets, checkCfg, kw, (source, result) => {
+            summary[result.status] = (summary[result.status] || 0) + 1
+            // 复测结果写回 legadoError.recheckAt 便于页面看
+            const le = governance.governance(source).legadoError
+            if (le) governance.applyGovernance(source, { legadoError: Object.assign({}, le, { status: result.status, recheckAt: Date.now() }) })
+          })
+          store.savePool('sources', pool)
+          try { publisher.publishAll(); tagSubCache.clear(); filterSubCache.clear() } catch (e) {}
+          pushLog({ module: 'legado回传', level: 'info', msg: `复测 ${targets.length} 条：${JSON.stringify(summary)}` })
+        })
+      } catch (e) {
+        pushLog({ module: 'legado回传', level: 'error', msg: '复测失败：' + String(e && e.message || e).slice(0, 120) })
+      }
+    }
+    legadoRecheckRunning = false
+  })()
 }
 
 // ---------- 路由 ----------
@@ -1154,6 +1205,62 @@ const routes = {
     cfg = loadConfig()
     applyScheduler()
     return { ok: true, msg: '配置已重载', port: cfg.server.port }
+  },
+
+  // ---- legado 报错回传：贴清单 → 标注 → 立即重测 → 剔除发布（闭环）----
+  // 输入支持：{ urls:[...] } / { text:"任意文本(含 getBookSources JSON 或 URL 清单)" } / { items:[{url,reason}] } / 纯字符串
+  'POST /api/legado/report': async (req) => {
+    const body = await readBody(req)
+    const input = (body && (body.urls || body.text || body.items)) ? body : (typeof body === 'string' ? body : '')
+    const applied = await withLock('write:all', async () => {
+      const pool = store.loadPool('sources')
+      const r = legadoLink.applyReport(pool, input)
+      store.savePool('sources', pool)
+      // 立即重发布：标注命中的源立刻从主 sources.json 剔除（无需等复测，也不必等 24h 定时）
+      if (r.matched > 0) {
+        try { publisher.publishAll(); tagSubCache.clear(); filterSubCache.clear() } catch (e) {}
+      }
+      return r
+    })
+    // 命中的源立即强制复测（异步，不阻塞本次响应），之后重发布；测试可用 { noRecheck: true } 跳过
+    const recheck = !(body && body.noRecheck) && applied.matched > 0
+    if (recheck) queueLegadoRecheck(applied.matchedRows.map(r => r.url))
+    return {
+      ok: true,
+      parsed: applied.parsed,
+      matched: applied.matched,
+      marked: applied.marked,
+      unmatched: applied.unmatched.slice(0, 50),
+      rows: applied.matchedRows.map(r => ({ url: r.url, name: r.name, index: r.indexes, prevStatus: r.prevStatus, reason: r.reason })),
+      recheckQueued: recheck
+    }
+  },
+
+  // 查看当前被 legado 报错标注的源（已从 sources.json 剔除），供页面/手机端待删清单
+  'GET /api/legado/errors': async () => {
+    const pool = store.loadPool('sources')
+    const items = legadoLink.listMarked(pool)
+    return { ok: true, total: items.length, items }
+  },
+
+  // 清除标注（恢复发布）：body { urls:[...] } 或 { all:true }
+  'POST /api/legado/clear': async (req) => {
+    const body = await readBody(req)
+    return withLock('write:all', async () => {
+      const pool = store.loadPool('sources')
+      let n = 0
+      for (const s of pool) {
+        const le = governance.governance(s).legadoError
+        if (!le) continue
+        if (body && body.all === true || (normalizeUrls(body) ).has(legadoLink.urlKey(s.bookSourceUrl))) {
+          governance.clearGovernance(s, 'legadoError')
+          n++
+        }
+      }
+      store.savePool('sources', pool)
+      if (n > 0) { try { publisher.publishAll(); tagSubCache.clear(); filterSubCache.clear() } catch (e) {} }
+      return { ok: true, cleared: n }
+    })
   },
 
   // 返回合并后的当前配置（敏感项打码），供设置页回填

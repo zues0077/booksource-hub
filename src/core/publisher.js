@@ -98,6 +98,9 @@ function exportSources(pool, ledger, dirty) {
       // 纯发现型源（无搜索入口、只能浏览）单独发到 sources-discovery.json，不混入主 sources.json
       // ——与待验源隔离同理，便于用户把它们和"能搜索的源"区分开（用户明确要求单独分类）。
       if (facets.isDiscoveryOnly(s)) return false
+      // legado 端报错回传（用户贴来的失效清单）→ 从主订阅剔除，另发 sources-legado-error.json 供核对/手机端手动删。
+      // 只降级不删除、不拉黑；复测后已变 dead/invalid/blocked 的本来就会落出，人工 unmark 可恢复。
+      if (governance.governance(s).legadoError) return false
       const st = (s._meta && s._meta.health && s._meta.health.status) || 'ok'
       return st === 'ok' || st === 'weak'
     })
@@ -253,6 +256,38 @@ function exportTts(pool) {
     })
 }
 
+/**
+ * legado 端报错源导出：被用户回传 legado 端报错（_meta.manual.legadoError）的书源。
+ * 这些源已从主 sources.json 剔除（legado 官方订阅更新只增量不删本地），
+ * 单独发布便于核对并在手机上手动删除；不影响其它订阅。
+ * 同样受治理排除（停用/拉黑）约束、同样走账本 (前缀 legado-error:)。
+ */
+function exportLegadoError(pool, ledger, dirty) {
+  const ownLedger = ledger || {}
+  const ownDirty = dirty || new Set()
+  const out = pool
+    .filter(s => {
+      if (governance.isExcludedFromPublish(s)) return false
+      if (facets.isDiscoveryOnly(s)) return false
+      const le = governance.governance(s).legadoError
+      if (!le) return false
+      // 只保留"仍为可订阅态"的报错源；复测后已 dead/invalid/blocked 的自然落出（RSS/规则类不动）
+      const st = (s._meta && s._meta.health && s._meta.health.status) || 'ok'
+      return st === 'ok' || st === 'weak'
+    })
+    .map(s => {
+      const o = {}
+      for (const k of Object.keys(s)) if (k !== '_meta') o[k] = s[k]
+      o.enabled = true
+      o.legadoError = governance.governance(s).legadoError
+      const content = { url: s.bookSourceUrl, rules: s.ruleSearch, toc: s.ruleToc, content: s.ruleContent, info: s.ruleBookInfo, header: s.header, group: s.bookSourceGroup, name: s.bookSourceName, legadoError: o.legadoError }
+      o.lastUpdateTime = allocateUpdateTime('legado-error:' + s.bookSourceUrl, content, s.lastUpdateTime, ownLedger, ownDirty)
+      return o
+    })
+  if (!ledger) attachPendingLedger(out, ownLedger, ownDirty)
+  return out
+}
+
 /** 生成全部产物，返回 manifest */
 function publishAll() {
   store.ensureDirs()
@@ -265,10 +300,12 @@ function publishAll() {
   const allSources = exportSources(sourcePool, ledger, dirty)
   const allUnverified = exportUnverified(sourcePool, ledger, dirty)
   const allDiscovery = exportDiscovery(sourcePool, ledger, dirty)
+  const allLegadoError = exportLegadoError(sourcePool, ledger, dirty)
   const files = {
     'sources.json': allSources,
     'sources-unverified.json': allUnverified,
     'sources-discovery.json': allDiscovery,
+    'sources-legado-error.json': allLegadoError,
     'rss.json': exportRss(store.loadPool('subscriptions'), ledger, dirty),
     'rules.json': exportRules(store.loadPool('rules')),
     'tts.json': exportTts(store.loadPool('tts'))
@@ -353,6 +390,7 @@ function publishAll() {
     ...allSources.map(s => 'src:' + s.bookSourceUrl),
     ...allUnverified.map(s => 'unverified:' + s.bookSourceUrl),
     ...allDiscovery.map(s => 'discovery:' + s.bookSourceUrl),
+    ...allLegadoError.map(s => 'legado-error:' + s.bookSourceUrl),
     ...files['rss.json'].map(s => 'rss:' + s.sourceUrl)
   ])
   for (const k of Object.keys(ledger)) if (!liveKeys.has(k)) { delete ledger[k]; dirty.add(k) }
@@ -390,6 +428,10 @@ function publishAll() {
   // 纯发现型订阅：无搜索入口、只能"发现"页浏览的源，带"仅发现"标签，单独订阅避免与能搜索的源混淆。
   if (files['sources-discovery.json'] && files['sources-discovery.json'].length) {
     subscribe['sources-discovery.json'] = { label: facets.DISCOVERY_LABEL + '书源', kind: 'sources', discoveryOnly: true, url: 'sources-discovery.json' }
+  }
+  // legado 端报错源（已从主 sources.json 剔除）：供核对、手机端手动删除；不自动删本地
+  if (files['sources-legado-error.json'] && files['sources-legado-error.json'].length) {
+    subscribe['sources-legado-error.json'] = { label: 'legado报错书源', kind: 'sources', legadoError: true, url: 'sources-legado-error.json' }
   }
   for (const m of MEDIA) if (files[`sources-${m}.json`]) {
     subscribe[`sources-${m}.json`] = { label: MEDIA_LABEL[m] + '书源', kind: 'sources', mediaType: m, audience: '', url: `sources-${m}.json` }
@@ -502,6 +544,8 @@ function exportByFilter(params) {
     // 安全排除：治理停用/拉黑（enabled:false 等）不漏出；纯发现型源单独订阅，不混入筛选订阅。
     if (governance.isExcludedFromPublish(s)) return false
     if (facets.isDiscoveryOnly(s)) return false
+    // legado 端报错回传的源：与主 sources.json 同口径，不进动态筛选订阅
+    if (governance.governance(s).legadoError) return false
     const cls = category.effectiveCategory(s)
     const fm = (s._meta && s._meta.facets) || cls.facets || facets.inferFacets(s)
     const st = (s._meta && s._meta.health && s._meta.health.status) || 'pending'
@@ -568,4 +612,4 @@ function listPublishedTags() {
     .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag))
 }
 
-module.exports = { publishAll, exportSources, exportUnverified, exportDiscovery, exportRss, exportRules, exportTts, fingerprintTimestamp, stableStringify, contentFingerprint, allocateUpdateTime, loadUpdateLedger, sourceTags, exportByTag, exportByFilter, listPublishedTags }
+module.exports = { publishAll, exportSources, exportUnverified, exportDiscovery, exportLegadoError, exportRss, exportRules, exportTts, fingerprintTimestamp, stableStringify, contentFingerprint, allocateUpdateTime, loadUpdateLedger, sourceTags, exportByTag, exportByFilter, listPublishedTags }

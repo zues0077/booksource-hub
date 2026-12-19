@@ -23,6 +23,9 @@ function governance(source) {
     resolved: !!m.resolved,
     suspectedVariant: m.suspectedVariant && typeof m.suspectedVariant === 'object'
       ? m.suspectedVariant : null,
+    // legado 端报错回传（用户贴来的失效清单/校验结果）：{ at, source, reason, raw, status, recheckAt }
+    // 只标注 + 触发重测，不自动停用/拉黑（避免误伤）；发布侧按「标注且复测仍 ok/weak」剔除
+    legadoError: m.legadoError && typeof m.legadoError === 'object' ? m.legadoError : null,
     markedAt: m.markedAt || 0
   }
 }
@@ -53,6 +56,19 @@ function normalizeGovernance(input) {
       peer: String(sv.peer || ''),
       reason: String(sv.reason || '').slice(0, 200),
       at: Number(sv.at) || Date.now()
+    }
+  }
+  // legado 报错回传：{ at, source, reason, raw, status, recheckAt }
+  // raw 为原始证据文本（如 getBookSources 里的 group/comment），reason 为归类短原因
+  if (b.legadoError && typeof b.legadoError === 'object') {
+    const le = b.legadoError
+    out.legadoError = {
+      at: Number(le.at) || Date.now(),
+      source: String(le.source || 'legado').slice(0, 20),
+      reason: String(le.reason || '').slice(0, 120),
+      raw: String(le.raw || '').slice(0, 300),
+      status: String(le.status || '').slice(0, 20),
+      recheckAt: Number(le.recheckAt) || 0
     }
   }
   if (Object.keys(out).length) out.markedAt = Date.now()

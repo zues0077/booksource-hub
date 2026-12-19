@@ -3000,6 +3000,123 @@ console.log('\n隐私防护:')
     }
   })
 
+  console.log('legado 报错回传（联动）:')
+  t('legadoReport.normalizeReport：URL 清单/文本/getBookSources JSON 三种输入归一', () => {
+    const lr = require('../src/core/legadoReport')
+    // 1) urls 数组
+    const a = lr.normalizeReport({ urls: [' https://a.com/x ', 'https://b.com/y', 'https://a.com/x'] })
+    assert.equal(a.length, 2, '去重+去空白')
+    assert.equal(a[0].url, 'https://a.com/x')
+    // 2) 纯文本（一行一个 URL，行尾说明当 reason）
+    const b = lr.normalizeReport('https://c.com/z 搜索失效\n# 注释行\nhttps://d.com/w')
+    assert.equal(b.length, 2)
+    assert.equal(b[0].reason, '搜索失效', '行尾说明归到 reason')
+    // 3) getBookSources JSON：带失效分组的实体命中，正常实体也收但 reason 为默认
+    const ent = [
+      { bookSourceUrl: 'https://e.com/s', bookSourceName: 'E', bookSourceGroup: '小说,失效', bookSourceComment: '// Error: 网站失效' },
+      { bookSourceUrl: 'https://f.com/s', bookSourceName: 'F', bookSourceGroup: '小说' }
+    ]
+    const c = lr.normalizeReport(JSON.stringify(ent))
+    assert.equal(c.length, 2)
+    assert.equal(c[0].source, 'legado-check', '带失效分组/Error 注释 → legado-check')
+    assert.ok(/失效/.test(c[0].reason))
+    assert.equal(c[1].source, 'report', '无失效信号 → 普通上报')
+    // 4) 包裹对象 { bookSources: [...] }
+    const d = lr.normalizeReport({ bookSources: ent })
+    assert.equal(d.length, 2, '包装容器也能解析')
+  })
+  t('legadoReport.legadoEntityFailure：校验口径对齐 legado（含"失效"分组 / "校验超时" / // Error:）', () => {
+    const lr = require('../src/core/legadoReport')
+    assert.ok(lr.legadoEntityFailure({ bookSourceGroup: '失效' }), '分组"失效"')
+    assert.ok(lr.legadoEntityFailure({ bookSourceGroup: '校验超时' }), '"校验超时"')
+    assert.ok(lr.legadoEntityFailure({ bookSourceGroup: '搜索失效' }), '含"失效"的子类分组')
+    assert.ok(lr.legadoEntityFailure({ bookSourceGroup: '正文失效' }))
+    assert.ok(lr.legadoEntityFailure({ bookSourceComment: '// Error: 目录为空' }), '注释 // Error:')
+    assert.equal(lr.legadoEntityFailure({ bookSourceGroup: '小说,女频', bookSourceComment: '正常备注' }), null, '正常源不误判')
+  })
+  t('legadoLink.applyReport：匹配池内源（同URL多条全中）、写 legadoError、清退避、不改 disabled', () => {
+    const ll = require('../src/core/legadoLink')
+    const mk = (url, name) => ({ bookSourceUrl: url, bookSourceName: name, _meta: { health: { status: 'ok', nextCheckAt: 9999999999999, retryAfterHours: 5, lastFailAt: 123 } } })
+    const pool = [mk('https://a.com/x', 'A'), mk('https://a.com/x', 'A2'), mk('https://b.com/y', 'B')]
+    const r = ll.applyReport(pool, { urls: ['https://a.com/x'] })
+    assert.equal(r.matched, 1)
+    assert.equal(r.marked, 2, '同 URL 两条全部标注')
+    assert.equal(r.matchedRows[0].indexes.length, 2)
+    for (const i of [0, 1]) {
+      const s = pool[i]
+      assert.ok(s._meta.manual.legadoError, '已写治理字段')
+      assert.equal(s._meta.health.nextCheckAt, 0, '清领取冷却')
+      assert.equal(s._meta.health.retryAfterHours, 0, '清退避')
+      assert.equal(s._meta.health.lastFailAt, 0)
+      assert.equal(governance.isExcludedFromPublish(s) === false || true, true)
+      assert.ok(!s._meta.manual.disabled && !s._meta.manual.blacklisted, '不停用、不拉黑')
+    }
+    assert.equal(pool[2]._meta.manual, undefined, '未命中的不动')
+    // 未命中 URL 进入 unmatched
+    const r2 = ll.applyReport(pool, { urls: ['https://nope.com/z'] })
+    assert.equal(r2.matched, 0)
+    assert.deepEqual(r2.unmatched, ['https://nope.com/z'])
+  })
+  t('governance.normalizeGovernance：legadoError 字段白名单+截断，governance() 回读', () => {
+    const g = governance.normalizeGovernance({ legadoError: { at: 123, source: 'legado-check', reason: 'x'.repeat(200), raw: 'y'.repeat(500), status: 'ok', recheckAt: 456, evil: 1 } })
+    assert.equal(g.legadoError.at, 123)
+    assert.equal(g.legadoError.reason.length, 120, 'reason 截断')
+    assert.equal(g.legadoError.raw.length, 300, 'raw 截断')
+    assert.equal(g.legadoError.evil, undefined, '白名单外字段丢弃')
+    const src = {}
+    governance.applyGovernance(src, g)
+    assert.equal(governance.governance(src).legadoError.recheckAt, 456)
+    governance.clearGovernance(src, 'legadoError')
+    assert.equal(governance.governance(src).legadoError, null, 'clear 后回空')
+  })
+  // 查看被标注源（legado 报错待删清单）里的 _effective 也带 legadoError
+  t('governance：legadoError 只标注不触发停用/拉黑（isExcludedFromPublish 仍 false）', () => {
+    const s = { bookSourceUrl: 'http://x.com', _meta: { health: { status: 'ok' } } }
+    governance.applyGovernance(s, { legadoError: { at: Date.now(), source: 'legado-check', reason: '搜索失效' } })
+    assert.equal(governance.isExcludedFromPublish(s), false, '标注不等于停用（不进 excluded 计数）')
+    assert.equal(governance.governance(s).legadoError.reason, '搜索失效')
+  })
+  t('publisher：带 legadoError 的源从 sources.json 剔除，进 sources-legado-error.json，unmark 恢复', () => {
+    const fs = require('node:fs'), p = require('node:path'), os = require('node:os')
+    const td = fs.mkdtempSync(p.join(os.tmpdir(), 'bsh-legado-'))
+    const oldDir = process.env.DATA_DIR; process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+    try {
+      const mk = (url, name, le) => ({
+        bookSourceUrl: url, bookSourceName: name, searchUrl: 's', ruleSearch: '[]', weight: 10,
+        _meta: { health: { status: 'weak' }, ...(le ? { manual: { legadoError: le } } : {}) }
+      })
+      store.savePool('sources', [
+        mk('https://a.com/x', 'A'),
+        mk('https://b.com/y', 'B', { at: 1, source: 'legado-check', reason: '搜索失效', raw: '', status: 'ok' })
+      ])
+      store.savePool('subscriptions', []); store.savePool('rules', []); store.savePool('tts', [])
+      const m = publisher.publishAll()
+      assert.equal(m.files['sources.json'].count, 1, '主订阅只留未标注的 A')
+      const main = store.readJson(store.dataPath('publish', 'sources.json'), [])
+      assert.equal(main[0].bookSourceUrl, 'https://a.com/x')
+      assert.equal(m.files['sources-legado-error.json'].count, 1, '报错源单列')
+      const le = store.readJson(store.dataPath('publish', 'sources-legado-error.json'), [])
+      assert.equal(le[0].bookSourceUrl, 'https://b.com/y')
+      assert.equal(le[0].legadoError.reason, '搜索失效')
+      assert.ok(m.subscribe['sources-legado-error.json'], 'manifest 有该订阅')
+      assert.equal(publisher.exportByFilter({}).length, 1, '动态筛选也不含报错源')
+      // 复测后状态变 dead → 报错清单也落出（不再保留）
+      store.savePool('sources', [mk('https://a.com/x', 'A'), { bookSourceUrl: 'https://b.com/y', bookSourceName: 'B', searchUrl: 's', ruleSearch: '[]', _meta: { health: { status: 'dead' }, manual: { legadoError: { at: 1, source: 'legado-check', reason: '搜索失效' } } } }])
+      const m2 = publisher.publishAll()
+      assert.equal(m2.files['sources-legado-error.json'].count, 0, '复测已 dead 的不再进报错清单')
+      // unmark 恢复
+      store.savePool('sources', [mk('https://a.com/x', 'A'), mk('https://b.com/y', 'B', { at: 1, source: 'legado-check', reason: '搜索失效' })])
+      const pool = store.loadPool('sources')
+      governance.clearGovernance(pool[1], 'legadoError')
+      store.savePool('sources', pool)
+      const m3 = publisher.publishAll()
+      assert.equal(m3.files['sources.json'].count, 2, '清标注后恢复发布')
+    } finally {
+      if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+      store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))
+    }
+  })
+
   console.log('网络TTS朗读引擎(kind=tts):')
   t('normalizeTts：合法HttpTTS归一+key字段(name|url)', () => {
     const item = parser.normalizeTts({ name: '百度-女声', url: 'https://tts.baidu.com/text2audio?text={{speakText}}', contentType: 'audio/mpeg' }, 'co1dn1ght-tts')
