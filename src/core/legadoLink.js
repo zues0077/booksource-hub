@@ -41,6 +41,8 @@ function matchPool(pool, entries) {
       reason: e.reason || '',
       raw: e.raw || '',
       source: e.source || 'report',
+      category: e.category || '',
+      signal: e.signal || '',
       matched: idxs.length > 0,
       indexes: idxs,
       id: first ? first.bookSourceUrl : e.url,
@@ -70,6 +72,8 @@ function applyReport(pool, input) {
       s._meta.health.nextCheckAt = 0
       s._meta.health.retryAfterHours = 0
       s._meta.health.lastFailAt = 0
+      // 升级为 legadoError 后去掉低权重可疑标注，避免两条并存
+      if (s._meta.manual && s._meta.manual.legadoSuspect) governance.clearGovernance(s, 'legadoSuspect')
       governance.applyGovernance(s, {
         legadoError: {
           at,
@@ -93,6 +97,83 @@ function applyReport(pool, input) {
   }
 }
 
+/**
+ * legado-server /api/sources/hub-check 结果 → 双证据落标（只标注，不删除/不停用/不拉黑）。
+ *
+ * 规则（hub 侧结论不可单独当坏源证据）：
+ *   - 弱信号（parse_query/url_option/js_error/json/other、network 非 DNS 类）：引擎差异，不写任何标注，只计数；
+ *   - 强信号（http_4xx/http_5xx/ssrf/network-DNS 失败）：
+ *       · hub 自身 health.status ∈ HUB_BAD_STATES（dead/invalid/blocked）→ 写 legadoError（沿用 applyReport 字段 + 清退避）
+ *       · hub 自身 ok/weak → 只写低权重 legadoSuspect（不剔除发布、不进 sources-legado-error.json）
+ *       · hub 其它状态（pending/需交互/待验等）→ 证据不足，不落标，只计数
+ * 返回结构化计数供路由/页面显示，并带 recheckUrls（强信号命中项，供强制复测）+ 供日志的明细。
+ */
+const HUB_BAD_STATES = new Set(['dead', 'invalid', 'blocked'])
+
+function applyHubCheck(pool, resp) {
+  const entries = legadoReport.normalizeHubCheck(resp)
+  const rows = matchPool(pool, entries)
+  const at = Date.now()
+  const out = {
+    at,
+    checkedAt: (resp && resp.checkedAt) || 0,
+    keyword: (resp && resp.keyword) || '',
+    total: Array.isArray(resp && resp.results) ? resp.results.length : entries.length,
+    failed: entries.length,
+    strong: 0,
+    weak: 0,
+    matched: 0,
+    marked: 0,
+    suspect: 0,
+    ignored: 0
+  }
+
+  for (const r of rows) {
+    const strong = r.signal === 'strong'
+    if (strong) out.strong++
+    else out.weak++
+    if (!r.matched) continue
+    out.matched++
+    for (const idx of r.indexes) {
+      const s = pool[idx]
+      s._meta = s._meta || {}
+      s._meta.health = s._meta.health || { status: 'pending' }
+      const status = s._meta.health.status || 'pending'
+      if (!strong) { out.ignored++; continue } // 弱信号：引擎差异，不落任何标注
+      if (HUB_BAD_STATES.has(status)) {
+        // 强信号 + hub 自身已是坏状态 → 落 legadoError（清退避，立刻能被复测选中）
+        s._meta.health.nextCheckAt = 0
+        s._meta.health.retryAfterHours = 0
+        s._meta.health.lastFailAt = 0
+        if (s._meta.manual && s._meta.manual.legadoSuspect) governance.clearGovernance(s, 'legadoSuspect')
+        governance.applyGovernance(s, {
+          legadoError: {
+            at,
+            source: r.source,
+            reason: r.reason,
+            raw: r.raw,
+            status,
+            recheckAt: 0
+          }
+        })
+        out.marked++
+      } else if (status === 'ok' || status === 'weak') {
+        // 强信号但 hub 自身仍 ok/weak → 只写低权重可疑标注（不剔除、不写 legadoError）
+        governance.applyGovernance(s, {
+          legadoSuspect: { at, source: r.source, category: r.category, reason: r.reason, raw: r.raw }
+        })
+        out.suspect++
+      } else {
+        out.ignored++ // pending/需交互/待验等：证据不足
+      }
+    }
+  }
+  out.unmatched = rows.filter(r => !r.matched).map(r => r.url)
+  out.recheckUrls = rows.filter(r => r.matched && r.signal === 'strong').map(r => r.url)
+  out.rows = rows.map(r => ({ url: r.url, category: r.category, signal: r.signal, name: r.name, matched: r.matched, prevStatus: r.prevStatus, reason: r.reason }))
+  return out
+}
+
 /** 池内当前所有带 legadoError 标注的源（供 GET /api/legado/errors 与页面展示） */
 function listMarked(pool) {
   const out = []
@@ -111,4 +192,4 @@ function listMarked(pool) {
   return out
 }
 
-module.exports = { urlKey, matchPool, applyReport, listMarked }
+module.exports = { urlKey, matchPool, applyReport, applyHubCheck, listMarked, HUB_BAD_STATES }

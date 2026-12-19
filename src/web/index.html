@@ -227,13 +227,15 @@
         <div id="pubResult" class="sub" style="margin-top:10px">尚未发布。</div>
       </div>
       <div class="card subtle-card" style="margin-top:14px">
-        <div class="page-head" style="margin-bottom:8px"><div><h3 style="font-size:14px;margin:0">legado 报错回传</h3><div class="sub">手机 legado 端报错（或校验失效）的源贴到这里：标「legado报错」并立即重测，从主订阅剔除、列到「待删清单」</div></div></div>
+        <div class="page-head" style="margin-bottom:8px"><div><h3 style="font-size:14px;margin:0">legado 报错回传</h3><div class="sub">手机 legado 端报错（或校验失效）的源贴到这里：标「legado报错」并立即重测，从主订阅剔除、列到「待删清单」；也可直接从 legado-server 拉取校验结果（双证据：只标站点层强信号）</div></div></div>
         <textarea id="legadoReportText" rows="4" style="width:100%;box-sizing:border-box" placeholder="贴手机 legado 的 /getBookSources 返回 JSON，或每行一个失效源 URL，或带「失效 / 校验超时 / // Error:」的清单"></textarea>
         <div style="margin-top:8px">
           <button id="legadoReportBtn">提交并重测</button>
+          <button id="legadoPullBtn" class="ghost">从 legado-server 拉取校验</button>
           <button id="legadoRefreshBtn" class="ghost">刷新待删清单</button>
         </div>
         <div id="legadoReportResult" class="sub" style="margin-top:8px;white-space:pre-wrap"></div>
+        <div id="legadoPullResult" class="sub" style="margin-top:8px;white-space:pre-wrap"></div>
         <div id="legadoErrorList" class="sub" style="margin-top:8px"></div>
       </div>
       <div class="sub" style="margin-top:12px;line-height:1.7">说明：「按站点 / 按标签 / 按题材 / 旧别名」等订阅入口已从本页移除，但链接继续有效——手机里已保存的旧链接照常可用，不受影响。</div>

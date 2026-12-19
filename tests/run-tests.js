@@ -3117,6 +3117,280 @@ console.log('\n隐私防护:')
     }
   })
 
+  console.log('legado hub-check 拉取（双证据判定）:')
+  // 本段在统一 asyncTests 循环之后，ta 不会再被消费；用内联 rt 直接 await 执行
+  async function hrt(name, fn) {
+    try { await fn(); console.log('  ✓ ' + name); pass++ }
+    catch (e) { console.log('  ✗ ' + name + ' → ' + e.message); fail++ }
+  }
+  t('legadoReport.normalizeReport：hub-check {results} 新形态——只收 FAILED，OK/EMPTY 忽略，保留 category', () => {
+    const lr = require('../src/core/legadoReport')
+    const resp = {
+      total: 4, checkedAt: 1700000000, keyword: '我的',
+      results: [
+        { id: 1, name: 'A', url: 'https://a.com/s', status: 'OK', category: null, error: '', latencyMs: 12, resultCount: 3 },
+        { id: 2, name: 'B', url: 'https://b.com/s', status: 'EMPTY', category: null, error: '', latencyMs: 12, resultCount: 0 },
+        { id: 3, name: 'C', url: 'https://c.com/s', status: 'FAILED', category: 'http_5xx', error: 'HTTP 502', latencyMs: 30, resultCount: 0 },
+        { id: 4, name: 'D', url: 'https://d.com/s', status: 'FAILED', category: 'parse_query', error: '未提取到书单', latencyMs: 20, resultCount: 0 }
+      ]
+    }
+    const out = lr.normalizeReport(resp)
+    assert.equal(out.length, 2, 'OK/EMPTY 不录入')
+    assert.equal(out[0].url, 'https://c.com/s')
+    assert.equal(out[0].source, 'legado-check')
+    assert.equal(out[0].category, 'http_5xx', 'category 透传')
+    assert.equal(out[0].signal, 'strong')
+    assert.ok(/http_5xx/.test(out[0].reason) && /502/.test(out[0].reason), 'reason = category + error 摘要')
+    assert.equal(out[1].category, 'parse_query')
+    assert.equal(out[1].signal, 'weak', 'parse_query 属弱信号')
+    // 文本形态（贴 JSON 字符串）也识别
+    const out2 = lr.normalizeReport(JSON.stringify(resp))
+    assert.equal(out2.length, 2, 'JSON 字符串形态同样只收 FAILED')
+    assert.equal(lr.normalizeReport({ results: [] }).length, 0)
+  })
+  t('legadoReport.hubCheckStrength：强=站点层（http_4xx/http_5xx/ssrf/network-DNS），弱=引擎差异', () => {
+    const lr = require('../src/core/legadoReport')
+    assert.equal(lr.hubCheckStrength('http_4xx', ''), 'strong')
+    assert.equal(lr.hubCheckStrength('http_5xx', ''), 'strong')
+    assert.equal(lr.hubCheckStrength('ssrf', ''), 'strong')
+    assert.equal(lr.hubCheckStrength('network', 'getaddrinfo ENOTFOUND x.com'), 'strong', 'DNS 解析失败算强')
+    assert.equal(lr.hubCheckStrength('network', 'connect ETIMEDOUT'), 'weak', '超时算弱（可能只是网络天气）')
+    assert.equal(lr.hubCheckStrength('network', 'socket hang up'), 'weak')
+    for (const c of ['parse_query', 'url_option', 'js_error', 'json', 'other', '']) assert.equal(lr.hubCheckStrength(c, 'x'), 'weak', c + ' 应为弱信号')
+  })
+  t('legadoLink.applyHubCheck：强信号+hub dead/blocked/invalid → legadoError；强+ok/weak → suspect；弱→不标注', () => {
+    const ll = require('../src/core/legadoLink')
+    const mk = (url, status) => ({ bookSourceUrl: url, bookSourceName: url, searchUrl: 's', ruleSearch: '[]', _meta: { health: { status, nextCheckAt: 999, retryAfterHours: 5, lastFailAt: 123 } } })
+    const pool = [
+      mk('https://dead.example/s', 'dead'),
+      mk('https://ok.example/s', 'ok'),
+      mk('https://weak.example/s', 'weak'),
+      mk('https://blocked.example/s', 'blocked'),
+      mk('https://pending.example/s', 'pending'),
+      mk('https://weak2.example/s', 'ok'),
+      mk('https://untouched.example/s', 'ok')
+    ]
+    const resp = { total: 6, checkedAt: 1700, keyword: '我的', results: [
+      { url: 'https://dead.example/s', status: 'FAILED', category: 'http_4xx', error: 'HTTP 403' },
+      { url: 'https://ok.example/s', status: 'FAILED', category: 'ssrf', error: '目标解析到私网' },
+      { url: 'https://weak.example/s', status: 'FAILED', category: 'network', error: 'connect ETIMEDOUT' },
+      { url: 'https://blocked.example/s', status: 'FAILED', category: 'network', error: 'getaddrinfo ENOTFOUND' },
+      { url: 'https://pending.example/s', status: 'FAILED', category: 'http_5xx', error: 'HTTP 503' },
+      { url: 'https://weak2.example/s', status: 'FAILED', category: 'parse_query', error: '未提取到书单' },
+      { url: 'https://untouched.example/s', status: 'OK', resultCount: 5 },
+      { url: 'https://notinpool.example/s', status: 'FAILED', category: 'http_5xx', error: 'HTTP 500' }
+    ] }
+    const r = ll.applyHubCheck(pool, resp)
+    assert.equal(r.total, 8)
+    assert.equal(r.failed, 7, '只算 FAILED 条目（OK 忽略）')
+    assert.equal(r.strong, 5, 'dead/ok/blocked/pending/notinpool 都是强信号')
+    assert.equal(r.weak, 2, 'network 超时 + parse_query 为弱信号')
+    // 强信号 + hub dead → legadoError（清退避，可立即被复测选中）
+    const le = governance.governance(pool[0]).legadoError
+    assert.ok(le, 'dead 源应写 legadoError')
+    assert.equal(le.source, 'legado-check')
+    assert.equal(le.status, 'dead')
+    assert.ok(/http_4xx/.test(le.reason))
+    assert.equal(pool[0]._meta.health.nextCheckAt, 0, '清领取冷却')
+    assert.equal(pool[0]._meta.health.retryAfterHours, 0)
+    assert.equal(pool[0]._meta.health.lastFailAt, 0)
+    assert.equal(governance.governance(pool[0]).legadoSuspect, null, '落 legadoError 不带 suspect')
+    // 强信号 + hub blocked → legadoError
+    assert.ok(governance.governance(pool[3]).legadoError, 'blocked 也属 hub 坏状态')
+    // 强信号 + hub ok → 只写 suspect（不写 legadoError、不动 health）
+    assert.equal(governance.governance(pool[1]).legadoError, null, 'ok 源不写 legadoError')
+    const sus = governance.governance(pool[1]).legadoSuspect
+    assert.ok(sus, '写低权重 legadoSuspect')
+    assert.equal(sus.category, 'ssrf')
+    assert.equal(sus.source, 'legado-check')
+    assert.equal(pool[1]._meta.health.nextCheckAt, 999, 'suspect 不动退避字段')
+    // 弱信号：不写任何标注
+    assert.equal(pool[2]._meta.manual, undefined, '弱信号(network 超时)不标注')
+    assert.equal(pool[5]._meta.manual, undefined, '弱信号(parse_query)不标注')
+    // 强信号 + hub pending → 证据不足，不标注
+    assert.equal(pool[4]._meta.manual, undefined, 'pending 不标注')
+    assert.equal(pool[6]._meta.manual, undefined, '未在 FAILED 列表的不动')
+    // 计数
+    assert.equal(r.marked, 2, 'dead + blocked')
+    assert.equal(r.suspect, 1, 'ok 源仅 suspect')
+    assert.equal(r.ignored, 3, '两条弱信号 + 一条 pending 强信号（证据不足）忽略')
+    assert.deepEqual(r.unmatched, ['https://notinpool.example/s'], '未命中池子的进 unmatched')
+    assert.equal(r.recheckUrls.length, 4, '强信号命中池内的 4 条进复测（unmatched 不算）')
+    assert.ok(r.recheckUrls.includes('https://dead.example/s') && r.recheckUrls.includes('https://pending.example/s'))
+    assert.ok(!r.recheckUrls.includes('https://weak.example/s'), '弱信号不进复测')
+    // 只标注不删除/不停用/不拉黑
+    for (const s of pool) assert.equal(governance.isExcludedFromPublish(s), false, s.bookSourceUrl + ' 不应被停用/拉黑')
+  })
+  t('governance.normalizeGovernance：legadoSuspect 白名单+截断，governance()/clear 回读', () => {
+    const g = governance.normalizeGovernance({ legadoSuspect: { at: 5, source: 'legado-check', category: 'http_5xx', reason: 'x'.repeat(200), raw: 'y'.repeat(500), evil: 1 } })
+    assert.equal(g.legadoSuspect.at, 5)
+    assert.equal(g.legadoSuspect.category, 'http_5xx')
+    assert.equal(g.legadoSuspect.reason.length, 120, 'reason 截断到 120')
+    assert.equal(g.legadoSuspect.raw.length, 300, 'raw 截断到 300')
+    assert.equal(g.legadoSuspect.evil, undefined, '白名单外字段丢弃')
+    assert.equal(g.legadoError, undefined, 'suspect 不写 legadoError')
+    const src = {}
+    governance.applyGovernance(src, g)
+    assert.equal(governance.governance(src).legadoSuspect.category, 'http_5xx')
+    assert.equal(governance.governance(src).legadoError, null)
+    governance.clearGovernance(src, 'legadoSuspect')
+    assert.equal(governance.governance(src).legadoSuspect, null, 'clear 后回空')
+  })
+  t('publisher：legadoSuspect 不剔除发布（不进 sources-legado-error.json），legadoError 才剔除', () => {
+    const sus = { bookSourceUrl: 'https://sus.example/s', bookSourceName: 'S', searchUrl: 's', ruleSearch: '[]', _meta: { health: { status: 'ok' }, manual: { legadoSuspect: { at: 1, source: 'legado-check', category: 'http_5xx', reason: 'http_5xx：HTTP 502', raw: '' } } } }
+    const bad = { bookSourceUrl: 'https://bad.example/s', bookSourceName: 'B', searchUrl: 's', ruleSearch: '[]', _meta: { health: { status: 'dead' }, manual: { legadoError: { at: 1, source: 'legado-check', reason: 'http_4xx', raw: '', status: 'dead' } } } }
+    const out = publisher.exportSources([sus, bad])
+    assert.equal(out.length, 1)
+    assert.equal(out[0].bookSourceUrl, 'https://sus.example/s', 'suspect 源仍发布')
+    assert.equal(publisher.exportLegadoError([sus, bad]).length, 0, 'dead 的不进报错清单、suspect 也不进')
+  })
+  await hrt('POST /api/legado/pull：登录+CSRF → hub-check → 双证据落标 → 返回计数（stub 网络，不联网）', async () => {
+    const fs2 = require('node:fs'), p2 = require('node:path'), os2 = require('node:os')
+    const td = fs2.mkdtempSync(p2.join(os2.tmpdir(), 'bsh-legado-pull-'))
+    const oldDir = process.env.DATA_DIR
+    const routes = webAuth.routes
+    const oFetch = net.fetchWithTimeout, oRead = net.readText, oCheckAll = checker.checkAll
+    const calls = []
+    net.fetchWithTimeout = async (url, opts, timeoutMs, channel) => {
+      calls.push({ url, opts, channel })
+      if (/\/api\/auth\/login$/.test(url)) {
+        return { ok: true, status: 200, headers: { get: (n) => (String(n).toLowerCase() === 'set-cookie' ? 'legado_session=sess1; Path=/; HttpOnly' : null) }, __body: JSON.stringify({ csrfToken: 'csrf-abc' }) }
+      }
+      return { ok: true, status: 200, headers: { get: () => null }, __body: JSON.stringify({
+        total: 5, checkedAt: 1700000123, keyword: '我的',
+        results: [
+          { id: 1, name: 'A', url: 'https://a.example/s', status: 'FAILED', category: 'http_5xx', error: 'HTTP 502', latencyMs: 30, resultCount: 0 },
+          { id: 2, name: 'B', url: 'https://b.example/s', status: 'FAILED', category: 'http_4xx', error: 'HTTP 403', latencyMs: 20, resultCount: 0 },
+          { id: 3, name: 'C', url: 'https://c.example/s', status: 'FAILED', category: 'parse_query', error: '未提取到书单', latencyMs: 10, resultCount: 0 },
+          { id: 4, name: 'D', url: 'https://d.example/s', status: 'OK', latencyMs: 10, resultCount: 3 },
+          { id: 5, name: 'E', url: 'https://e.example/s', status: 'EMPTY', latencyMs: 10, resultCount: 0 }
+        ]
+      }) }
+    }
+    net.readText = async (res) => String(res && res.__body || '')
+    let recheckCount = 0
+    checker.checkAll = async () => { recheckCount++; return [] }
+    process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+    try {
+      const mk = (url, status) => ({ bookSourceUrl: url, bookSourceName: url, searchUrl: 'https://x/?q={{key}}', ruleSearch: '[]', weight: 1, _meta: { health: { status, nextCheckAt: 999, retryAfterHours: 5, lastFailAt: 123 } } })
+      store.savePool('sources', [
+        mk('https://a.example/s', 'ok'),    // 强信号 + hub ok → suspect
+        mk('https://b.example/s', 'dead'),  // 强信号 + hub dead → legadoError + 复测
+        mk('https://c.example/s', 'ok'),    // 弱信号 → 忽略
+        mk('https://d.example/s', 'ok')     // OK → 忽略
+      ])
+      store.savePool('subscriptions', []); store.savePool('rules', []); store.savePool('tts', [])
+      const body = { baseUrl: 'http://legado.lan:1122/', password: 'pw1', keyword: '我的' }
+      const req = { on(ev, fn) { if (ev === 'data') setImmediate(() => fn(Buffer.from(JSON.stringify(body)))); if (ev === 'end') setImmediate(() => fn()); return this } }
+      const r = await routes['POST /api/legado/pull'](req)
+      assert.equal(r.ok, true, JSON.stringify(r))
+      // 两次请求：登录 + hub-check；均强制直连（channel=direct）不走全局代理
+      assert.equal(calls.length, 2)
+      assert.equal(calls[0].url, 'http://legado.lan:1122/api/auth/login', '去尾斜杠后拼路径')
+      assert.equal(calls[0].opts.method, 'POST'); assert.equal(calls[0].channel, 'direct', '直连 legado-server 不走代理')
+      assert.deepEqual(JSON.parse(calls[0].opts.body), { password: 'pw1' })
+      assert.equal(calls[1].url, 'http://legado.lan:1122/api/sources/hub-check')
+      assert.equal(calls[1].opts.headers['X-CSRF-Token'], 'csrf-abc', '带 CSRF')
+      assert.ok(/legado_session=sess1/.test(calls[1].opts.headers.Cookie || ''), '带登录 Cookie')
+      const hcBody = JSON.parse(calls[1].opts.body)
+      assert.equal(hcBody.keyword, '我的'); assert.equal(hcBody.timeoutMs, 30000)
+      assert.equal(calls[1].channel, 'direct')
+      // 返回计数
+      assert.equal(r.total, 5)
+      assert.equal(r.failed, 3, 'FAILED 3 条')
+      assert.equal(r.strong, 2, 'http_5xx + http_4xx')
+      assert.equal(r.weak, 1, 'parse_query')
+      assert.equal(r.marked, 1, 'b 源（hub dead + 强信号）落 legadoError')
+      assert.equal(r.suspect, 1, 'a 源（hub ok + 强信号）只落 suspect')
+      assert.equal(r.ignored, 1, 'c 源弱信号忽略')
+      assert.equal(r.unmatched, 0)
+      assert.equal(r.checkedAt, 1700000123)
+      assert.equal(r.keyword, '我的')
+      assert.equal(r.recheckQueued, true, '强信号命中项排队复测')
+      assert.ok(Array.isArray(r.rows) && r.rows.length === 3, '行明细含失败条目')
+      // 池子落盘结果
+      const pool = store.loadPool('sources')
+      const A = pool.find(s => s.bookSourceUrl === 'https://a.example/s')
+      const B = pool.find(s => s.bookSourceUrl === 'https://b.example/s')
+      const C = pool.find(s => s.bookSourceUrl === 'https://c.example/s')
+      assert.ok(governance.governance(A).legadoSuspect, 'a 落 suspect')
+      assert.equal(governance.governance(A).legadoError, null, 'a 不落 legadoError')
+      assert.ok(governance.governance(B).legadoError, 'b 落 legadoError')
+      assert.equal(governance.governance(B).legadoError.source, 'legado-check')
+      assert.ok(/http_4xx/.test(governance.governance(B).legadoError.reason))
+      assert.equal(B._meta.health.nextCheckAt, 0, 'b 清退避')
+      assert.equal(C._meta.manual, undefined, 'c 无任何标注')
+      // 发布产物：a(ok, suspect) 仍在主订阅里，b(dead) 不进
+      const main = store.readJson(store.dataPath('publish', 'sources.json'), [])
+      assert.ok(main.some(o => o.bookSourceUrl === 'https://a.example/s'), 'suspect 源仍发布')
+      assert.ok(!main.some(o => o.bookSourceUrl === 'https://b.example/s'), 'dead 源不带 legadoError 也不发布')
+      // 等复测队列跑完（stub 掉 checkAll）：等 checkAll 被调用 + 队列里 savePool/publishAll/日志都落完
+      for (let i = 0; i < 100 && recheckCount === 0; i++) await new Promise(res => setTimeout(res, 10))
+      assert.equal(recheckCount, 1, '强制复测被触发一次')
+      for (let i = 0; i < 100 && !log.logs.some(x => x.module === 'legado回传' && /^复测 /.test(String(x.msg || ''))); i++) await new Promise(res => setTimeout(res, 10))
+    } finally {
+      net.fetchWithTimeout = oFetch; net.readText = oRead; checker.checkAll = oCheckAll
+      if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+      store.setDataDir(process.env.DATA_DIR || p2.join(__dirname, '..', 'data'))
+    }
+  })
+  await hrt('POST /api/legado/pull：缺 baseUrl/password 返回明确错误（不发起网络请求）', async () => {
+    const routes = webAuth.routes
+    const oFetch = net.fetchWithTimeout
+    let fetched = 0
+    net.fetchWithTimeout = async () => { fetched++; throw new Error('should not fetch') }
+    try {
+      const mkReq = (b) => ({ on(ev, fn) { if (ev === 'data') setImmediate(() => fn(Buffer.from(JSON.stringify(b)))); if (ev === 'end') setImmediate(() => fn()); return this } })
+      const r1 = await routes['POST /api/legado/pull'](mkReq({ baseUrl: '', password: '' }))
+      assert.equal(r1.ok, false); assert.ok(/baseUrl/.test(r1.error), '提示缺 baseUrl：' + r1.error)
+      const r2 = await routes['POST /api/legado/pull'](mkReq({ baseUrl: 'http://10.0.0.2:1122', password: '' }))
+      assert.equal(r2.ok, false); assert.ok(/password/.test(r2.error), '提示缺 password：' + r2.error)
+      const r3 = await routes['POST /api/legado/pull'](mkReq({ baseUrl: 'ftp://x', password: 'p' }))
+      assert.equal(r3.ok, false); assert.ok(/http/.test(r3.error))
+      assert.equal(fetched, 0, '配置不全不应发起网络请求')
+    } finally { net.fetchWithTimeout = oFetch }
+  })
+  await hrt('POST /api/legado/pull：hub-check 失败/登录失败返回 { ok:false, error }', async () => {
+    const routes = webAuth.routes
+    const oFetch = net.fetchWithTimeout, oRead = net.readText
+    try {
+      net.readText = async (res) => String(res && res.__body || '')
+      // 登录 401
+      net.fetchWithTimeout = async () => ({ ok: false, status: 401, headers: { get: () => null }, __body: JSON.stringify({ error: '密码错误' }) })
+      const mkReq = (b) => ({ on(ev, fn) { if (ev === 'data') setImmediate(() => fn(Buffer.from(JSON.stringify(b)))); if (ev === 'end') setImmediate(() => fn()); return this } })
+      const r1 = await routes['POST /api/legado/pull'](mkReq({ baseUrl: 'http://10.0.0.2:1122', password: 'bad' }))
+      assert.equal(r1.ok, false); assert.ok(/登录失败/.test(r1.error), r1.error)
+      // 登录成功但 hub-check 报错
+      let n = 0
+      net.fetchWithTimeout = async () => {
+        n++
+        return n === 1
+          ? { ok: true, status: 200, headers: { get: () => null }, __body: JSON.stringify({ csrfToken: 't' }) }
+          : { ok: false, status: 500, headers: { get: () => null }, __body: JSON.stringify({ error: 'internal' }) }
+      }
+      const r2 = await routes['POST /api/legado/pull'](mkReq({ baseUrl: 'http://10.0.0.2:1122', password: 'ok' }))
+      assert.equal(r2.ok, false); assert.ok(/hub-check/.test(r2.error), r2.error)
+      // 网络异常
+      net.fetchWithTimeout = async () => { throw new Error('connect ECONNREFUSED') }
+      const r3 = await routes['POST /api/legado/pull'](mkReq({ baseUrl: 'http://10.0.0.2:1122', password: 'ok' }))
+      assert.equal(r3.ok, false); assert.ok(/失败|ECONNREFUSED/.test(r3.error), r3.error)
+    } finally { net.fetchWithTimeout = oFetch; net.readText = oRead }
+  })
+  t('web-bridge / index.html / app.js：新增 legadoPull 接口、按钮与 push.legado.keyword 设置项', () => {
+    const fs2 = require('node:fs'), p2 = require('node:path')
+    const webDir = p2.join(__dirname, '..', 'src', 'web')
+    const bridge = fs2.readFileSync(p2.join(webDir, 'web-bridge.js'), 'utf8')
+    assert.ok(/legadoPull\s*:/.test(bridge) && bridge.includes('/api/legado/pull'), 'web-bridge 暴露 legadoPull')
+    const html = fs2.readFileSync(p2.join(webDir, 'index.html'), 'utf8')
+    assert.ok(html.includes('id="legadoPullBtn"'), 'index.html 有拉取按钮')
+    assert.ok(html.includes('id="legadoPullResult"'), 'index.html 有结果区')
+    const app = fs2.readFileSync(p2.join(webDir, 'app.js'), 'utf8')
+    assert.ok(app.includes("$('legadoPullBtn')") && app.includes('api.legadoPull()'), 'app.js 绑定按钮事件')
+    assert.ok(app.includes("push.legado.keyword"), '设置页 CFG_FIELDS 有 push.legado.keyword')
+    const def = JSON.parse(fs2.readFileSync(p2.join(__dirname, '..', 'config', 'config.default.json'), 'utf8'))
+    assert.ok('keyword' in def.push.legado, 'config.default.json 有 push.legado.keyword 默认值')
+  })
+
   console.log('网络TTS朗读引擎(kind=tts):')
   t('normalizeTts：合法HttpTTS归一+key字段(name|url)', () => {
     const item = parser.normalizeTts({ name: '百度-女声', url: 'https://tts.baidu.com/text2audio?text={{speakText}}', contentType: 'audio/mpeg' }, 'co1dn1ght-tts')

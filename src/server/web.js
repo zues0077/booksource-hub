@@ -225,10 +225,10 @@ function queueLegadoRecheck(urls) {
           })
           store.savePool('sources', pool)
           try { publisher.publishAll(); tagSubCache.clear(); filterSubCache.clear() } catch (e) {}
-          pushLog({ module: 'legado回传', level: 'info', msg: `复测 ${targets.length} 条：${JSON.stringify(summary)}` })
+          log.pushLog({ module: 'legado回传', level: 'info', msg: `复测 ${targets.length} 条：${JSON.stringify(summary)}` })
         })
       } catch (e) {
-        pushLog({ module: 'legado回传', level: 'error', msg: '复测失败：' + String(e && e.message || e).slice(0, 120) })
+        log.pushLog({ module: 'legado回传', level: 'error', msg: '复测失败：' + String(e && e.message || e).slice(0, 120) })
       }
     }
     legadoRecheckRunning = false
@@ -1236,6 +1236,95 @@ const routes = {
     }
   },
 
+  // 从 legado-server 拉取校验结果（POST /api/sources/hub-check）：登录 → 调接口 → 与池子比对 → 双证据落标
+  'POST /api/legado/pull': async (req) => {
+    const body = await readBody(req).catch(() => ({}))
+    const lg = (cfg.push && cfg.push.legado) || {}
+    const pick = (k) => (body && body[k] !== undefined && body[k] !== null) ? body[k] : (lg[k] || '')
+    const baseUrl = String(pick('baseUrl')).trim().replace(/\/+$/, '')
+    const password = String(pick('password'))
+    if (!baseUrl) return { ok: false, error: '未配置 push.legado.baseUrl（设置页「推送」组）' }
+    if (!password) return { ok: false, error: '未配置 push.legado.password（设置页「推送」组）' }
+    if (!/^https?:\/\//i.test(baseUrl)) return { ok: false, error: 'push.legado.baseUrl 需为 http(s) 地址' }
+    const keyword = String((body && body.keyword !== undefined && body.keyword !== null ? body.keyword : lg.keyword) || '我的')
+    const timeoutMs = Math.min(120000, Math.max(5000, Number((body && body.timeoutMs) || 30000)))
+    // 直连 legado-server（多在局域网）：显式 channel='direct' 绕过全局代理；http 是内网工具，不做私网 SSRF 拦截
+    const post = async (path, payload, headers) => {
+      const res = await net.fetchWithTimeout(baseUrl + path, {
+        method: 'POST',
+        headers: Object.assign({ 'User-Agent': net.UA, Accept: 'application/json, */*', 'Content-Type': 'application/json' }, headers || {}),
+        body: JSON.stringify(payload || {})
+      }, timeoutMs, 'direct')
+      const text = await net.readText(res, timeoutMs)
+      let json = null
+      try { json = text ? JSON.parse(text) : null } catch (e) { json = null }
+      return { status: res.status, ok: res.ok, headers: res.headers, json, text }
+    }
+    let login, check
+    try {
+      login = await post('/api/auth/login', { password })
+    } catch (e) {
+      return { ok: false, error: '登录 legado-server 失败：' + String(e && e.message || e).slice(0, 120) }
+    }
+    const csrf = (login.json && (login.json.csrfToken || login.json.csrf_token || login.json.token)) || ''
+    if (!login.ok || !csrf) {
+      return { ok: false, error: 'legado-server 登录失败：HTTP ' + login.status + (login.json && login.json.error ? ' ' + String(login.json.error).slice(0, 80) : '（无 csrfToken）') }
+    }
+    // Cookie 从 Set-Cookie 取（Node 20+ res.headers.getSetCookie）；退化用 headers.get
+    const rawCookie = (() => {
+      if (login.headers && typeof login.headers.getSetCookie === 'function') {
+        const arr = login.headers.getSetCookie() || []
+        return arr.map(c => String(c).split(';')[0]).filter(Boolean).join('; ')
+      }
+      const g = login.headers && typeof login.headers.get === 'function' ? login.headers.get('set-cookie') : ''
+      return g ? String(g).split(/;\s*(?=[^;=]+=)/).map(c => String(c).split(';')[0]).filter(Boolean).join('; ') : ''
+    })()
+    try {
+      check = await post('/api/sources/hub-check', { keyword, timeoutMs },
+        Object.assign({ 'X-CSRF-Token': csrf }, rawCookie ? { Cookie: rawCookie } : {}))
+    } catch (e) {
+      return { ok: false, error: '调用 hub-check 失败：' + String(e && e.message || e).slice(0, 120) }
+    }
+    if (!check.ok || !check.json || !Array.isArray(check.json.results)) {
+      return { ok: false, error: 'hub-check 返回异常：HTTP ' + check.status + (check.json && check.json.error ? ' ' + String(check.json.error).slice(0, 80) : '') }
+    }
+    const noRecheck = !!(body && body.noRecheck)
+    let applied
+    try {
+      applied = await withLock('write:all', async () => {
+        const pool = store.loadPool('sources')
+        const r = legadoLink.applyHubCheck(pool, check.json)
+        store.savePool('sources', pool)
+        // 有标注/可疑/命中时立刻重发布（suspect 不剔除，但保持口径一致：落库即保存）
+        if (r.marked > 0 || r.suspect > 0) {
+          try { publisher.publishAll(); tagSubCache.clear(); filterSubCache.clear() } catch (e) {}
+        }
+        return r
+      })
+    } catch (e) {
+      return { ok: false, error: '落标失败：' + String(e && e.message || e).slice(0, 120) }
+    }
+    const recheckQueued = !noRecheck && applied.recheckUrls.length > 0
+    if (recheckQueued) queueLegadoRecheck(applied.recheckUrls)
+    if (applied.weak > 0) log.pushLog({ module: 'legado回传', level: 'info', msg: `hub-check 弱信号 ${applied.weak} 条（引擎差异，不标坏源）` })
+    log.pushLog({ module: 'legado回传', level: 'info', msg: `hub-check 拉取：失败 ${applied.failed}（强 ${applied.strong} / 弱 ${applied.weak}）→ 标注 ${applied.marked} / 可疑 ${applied.suspect} / 忽略 ${applied.ignored}` })
+    return {
+      ok: true,
+      total: applied.total,
+      checkedAt: applied.checkedAt,
+      keyword: applied.keyword,
+      failed: applied.failed,
+      strong: applied.strong,
+      weak: applied.weak,
+      marked: applied.marked,
+      suspect: applied.suspect,
+      ignored: applied.ignored,
+      unmatched: applied.unmatched.length,
+      recheckQueued,
+      rows: applied.rows.slice(0, 50)
+    }
+  },
+
   // 查看当前被 legado 报错标注的源（已从 sources.json 剔除），供页面/手机端待删清单
   'GET /api/legado/errors': async () => {
     const pool = store.loadPool('sources')
@@ -1641,4 +1730,4 @@ if (!process.env.BSH_NO_LISTEN) server.listen(PORT, '0.0.0.0', () => {
 })
 
 // 导出纯函数供离线单测（鉴权分支），不影响生产运行
-module.exports = { safeEqual, checkBasicAuth, isPublicPath }
+module.exports = { safeEqual, checkBasicAuth, isPublicPath, routes }

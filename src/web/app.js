@@ -1002,6 +1002,20 @@
     loadLegadoErrors()
   }
   if ($('legadoRefreshBtn')) $('legadoRefreshBtn').onclick = loadLegadoErrors
+  // 从 legado-server 拉取校验（/api/legado/pull）：双证据落标，返回强/弱信号与标注/可疑计数
+  if ($('legadoPullBtn')) $('legadoPullBtn').onclick = async e => {
+    const out = $('legadoPullResult')
+    e.target.disabled = true; out.textContent = '正在从 legado-server 拉取校验（可能需等待数分钟）…'
+    let r
+    try { r = await api.legadoPull() } finally { e.target.disabled = false }
+    if (!r || !r.ok) { out.textContent = '拉取失败：' + ((r && r.error) || '未知错误'); return }
+    out.textContent = `共校验 ${r.total} 条｜失败 ${r.failed}（强信号 ${r.strong} / 弱信号 ${r.weak}）→ 标注坏源 ${r.marked} 条、可疑 ${r.suspect} 条、忽略 ${r.ignored} 条` +
+      (r.unmatched ? `｜未在池中 ${r.unmatched} 条` : '') +
+      (r.recheckQueued ? '｜已排队强制复测' : '') +
+      (r.weak ? '\n弱信号（引擎差异，不标坏源）：仅记日志，不剔除发布' : '')
+    toast(r.marked ? '已标注 ' + r.marked + ' 条坏源' : (r.suspect ? '可疑 ' + r.suspect + ' 条（不剔除）' : '没有需要标注的源'))
+    loadLegadoErrors()
+  }
   loadLegadoErrors()
 
   // ===== 二维码弹层：本地生成，零依赖、离线可用 =====
@@ -1402,7 +1416,8 @@
     { g: '推送', items: [
       ['push.mode', '推送模式(api)', 'text'], ['push.publishBaseUrl', '发布基础URL', 'text'],
       ['push.legado.baseUrl', 'Legado 服务地址', 'text'], ['push.legado.password', 'Legado 密码', 'password'],
-      ['push.legado.onlyVerified', '仅推送已验证源', 'bool']
+      ['push.legado.onlyVerified', '仅推送已验证源', 'bool'],
+      ['push.legado.keyword', 'Legado 校验关键词', 'text']
     ]},
     { g: '鉴权', items: [['auth.user', '管理用户名', 'text'], ['auth.password', '管理密码', 'password']] }
   ]

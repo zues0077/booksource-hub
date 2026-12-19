@@ -8,9 +8,14 @@
  *
  * 归一规则（顺序）：
  *   1. 数组/对象已经是"书源实体"（有 bookSourceUrl）→ 直接取，并识别 legado 校验失效信号；
- *   2. URL 清单（每行一个，允许带 http(s):// 前缀、尾部注释）；
- *   3. 任意文本：用正则抠出所有 http(s) URL 及其后面一行的行尾说明。
+ *   2. hub-check 响应 { results:[...] }（legado-server /api/sources/hub-check）→ 只收 FAILED 条目；
+ *   3. URL 清单（每行一个，允许带 http(s):// 前缀、尾部注释）；
+ *   4. 任意文本：用正则抠出所有 http(s) URL 及其后面一行的行尾说明。
  * 去重（同 URL 只留一条，保留第一条的 reason/raw），保持出现顺序。
+ *
+ * 双证据（见 hubCheckStrength）：legado FAILED 不能直接当坏源。引擎差异类（parse_query/
+ * url_option/js_error/json/other、以及非 DNS 的 network）只算弱信号；站点层失败才算强信号，
+ * 且要 hub 自身状态配合才落 legadoError（在 legadoLink.applyHubCheck 里判）。
  */
 
 // legado CheckSourceShared 校验失败写入的 group（官方口径：任何含"失效"的分组，或"校验超时"）
@@ -19,6 +24,50 @@ const LEGADO_GROUP_FAIL = /失效|校验超时/i
 const LEGADO_COMMENT_ERR = /\/\/\s*Error\s*:/i
 // 形如 http(s)://... 的 URL 抽取（放宽到中文/常见 URL 字符）
 const URL_RE = /https?:\/\/[^\s"'<>`\\]+/gi
+// hub-check FAILED 的强信号类别：站点层失败（服务端错误/反爬/私网拦截）
+const HUB_CHECK_STRONG_CATEGORIES = ['http_4xx', 'http_5xx', 'ssrf']
+// network 类只有「域名解析失败」算强信号（站点可能已废）；超时/连接重置算弱（可能只是网络天气）
+const HUB_CHECK_DNS_FAIL_RE = /ENOTFOUND|EAI_AGAIN|NXDOMAIN|ENODATA|dns_no_such_host|域名解析失败|DNS\s*解析失败/i
+
+/**
+ * hub-check 单条失败条目的信号强度：'strong'（站点层失败，可能是坏源）| 'weak'（引擎差异，不标坏源）。
+ *   - 强信号：category ∈ http_4xx / http_5xx / ssrf；network 且错误为域名解析失败
+ *   - 弱信号：parse_query / url_option / js_error / json / other，以及 network 的超时/连接重置
+ */
+function hubCheckStrength(category, error) {
+  const cat = String(category || '').toLowerCase()
+  if (HUB_CHECK_STRONG_CATEGORIES.includes(cat)) return 'strong'
+  if (cat === 'network' && HUB_CHECK_DNS_FAIL_RE.test(String(error || ''))) return 'strong'
+  return 'weak'
+}
+
+/** 一条 hub-check 的 FAILED 结果 → 归一 entry { url, reason, raw, source, category, signal } */
+function hubCheckEntry(it) {
+  if (!it || typeof it !== 'object') return null
+  const url = trimUrl(it.url || it.bookSourceUrl || '')
+  if (!url) return null
+  const category = String(it.category || 'other').slice(0, 20)
+  const error = String(it.error || '').slice(0, 200)
+  const reason = (category + (error ? '：' + error : '')).slice(0, 120)
+  const raw = String(it.error || JSON.stringify({ status: it.status, category, latencyMs: it.latencyMs, resultCount: it.resultCount })).slice(0, 300)
+  return { url, reason, raw, source: 'legado-check', category, signal: hubCheckStrength(category, error) }
+}
+
+/** 从一个 /api/sources/hub-check 响应 { results:[...] } 归一：只收 status==='FAILED' 的条目，OK/EMPTY 忽略 */
+function normalizeHubCheck(resp) {
+  const out = []
+  if (!resp || typeof resp !== 'object' || !Array.isArray(resp.results)) return out
+  const seen = new Set()
+  for (const it of resp.results) {
+    if (!it || typeof it !== 'object') continue
+    if (String(it.status || '').toUpperCase() !== 'FAILED') continue
+    const e = hubCheckEntry(it)
+    if (!e || seen.has(e.url)) continue
+    seen.add(e.url)
+    out.push(e)
+  }
+  return out
+}
 
 function trimUrl(u) { return String(u == null ? '' : u).trim().replace(/[)\]}>.,;'"，。；、]+$/u, '') }
 
@@ -68,13 +117,13 @@ function normalizeReport(input) {
 
   const addText = (text) => {
     if (typeof text !== 'string' || !text.trim()) return
-    // 先尝试当 JSON 解析（getBookSources 的返回 / 书源数组）
+    // 先尝试当 JSON 解析（getBookSources 的返回 / 书源数组 / hub-check 响应）
     let parsed = null
     const tx = text.trim()
     if (tx.startsWith('[') || tx.startsWith('{')) {
       try { parsed = JSON.parse(tx) } catch (e) { parsed = null }
     }
-    if (parsed != null) { addEntity(parsed); return }
+    if (parsed != null) { addHubOrEntity(parsed); return }
     // 否则按文本行扫 URL，行内 URL 后面的说明当作 reason
     const lines = text.split(/\r?\n/)
     for (const line of lines) {
@@ -94,6 +143,14 @@ function normalizeReport(input) {
       if (found) continue
       // 非 URL 行但可能像 url（无协议）：若含常见 URL 形态则跳过，避免把普通中文行当 URL
     }
+  }
+
+  const addHubOrEntity = (obj) => {
+    if (obj && typeof obj === 'object' && !Array.isArray(obj) && Array.isArray(obj.results)) {
+      for (const e of normalizeHubCheck(obj)) pushUniq(out, seen, e)
+      return
+    }
+    addEntity(obj)
   }
 
   const addEntity = (obj) => {
@@ -123,12 +180,17 @@ function normalizeReport(input) {
   if (typeof input === 'string') addText(input)
   else if (Array.isArray(input)) addUrls(input)
   else if (input && typeof input === 'object') {
+    // hub-check 响应 { results:[...] }：只收 FAILED
+    if (Array.isArray(input.results)) addHubOrEntity(input)
     if (input.items) { if (Array.isArray(input.items)) for (const it of input.items) addEntity(it); }
     if (input.urls) addUrls(input.urls)
     if (input.text) addText(input.text)
-    if (!input.items && !input.urls && !input.text && (input.bookSourceUrl || input.bookSources)) addEntity(input)
+    if (!input.items && !input.urls && !input.text && !Array.isArray(input.results) && (input.bookSourceUrl || input.bookSources)) addEntity(input)
   }
   return out
 }
 
-module.exports = { normalizeReport, legadoEntityFailure, LEGADO_GROUP_FAIL, LEGADO_COMMENT_ERR }
+module.exports = {
+  normalizeReport, normalizeHubCheck, hubCheckStrength, legadoEntityFailure,
+  LEGADO_GROUP_FAIL, LEGADO_COMMENT_ERR, HUB_CHECK_STRONG_CATEGORIES
+}

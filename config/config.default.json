@@ -83,7 +83,8 @@
     "legado": {
       "baseUrl": "",
       "password": "",
-      "onlyVerified": false
+      "onlyVerified": false,
+      "keyword": "我的"
     },
     "publishBaseUrl": ""
   },

@@ -26,6 +26,8 @@ function governance(source) {
     // legado 端报错回传（用户贴来的失效清单/校验结果）：{ at, source, reason, raw, status, recheckAt }
     // 只标注 + 触发重测，不自动停用/拉黑（避免误伤）；发布侧按「标注且复测仍 ok/weak」剔除
     legadoError: m.legadoError && typeof m.legadoError === 'object' ? m.legadoError : null,
+    // legado-server hub-check 站点层失败 + hub 自身仍 ok/weak：只记低权重可疑标注，不剔除发布
+    legadoSuspect: m.legadoSuspect && typeof m.legadoSuspect === 'object' ? m.legadoSuspect : null,
     markedAt: m.markedAt || 0
   }
 }
@@ -69,6 +71,18 @@ function normalizeGovernance(input) {
       raw: String(le.raw || '').slice(0, 300),
       status: String(le.status || '').slice(0, 20),
       recheckAt: Number(le.recheckAt) || 0
+    }
+  }
+  // legado hub-check 低权重可疑标注：{ at, source, category, reason, raw }
+  // 只在「legado 站点层失败(强信号) 但 hub 自身仍 ok/weak」时写；不进发布剔除
+  if (b.legadoSuspect && typeof b.legadoSuspect === 'object') {
+    const ls = b.legadoSuspect
+    out.legadoSuspect = {
+      at: Number(ls.at) || Date.now(),
+      source: String(ls.source || 'legado-check').slice(0, 20),
+      category: String(ls.category || '').slice(0, 20),
+      reason: String(ls.reason || '').slice(0, 120),
+      raw: String(ls.raw || '').slice(0, 300)
     }
   }
   if (Object.keys(out).length) out.markedAt = Date.now()
