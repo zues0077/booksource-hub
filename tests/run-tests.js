@@ -2588,18 +2588,26 @@ ta('RSS修复：checkRssOne 顶层兜底——内部异常转 invalid 不冒泡'
     await other
   })
 
-  ta('订阅选源B：DNS类 blocked 用独立长 TTL，不按 weak 3 天白轮；反爬类 blocked 仍按 weak', () => {
+  ta('订阅选源B：DNS类 blocked 分层——只有确定死（NXDOMAIN/私网）用长 TTL，dns_timeout 仍短 TTL 复检', () => {
     const now = Date.now(), D = 86400000
     const K = { healthKey: 'rssHealth' }
-    const dnsBlocked = { sourceUrl: 'https://a.com/rss', _meta: { rssHealth: { status: 'blocked', checkedAt: now - 5 * D, evidence: { failureReason: 'dns_no_such_host' } } } }
+    const mk = (u, reason) => ({ sourceUrl: u, _meta: { rssHealth: { status: 'blocked', checkedAt: now - 5 * D, evidence: { failureReason: reason } } } })
+    const dnsNx = mk('https://a.com/rss', 'dns_no_such_host')
+    const dnsTo = mk('https://c.com/rss', 'dns_timeout')
+    const privateIp = mk('https://d.com/rss', 'private_ip')
     const antiBot = { sourceUrl: 'https://b.com/rss', _meta: { rssHealth: { status: 'blocked', checkedAt: now - 5 * D, detail: 'HTTP 403（反爬）', evidence: {} } } }
     // 未配 blockedDnsTtlDays：沿用 weak 3 天（老行为不变）
-    assert.equal(checkPlan.dueKind(dnsBlocked, K, now), 'expiredBlocked', '未配新参数时行为不变')
-    // 配了 14 天：5 天前测的 DNS 失败还不到期
-    assert.equal(checkPlan.dueKind(dnsBlocked, Object.assign({ blockedDnsTtlDays: 14 }, K), now), null, 'DNS 失败应按 14 天 TTL 不到期')
-    assert.equal(checkPlan.dueKind(antiBot, Object.assign({ blockedDnsTtlDays: 14 }, K), now), 'expiredBlocked', '反爬类不受影响，仍 3 天到期')
-    // 15 天后 DNS 失败到期
-    assert.equal(checkPlan.dueKind(dnsBlocked, Object.assign({ blockedDnsTtlDays: 14 }, K), now + 10 * D), 'expiredBlocked', '满 14 天应到期')
+    assert.equal(checkPlan.dueKind(dnsNx, K, now), 'expiredBlocked', '未配新参数时行为不变')
+    const C = Object.assign({ blockedDnsTtlDays: 14 }, K)
+    // 配 14 天后：只有确定死的（NXDOMAIN/私网）走长 TTL
+    assert.equal(checkPlan.dueKind(dnsNx, C, now), null, 'NXDOMAIN 应按 14 天不到期')
+    assert.equal(checkPlan.dueKind(privateIp, C, now), null, '私网拒绝应按 14 天不到期')
+    // dns_timeout 只是本机解析慢/被压垮（实测并发一高全超时），不能当已死埋 30 天
+    assert.equal(checkPlan.dueKind(dnsTo, C, now), 'expiredBlocked', 'dns_timeout 仍按 weak 3 天到期复检')
+    assert.equal(checkPlan.dueKind(antiBot, C, now), 'expiredBlocked', '反爬类不受影响，仍 3 天到期')
+    // 满 14 天应到期
+    assert.equal(checkPlan.dueKind(dnsNx, C, now + 10 * D), 'expiredBlocked', '满 14 天应到期')
+    assert.equal(checkPlan.dueKind(privateIp, C, now + 10 * D), 'expiredBlocked', '满 14 天应到期')
   })
 
   ta('订阅选源B：ttlJitter 让同秒测完的源分散到期（避免同一天一起挤爆）', () => {

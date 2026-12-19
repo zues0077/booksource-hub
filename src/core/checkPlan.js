@@ -26,11 +26,16 @@ const SKIP_STATUSES = new Set(['needs_interaction', 'unsupported', 'js_error', '
 // blocked 里的「解析层拒绝」原因：DNS 解析失败/私网回环。
 // 这些不是站点反爬（能自愈的），而是本机解析不出/策略拒绝——复检多少钱都测不动，
 // 得等域名真恢复或换出口，故给独立长 TTL（blockedDnsTtlDays，未配则沿用 weakTtlDays）。
-const DNS_BLOCK_REASONS = new Set(['dns_no_such_host', 'dns_timeout', 'dns_error', 'dns_fail', 'private_ip', 'private_host'])
-
+// 分层（2026-12-20 容器内实测）：
+//   - dns_no_such_host（ENOTFOUND/NXDOMAIN：系统明确答"无此域名"）、private_ip/private_host（策略拒绝）→ 长 TTL
+//   - dns_timeout（EAI_AGAIN/ETIMEOUT）→ 只是本机解析慢/被压垮，域名可能活着：实测容器内并发一高
+//     57/57 全超时、放宽到 3s/5s 仍 0 条解出（不是超时设小了，是本机 DNS 被拖垮），
+//     这类若按 30 天长 TTL 会把可能正常的源按"已死"埋掉，故仍走 weak 短 TTL 复检
+//   - dns_error：未知解析错误，同样短 TTL 保守处理
+const DNS_BLOCK_LONG = new Set(['dns_no_such_host', 'private_ip', 'private_host'])
 function isDnsBlocked(h) {
   const ev = (h && h.evidence) || {}
-  return DNS_BLOCK_REASONS.has(String(ev.failureReason || ev.blockReason || ''))
+  return DNS_BLOCK_LONG.has(String(ev.failureReason || ev.blockReason || ''))
 }
 
 function health(s, key) { return (s && s._meta && s._meta[key || 'health']) || {} }
@@ -88,7 +93,7 @@ function dueKind(s, cfg, now) {
     // blocked 复用 weak 的短期 TTL（self-heal 最可能），不新增配置参数
     let ttlKey = st === 'ok' ? 'ok' : 'weak'
     let defDays = st === 'ok' ? DEFAULTS.okTtlDays : DEFAULTS.weakTtlDays
-    // DNS 解析失败/私网拒绝的 blocked 不是"反爬可能自愈"，是解析层拿不到结果（resolveHostIps 不走代理）；
+    // DNS 解析失败/私网拒绝的 blocked 不是"反爬可能自愈"，是解析层拿不到结果；
     // 按 3 天轮它只是白打上游，给独立长期 TTL（blockedDnsTtlDays，未配则沿用 weak）。
     if (st === 'blocked' && isDnsBlocked(h)) {
       const dnsDays = num(ttl.blockedDnsTtlDays, 0)
