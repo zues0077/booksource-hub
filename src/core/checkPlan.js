@@ -23,9 +23,25 @@ const DEFAULTS = {
 const DAY_MS = 86400000
 // 不参与常规轮测：引擎能力边界类（blocked 不是能力边界，是"最可能自愈"的复检对象，已移出）
 const SKIP_STATUSES = new Set(['needs_interaction', 'unsupported', 'js_error', 'uncheckable'])
+// blocked 里的「解析层拒绝」原因：DNS 解析失败/私网回环。
+// 这些不是站点反爬（能自愈的），而是本机解析不出/策略拒绝——复检多少钱都测不动，
+// 得等域名真恢复或换出口，故给独立长 TTL（blockedDnsTtlDays，未配则沿用 weakTtlDays）。
+const DNS_BLOCK_REASONS = new Set(['dns_no_such_host', 'dns_timeout', 'dns_error', 'dns_fail', 'private_ip', 'private_host'])
+
+function isDnsBlocked(h) {
+  const ev = (h && h.evidence) || {}
+  return DNS_BLOCK_REASONS.has(String(ev.failureReason || ev.blockReason || ''))
+}
 
 function health(s, key) { return (s && s._meta && s._meta[key || 'health']) || {} }
 function num(v, d) { const n = Number(v); return Number.isFinite(n) ? n : d }
+// 稳定哈希到 [0,1)：同一字符串永远同一值（用于 TTL 抖动，不随调用变化）
+function stable01(str) {
+  let h = 2166136261
+  const s = String(str || '')
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) }
+  return ((h >>> 0) % 100000) / 100000
+}
 // 当天日期键（本地 YYYYMMDD）
 function dayKey(ms) { const d = new Date(ms || Date.now()); return d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate() }
 
@@ -59,12 +75,26 @@ function dueKind(s, cfg, now) {
 
   if (st === 'pending') return 'pending'
   if (SKIP_STATUSES.has(st)) return null
+  const checkedAt = Number(h.checkedAt) || 0
+  // TTL 抖动：到期日按 sourceUrl 稳定散开，避免全量测活后同一天一起到期挤爆批次。
+  // 用 (f-0.5) 居中 → 系数∈[1-jitter/2, 1+jitter/2]，均值仍是原 TTL，不偷偷拉长/缩短复检周期。
+  // 同一源每次算出的系数固定，不会来回跳；jitter=0 时与原逻辑完全等价。
+  const jitter = num(ttl.ttlJitter, 0)
+  const stamp = (days) => {
+    if (!(jitter > 0)) return days
+    return days * (1 + jitter * (stable01(h.id || (s && s.sourceUrl) || '') - 0.5))
+  }
   if (st === 'ok' || st === 'weak' || st === 'blocked') {
-    const checkedAt = Number(h.checkedAt) || 0
     // blocked 复用 weak 的短期 TTL（self-heal 最可能），不新增配置参数
-    const ttlKey = st === 'ok' ? 'ok' : 'weak'
-    const defDays = st === 'ok' ? DEFAULTS.okTtlDays : DEFAULTS.weakTtlDays
-    const days = ttlOf(ttlKey, defDays)
+    let ttlKey = st === 'ok' ? 'ok' : 'weak'
+    let defDays = st === 'ok' ? DEFAULTS.okTtlDays : DEFAULTS.weakTtlDays
+    // DNS 解析失败/私网拒绝的 blocked 不是"反爬可能自愈"，是解析层拿不到结果（resolveHostIps 不走代理）；
+    // 按 3 天轮它只是白打上游，给独立长期 TTL（blockedDnsTtlDays，未配则沿用 weak）。
+    if (st === 'blocked' && isDnsBlocked(h)) {
+      const dnsDays = num(ttl.blockedDnsTtlDays, 0)
+      if (dnsDays > 0) { ttlKey = 'blockedDns'; defDays = dnsDays }
+    }
+    const days = stamp(ttlOf(ttlKey, defDays))
     if (!checkedAt || now - checkedAt >= days * DAY_MS) {
       if (st === 'ok') return 'expiredOk'
       return st === 'weak' ? 'expiredWeak' : 'expiredBlocked'
@@ -72,8 +102,7 @@ function dueKind(s, cfg, now) {
     return null
   }
   if (st === 'dead' || st === 'invalid') {
-    const checkedAt = Number(h.checkedAt) || 0
-    if (!checkedAt || now - checkedAt >= ttlOf(st, tombstoneDays) * DAY_MS) return 'tombstone'
+    if (!checkedAt || now - checkedAt >= stamp(ttlOf(st, tombstoneDays)) * DAY_MS) return 'tombstone'
     return null
   }
   return null

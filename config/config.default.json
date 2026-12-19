@@ -62,6 +62,8 @@
       "weakTtlDays": 3,
       "deadTtlDays": 30,
       "invalidTtlDays": 30,
+      "blockedDnsTtlDays": 30,
+      "ttlJitter": 0.5,
       "claimCooldownHours": 24,
       "maxPerDomainPerBatch": 12,
       "maxPerDomainPerDay": 40,

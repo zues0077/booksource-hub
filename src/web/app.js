@@ -1345,6 +1345,8 @@
       ['check.rssAuto.weakTtlDays', '偏弱源复检周期(天)', 'number'],
       ['check.rssAuto.deadTtlDays', '失效源墓碑探测周期(天)', 'number'],
       ['check.rssAuto.invalidTtlDays', '无效源墓碑探测周期(天)', 'number'],
+      ['check.rssAuto.blockedDnsTtlDays', 'DNS失败源复检周期(天,解析层拿不到结果)', 'number'],
+      ['check.rssAuto.ttlJitter', 'TTL抖动(0-1,到期日按源散开防集中)', 'number', { step: '0.1' }],
       ['check.rssAuto.claimCooldownHours', '领取冷却(小时,防重复)', 'number'],
       ['check.rssAuto.maxPerDomainPerBatch', '单域每批上限(条)', 'number'],
       ['check.rssAuto.maxPerDomainPerDay', '单域每日上限(条)', 'number'],

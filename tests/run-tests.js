@@ -2588,6 +2588,40 @@ ta('RSS修复：checkRssOne 顶层兜底——内部异常转 invalid 不冒泡'
     await other
   })
 
+  ta('订阅选源B：DNS类 blocked 用独立长 TTL，不按 weak 3 天白轮；反爬类 blocked 仍按 weak', () => {
+    const now = Date.now(), D = 86400000
+    const K = { healthKey: 'rssHealth' }
+    const dnsBlocked = { sourceUrl: 'https://a.com/rss', _meta: { rssHealth: { status: 'blocked', checkedAt: now - 5 * D, evidence: { failureReason: 'dns_no_such_host' } } } }
+    const antiBot = { sourceUrl: 'https://b.com/rss', _meta: { rssHealth: { status: 'blocked', checkedAt: now - 5 * D, detail: 'HTTP 403（反爬）', evidence: {} } } }
+    // 未配 blockedDnsTtlDays：沿用 weak 3 天（老行为不变）
+    assert.equal(checkPlan.dueKind(dnsBlocked, K, now), 'expiredBlocked', '未配新参数时行为不变')
+    // 配了 14 天：5 天前测的 DNS 失败还不到期
+    assert.equal(checkPlan.dueKind(dnsBlocked, Object.assign({ blockedDnsTtlDays: 14 }, K), now), null, 'DNS 失败应按 14 天 TTL 不到期')
+    assert.equal(checkPlan.dueKind(antiBot, Object.assign({ blockedDnsTtlDays: 14 }, K), now), 'expiredBlocked', '反爬类不受影响，仍 3 天到期')
+    // 15 天后 DNS 失败到期
+    assert.equal(checkPlan.dueKind(dnsBlocked, Object.assign({ blockedDnsTtlDays: 14 }, K), now + 10 * D), 'expiredBlocked', '满 14 天应到期')
+  })
+
+  ta('订阅选源B：ttlJitter 让同秒测完的源分散到期（避免同一天一起挤爆）', () => {
+    const now = Date.now(), D = 86400000
+    const K = { healthKey: 'rssHealth' }
+    const pool = []
+    for (let i = 0; i < 100; i++) pool.push({ sourceUrl: 'https://j' + i + '.com/rss', _meta: { rssHealth: { id: 'j' + i, status: 'dead', checkedAt: now - 30 * D } } })
+    // 无抖动：100 条在同一天全部到期
+    const noJ = pool.filter(s => checkPlan.dueKind(s, Object.assign({ deadTtlDays: 30 }, K), now) === 'tombstone').length
+    assert.equal(noJ, 100, '无抖动时应全到期')
+    // 抖动 0.5：系数∈[0.75,1.25]，此刻（刚满 30 天）只有系数≤1 的一部分到期
+    const withJ = pool.filter(s => checkPlan.dueKind(s, Object.assign({ deadTtlDays: 30, ttlJitter: 0.5 }, K), now) === 'tombstone').length
+    assert.ok(withJ > 0 && withJ < 80, '抖动后应只有一部分立刻到期，实际 ' + withJ)
+    // 稳定性：同一源重复调用结果一致（不是随机数）
+    const a = checkPlan.dueKind(pool[0], Object.assign({ deadTtlDays: 30, ttlJitter: 0.5 }, K), now)
+    const b = checkPlan.dueKind(pool[0], Object.assign({ deadTtlDays: 30, ttlJitter: 0.5 }, K), now)
+    assert.equal(a, b, '同一源同一时刻判定应稳定')
+    // 到 38 天后（上限 30*1.25=37.5）全部都到期
+    const later = pool.filter(s => checkPlan.dueKind(s, Object.assign({ deadTtlDays: 30, ttlJitter: 0.5 }, K), now + 8 * D) === 'tombstone').length
+    assert.equal(later, 100, '抖动上限到齐后应全部到期')
+  })
+
   ta('RSS测活：DNS解析失败与私网拒绝必须分开（原合并成 blocked/私网文案）', async () => {
     const orig = { resolve: net.resolveHostIps, rl: net.rateLimitAcquire, fetch: net.fetchWithTimeout }
     net.rateLimitAcquire = async () => {}
