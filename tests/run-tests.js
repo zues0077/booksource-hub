@@ -9,6 +9,7 @@ const rule = require('../src/core/ruleEngine')
 const checker = require('../src/core/checker')
 const collector = require('../src/core/collector')
 const rssChecker = require('../src/core/rssChecker')
+const rssCheckBatch = require('../src/core/rssCheckBatch')
 const ruleChecker = require('../src/core/ruleChecker')
 const schedulerLib = require('../src/core/scheduler')
 const checkPlan = require('../src/core/checkPlan')
@@ -2344,6 +2345,129 @@ ta('RSS修复：checkRssOne 顶层兜底——内部异常转 invalid 不冒泡'
   assert.ok(/规则解析异常|异常/.test(r.detail), 'detail 应说明异常，实际 ' + r.detail)
   assert.ok(!/192\.168\.|\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/.test(r.detail), 'detail 不应含真实IP')
 })
+
+  ta('订阅测活分批：锁外测活、锁内短写回——长任务期间管理写操作能插进锁', async () => {
+    // 场景：3 条订阅、每批 1 条、checkOne 各耗 60ms（模拟网络）；期间另发一个 withLock('write:all') 写操作
+    let pool = [
+      { sourceUrl: 'u1', sourceName: 'A' },
+      { sourceUrl: 'u2', sourceName: 'B' },
+      { sourceUrl: 'u3', sourceName: 'C' }
+    ]
+    const lockHoldMs = []
+    let markDoneAt = 0
+    let r
+    const p = rssCheckBatch.runBatched({
+      loadPool: () => pool,
+      savePool: arr => { pool = arr },
+      withLock: fn => withLock('write:all', async () => {
+        const t0 = Date.now()
+        try { return await fn() } finally { lockHoldMs.push(Date.now() - t0) }
+      }),
+      checkOne: async () => { await new Promise(res => setTimeout(res, 60)); return { status: 'ok', ruleHash: 'h' } },
+      cfg: {}, batchSize: 1, pauseMs: 5
+    })
+    // 任务开始 30ms 后插一个管理写操作（必须能立刻拿到锁，不被整批测活阻塞）
+    await new Promise(res => setTimeout(res, 30))
+    await withLock('write:all', async () => {
+      const s = pool.find(x => x.sourceUrl === 'u1')
+      if (s) s._meta = Object.assign({}, s._meta, { manual: { disabled: true } })
+      markDoneAt = Date.now()
+    })
+    r = await p
+    assert.equal(r.checked, 3, '3 条都测到')
+    assert.equal(r.batches, 3, 'batchSize=1 → 3 批')
+    assert.ok(markDoneAt > 0, '管理写操作已执行')
+    // 关键断言：锁持有时长远小于任务总时长（每批只有毫秒级写回，而非整段 180ms 一体化）
+    assert.ok(Math.max(...lockHoldMs) < 30, '单次锁持有应 <30ms，实际 ' + JSON.stringify(lockHoldMs))
+    // 合并：3 条都带上测活结果，且手动停用标记没被覆盖
+    assert.equal(pool.length, 3)
+    for (const s of pool) assert.equal(s._meta.rssHealth && s._meta.rssHealth.status, 'ok', s.sourceUrl + ' 应有测活结果')
+    assert.equal(pool.find(x => x.sourceUrl === 'u1')._meta.manual.disabled, true, '期间写入的 manual.disabled 不能丢')
+  })
+
+  ta('订阅测活分批：锁内重读合并——测活期间被删的源不复活、新改分类不被覆盖', async () => {
+    let pool = [
+      { sourceUrl: 'a', sourceName: 'A', sourceGroup: '旧组' },
+      { sourceUrl: 'b', sourceName: 'B', sourceGroup: '旧组' }
+    ]
+    const p = rssCheckBatch.runBatched({
+      loadPool: () => pool,
+      savePool: arr => { pool = arr },
+      withLock: fn => withLock('write:all', fn),
+      checkOne: async () => { await new Promise(res => setTimeout(res, 30)); return { status: 'ok', ruleHash: 'h' } },
+      cfg: {}, batchSize: 1, pauseMs: 0
+    })
+    // 期间：b 被删、a 被改分类
+    await new Promise(res => setTimeout(res, 10))
+    await withLock('write:all', async () => {
+      pool = pool.filter(x => x.sourceUrl !== 'b')
+      pool.find(x => x.sourceUrl === 'a').sourceGroup = '新组'
+    })
+    await p
+    assert.equal(pool.length, 1, '被删的 b 不应被合并复活')
+    assert.equal(pool[0].sourceGroup, '新组', '期间的改分类必须保留')
+    assert.equal(pool[0]._meta.rssHealth.status, 'ok', 'a 的测活结果应写入')
+  })
+
+  ta('订阅测活分批：ruleHash 不一致的旧结果不覆盖、urls 过滤（单条/limit）生效、异常转 uncheckable', async () => {
+    const pool = [{ sourceUrl: 'x', _meta: { rssHealth: { status: 'ok', ruleHash: 'new-rule' } } }]
+    const items = [{ sourceUrl: 'x', health: { status: 'dead', ruleHash: 'old-rule' } }]
+    const m = rssCheckBatch.mergeBatch(pool, items)
+    assert.equal(m.skipped, 1)
+    assert.equal(pool[0]._meta.rssHealth.status, 'ok', '旧规则结果不覆盖新规则结果')
+    // 异常隔离：checkOne 抛错 → uncheckable 落库，不影响其它条
+    let calls = 0
+    const r = await rssCheckBatch.runBatched({
+      loadPool: () => [{ sourceUrl: 'e1' }, { sourceUrl: 'e2' }],
+      savePool: () => {},
+      withLock: fn => fn(),
+      checkOne: async (s) => { calls++; if (s.sourceUrl === 'e1') throw new Error('boom'); return { status: 'ok' } },
+      cfg: {}, urls: ['e1', 'e2'], batchSize: 10, pauseMs: 0
+    })
+    assert.equal(calls, 2)
+    assert.equal(r.summary.uncheckable, 1)
+    assert.equal(r.summary.ok, 1)
+  })
+
+  ta('订阅测活分批：不传 urls 时取全池 sourceUrl 分片（池为空 → 0 批不报错）', async () => {
+    const seen = []
+    const r = await rssCheckBatch.runBatched({
+      loadPool: () => [{ sourceUrl: 'p1' }, { sourceUrl: 'p2' }, { sourceUrl: 'p3' }],
+      savePool: () => {},
+      withLock: fn => fn(),
+      checkOne: async (s) => { seen.push(s.sourceUrl); return { status: 'ok' } },
+      cfg: {}, batchSize: 2, pauseMs: 0
+    })
+    assert.deepEqual(seen, ['p1', 'p2', 'p3'])
+    assert.equal(r.batches, 2, '3 条按每批 2 条 → 2 批')
+    const r0 = await rssCheckBatch.runBatched({
+      loadPool: () => [], savePool: () => {}, withLock: fn => fn(),
+      checkOne: async () => ({ status: 'ok' }), cfg: {}
+    })
+    assert.equal(r0.checked, 0)
+    assert.equal(r0.batches, 0)
+  })
+
+  ta('订阅测活分批：进行中保护——重入直接跳过，不双倍打上游', async () => {
+    let release
+    const gate = new Promise(res => { release = res })
+    const p1 = rssCheckBatch.runBatched({
+      loadPool: () => [{ sourceUrl: 'z1' }], savePool: () => {}, withLock: fn => fn(),
+      checkOne: async () => { await gate; return { status: 'ok' } }, cfg: {}
+    })
+    await new Promise(res => setTimeout(res, 5))
+    assert.equal(rssCheckBatch.isRunning(), true, '首轮应标记进行中')
+    const r2 = await rssCheckBatch.runBatched({
+      loadPool: () => [{ sourceUrl: 'z1' }], savePool: () => {}, withLock: fn => fn(),
+      checkOne: async () => ({ status: 'ok' }), cfg: {}
+    })
+    assert.equal(r2.skipped, 'inflight', '重入应被跳过')
+    assert.equal(r2.checked, 0)
+    release()
+    const r1 = await p1
+    assert.equal(r1.checked, 1)
+    assert.equal(rssCheckBatch.isRunning(), false, '结束后标记要释放（否则后续全被跳过）')
+  })
 
 // 统一执行异步断言
 ;(async () => {

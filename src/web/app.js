@@ -546,7 +546,8 @@
   $('subCheck').onclick = async e => {
     e.target.disabled = true; toast('开始测活订阅源…')
     const r = await api.checkRss({})
-    toast(r.ok ? `完成：${JSON.stringify(r.summary || {})}` : ('失败：' + r.error))
+    if (r.skipped === 'inflight') toast('已有测活在跑，请稍后')
+    else toast(r.ok ? `完成：${JSON.stringify(r.summary || {})}` : ('失败：' + r.error))
     e.target.disabled = false; loadSubs()
   }
 

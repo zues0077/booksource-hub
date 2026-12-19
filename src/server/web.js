@@ -16,6 +16,7 @@ const dedupe = require('../core/dedupe')
 const checker = require('../core/checker')
 const checkPlan = require('../core/checkPlan')
 const rssChecker = require('../core/rssChecker')
+const rssCheckBatch = require('../core/rssCheckBatch')
 const ruleChecker = require('../core/ruleChecker')
 const publisher = require('../core/publisher')
 const scheduler = require('../core/scheduler')
@@ -1073,37 +1074,24 @@ const routes = {
 
   'POST /api/check/rss': async (req) => {
     const body = await readBody(req)
-    return withLock('write:all', async () => {
-      const all = store.loadPool('subscriptions')
-      let targets = all
+    // 分批：锁外测活、锁内毫秒级合并写回，避免整池 2820 条测活把 write:all 锁握死（管理接口全队列）
+    let urls
+    if (body.id || body.limit) {
+      let targets = store.loadPool('subscriptions')
       if (body.id) targets = targets.filter(s => s.sourceUrl === body.id)
       if (body.limit) targets = targets.slice(0, Number(body.limit))
-      let checked = 0
-      const summary = {}
-      for (const s of targets) {
-        s._meta = s._meta || {}
-        let r
-        try {
-          r = await rssChecker.checkRssOne(s, cfg.check)
-        } catch (e) {
-          // 单条测活异常只影响自己：转成 uncheckable 直接落库，绝不中断整批
-          r = { status: 'uncheckable', detail: sanitizeDetail('测活异常: ' + String(e && e.message || e).slice(0, 80)), checkedAt: Date.now() }
-          checked++
-          summary[r.status] = (summary[r.status] || 0) + 1
-          s._meta.rssHealth = r
-          if (cfg.check.jitterMs) await new Promise(res => setTimeout(res, Math.floor(Math.random() * cfg.check.jitterMs)))
-          continue
-        }
-        checked++
-        summary[r.status] = (summary[r.status] || 0) + 1
-        // 防旧结果覆盖：ruleHash/sortUrlHash 一致才写
-        const prev = s._meta.rssHealth || {}
-        if (!prev.ruleHash || prev.ruleHash === r.ruleHash) s._meta.rssHealth = r
-        if (cfg.check.jitterMs) await new Promise(res => setTimeout(res, Math.floor(Math.random() * cfg.check.jitterMs)))
-      }
-      store.savePool('subscriptions', all)
-      return { ok: true, checked, summary }
+      urls = targets.map(s => s.sourceUrl).filter(Boolean)
+    }
+    const r = await rssCheckBatch.runBatched({
+      loadPool: () => store.loadPool('subscriptions'),
+      savePool: arr => store.savePool('subscriptions', arr),
+      withLock: fn => withLock('write:all', fn),
+      checkOne: (s, c) => rssChecker.checkRssOne(s, c),
+      cfg: cfg.check,
+      urls,
+      jitterMs: cfg.check.jitterMs
     })
+    return { ok: true, checked: r.checked, summary: r.summary, skipped: r.skipped || undefined }
   },
 
   'POST /api/check/rules': async (req) => {
@@ -1284,24 +1272,16 @@ function buildSchedulerTasks() {
       store.savePool('sources', pool)
       log.pushLog({ module: '自动测活', level: 'info', msg: `本批 ${targets.length} 条：${JSON.stringify(summary)}` })
     }),
-    checkRss: async () => withLock('write:all', async () => {
-      const pool = store.loadPool('subscriptions')
-      for (const s of pool) {
-        s._meta = s._meta || {}
-        let r
-        try {
-          r = await rssChecker.checkRssOne(s, cfg.check)
-        } catch (e) {
-          // 单条异常隔离：坏源只标记自己，不让整批 task 抛异常（否则调度器 fails++ 且全批不落库）
-          r = { status: 'uncheckable', detail: sanitizeDetail('测活异常: ' + String(e && e.message || e).slice(0, 80)), checkedAt: Date.now() }
-          s._meta.rssHealth = r
-          continue
-        }
-        const prev = s._meta.rssHealth || {}
-        if (!prev.ruleHash || prev.ruleHash === r.ruleHash) s._meta.rssHealth = r
-      }
-      store.savePool('subscriptions', pool)
-    }),
+    // 订阅测活：分批 + 锁外测活/锁内短写回（原整池串行持 write:all 20+ 分钟，堵死全部写接口）
+    checkRss: async () => {
+      await rssCheckBatch.runBatched({
+        loadPool: () => store.loadPool('subscriptions'),
+        savePool: arr => store.savePool('subscriptions', arr),
+        withLock: fn => withLock('write:all', fn),
+        checkOne: (s, c) => rssChecker.checkRssOne(s, c),
+        cfg: cfg.check
+      })
+    },
     publish: async () => withLock('write:all', async () => { publisher.publishAll() })
   }
 }
