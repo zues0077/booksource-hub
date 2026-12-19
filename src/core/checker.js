@@ -462,7 +462,109 @@ function detectStaticList(primaryBooks, probeBooks, cfg) {
   return { staticSuspect: overlap >= 0.9, overlap: Number(overlap.toFixed(3)) }
 }
 
-/** 全链路：对第一本书做 详情→目录→正文 验证 */
+/**
+ * 正文质量判定（纯函数，判据抄 WinsPan/reader-source-hub checker/quality.mjs）。
+ * 返回 '' 表示通过，否则返回稳定 reason 码（写进 evidence.failureReason）：
+ *   content_empty / content_garbled / content_font_obfuscated / content_blocked
+ *   / content_too_short / content_low_cjk
+ * 铁律：这只是「质量不足 → 降级为 weak」，绝不用来判 dead。
+ */
+function contentProblem(text, minChars = 300) {
+  const stripped = String(text == null ? '' : text).replace(/\s+/g, '')
+  if (!stripped) return 'content_empty'
+  // 乱码：典型「锟斤拷」或 3 个以上替换符 �
+  if (stripped.includes('锟斤拷')) return 'content_garbled'
+  const repl = stripped.split('\uFFFD').length - 1
+  if (repl >= 3) return 'content_garbled'
+  // 字体混淆：私用区字符（U+E000–U+F8FF）占比 > 1%
+  const pua = stripped.split('').filter(ch => { const c = ch.charCodeAt(0); return c >= 0xE000 && c <= 0xF8FF }).length
+  if (pua / stripped.length > 0.01) return 'content_font_obfuscated'
+  // 短文本 + 命中拦截词 → 疑似锁章/拦截页（长文里出现 VIP 等字样不误判）
+  // 拦截词用「空白折叠成单空格」的文本匹配，避免 "Just a moment" 这类带空格词因去空白后失配
+  const spaced = String(text == null ? '' : text).replace(/\s+/g, ' ')
+  const BLOCK_RE = /请先登录|VIP|订阅本章|购买本章|充值|余额不足|付费章节|正在手打|内容更新中|请稍后|请刷新|防采集|访问频繁|验证码|Just a moment|Cloudflare|Access Denied|403 Forbidden|404 Not Found/i
+  if (stripped.length < 1000 && BLOCK_RE.test(spaced)) return 'content_blocked'
+  const min = Number(minChars) > 0 ? Number(minChars) : 300
+  if (stripped.length < min) return 'content_too_short'
+  // 去标点/符号/数字后，CJK 汉字占比 < 50% → 中文比例过低
+  const core = stripped.replace(/[\p{P}\p{S}\d]/gu, '')
+  const cjk = core.split('').filter(ch => { const c = ch.charCodeAt(0); return (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF) }).length
+  if (!core.length || cjk / core.length < 0.5) return 'content_low_cjk'
+  return ''
+}
+
+/**
+ * 目录质量判定（纯函数）。返回 '' 通过，或 toc_empty / toc_too_short / toc_url_duplicate / toc_title_duplicate。
+ * chapters 每项可为字符串（标题）或对象 {title|name|chapterName, url|chapterUrl|href}。
+ * 门槛按「有效值条数」算，避免个别条目缺字段造成误报。
+ */
+function tocProblem(chapters, minCount = 10) {
+  const list = Array.isArray(chapters) ? chapters : []
+  if (!list.length) return 'toc_empty'
+  const min = Number(minCount) > 0 ? Number(minCount) : 10
+  if (list.length < min) return 'toc_too_short'
+  const urls = list.map(c => (c && typeof c === 'object') ? String(c.url || c.chapterUrl || c.href || '') : '')
+    .map(s => s.trim()).filter(Boolean)
+  if (urls.length && new Set(urls).size < urls.length * 0.9) return 'toc_url_duplicate'
+  const titles = list.map(c => (c && typeof c === 'object')
+    ? String(c.title || c.name || c.chapterName || '')
+    : String(c == null ? '' : c)).map(s => s.trim()).filter(Boolean)
+  if (titles.length && new Set(titles).size < titles.length * 0.7) return 'toc_title_duplicate'
+  return ''
+}
+
+/**
+ * 三章正文互斥判定（纯函数）：去空白后取前 200 字，任意两份相同即 false。
+ * 防「所有章节都返回同一段公共内容」的假活。少于 2 份时无从比较，返回 true。
+ */
+function distinctContents(texts) {
+  const list = Array.isArray(texts) ? texts : []
+  const heads = list.map(t => String(t == null ? '' : t).replace(/\s+/g, '').slice(0, 200))
+  if (heads.length < 2) return true
+  return new Set(heads).size === heads.length
+}
+
+/** 相对章节链接转绝对（只保留 http/https），解析失败的丢弃 */
+function absolutizeUrls(list, base) {
+  const out = []
+  for (const raw of list || []) {
+    let u = String(raw || '').trim()
+    if (!u) continue
+    if (/^\/\//.test(u)) u = 'https:' + u
+    try { u = new URL(u, base).href } catch (e) { continue }
+    if (/^https?:\/\//i.test(u)) out.push(u)
+  }
+  return out
+}
+
+/**
+ * 章节 URL 抽取（按 ruleEngine 现有能力，能取多少取多少，取不到返回 []）。
+ *  - JSON 源：chapterList 返回对象数组时取其 url 字段；
+ *  - HTML 源：借 ruleEngine 的 cssSelect 属性分支，用「chapterList 选择器 + @href」取 href 列表。
+ */
+function extractChapterUrls(detailText, tocRule, chapters, baseUrl) {
+  if (Array.isArray(chapters) && chapters.some(c => c && typeof c === 'object')) {
+    const fromObj = []
+    for (const c of chapters) {
+      const u = c && (c.url || c.chapterUrl || c.href || '')
+      if (u) fromObj.push(String(u))
+    }
+    if (fromObj.length) return absolutizeUrls(fromObj, baseUrl)
+  }
+  const listExpr = String(tocRule.chapterList || tocRule.bookList || tocRule.chapterListCss || '').trim()
+  if (!listExpr) return []
+  const urlRule = String(tocRule.chapterUrl || '').trim()
+  const attr = /^@[A-Za-z][\w-]*$/.test(urlRule) ? urlRule : '@href'
+  let v
+  try { v = rule.applyRule(detailText, listExpr + attr) } catch (e) { v = undefined }
+  if (!v || v.__unsupported) return []
+  const arr = (Array.isArray(v) ? v : [v])
+    .map(x => String(x == null ? '' : x).trim())
+    .filter(x => x && !/^(javascript:|#)/i.test(x))
+  return arr.length ? absolutizeUrls(arr, baseUrl) : []
+}
+
+/** 全链路：对第一本书做 详情→目录→三章正文 验证（正文质量不过只降 weak，绝不判 dead） */
 async function fullChainCheck(source, firstBook, cfg) {
   if (!firstBook || !firstBook.bookUrl) return { status: 'weak', detail: '无 bookUrl，跳过全链路' }
   let url = firstBook.bookUrl
@@ -477,6 +579,8 @@ async function fullChainCheck(source, firstBook, cfg) {
   const rules = source.ruleBookInfo || {}
   const tocRule = source.ruleToc || {}
   const contentRule = source.ruleContent || {}
+  const tmo = Number(cfg && cfg.timeoutMs) || 15000
+  const UA = { 'User-Agent': 'Mozilla/5.0 (Linux; Android 12)' }
 
   // 详情（简化：只做可达性 + 规则提取尝试）
   let detailText
@@ -485,27 +589,119 @@ async function fullChainCheck(source, firstBook, cfg) {
     const resolved = await net.resolveHostIps(host)
     if (resolved.ok && resolved.ips.some(net.isPrivateIp)) return { status: 'blocked', detail: '详情目标私网，拒绝' }
     await net.rateLimitAcquire(host)
-    const res = await net.fetchWithTimeout(url, { headers: { 'User-Agent': 'Mozilla/5.0 (Linux; Android 12)' } }, Number(cfg.timeoutMs) || 15000)
+    const res = await net.fetchWithTimeout(url, { headers: UA }, tmo)
     if (!res.ok) return { status: 'weak', detail: '详情 HTTP ' + res.status, steps }
-    detailText = await net.readText(res, Number(cfg.timeoutMs) || 15000)
+    detailText = await net.readText(res, tmo)
     steps.push({ step: 'detail', ok: true, len: detailText.length })
   } catch (e) { return { status: 'weak', detail: '详情失败: ' + String(e.message).slice(0, 60), steps } }
 
-  // 目录章节数
+  // 目录章节数（原有 tocMinChapters 门槛逻辑保留）
   const chapterRules = tocRule.chapterList || tocRule.bookList || tocRule.chapterListCss || ''
   const chapters = rule.applyRule(detailText, chapterRules)
-  const chapterCount = Array.isArray(chapters) ? chapters.length : (chapters ? 1 : 0)
+  const chaptersArr = Array.isArray(chapters) ? chapters : (chapters ? [chapters] : [])
+  const chapterCount = chaptersArr.length
   const need = Number(cfg.tocMinChapters) || 10
   if (chapterCount < need) {
     return { status: 'weak', detail: `目录仅 ${chapterCount} 章（<${need}，未达全链路门槛）`, steps: steps.concat([{ step: 'toc', count: chapterCount }]) }
   }
+
+  // 章节 URL：按 ruleEngine 现有能力取，取不到不判死（只 weak）
+  const chapterUrls = extractChapterUrls(detailText, tocRule, chaptersArr, url)
+
+  // 目录质量（额外）：URL/标题大量重复 → weak（reason: toc_duplicate）
+  const tocItems = chaptersArr.map((c, i) => (c && typeof c === 'object')
+    ? { title: c.title || c.name || c.chapterName || '', url: c.url || c.chapterUrl || c.href || chapterUrls[i] || '' }
+    : { title: String(c == null ? '' : c), url: chapterUrls[i] || '' })
+  const tocProb = tocProblem(tocItems, need)
+  if (tocProb === 'toc_url_duplicate' || tocProb === 'toc_title_duplicate') {
+    return {
+      status: 'weak',
+      detail: sanitizeDetail(`目录质量不足：${tocProb === 'toc_url_duplicate' ? '章节地址大量重复' : '章节标题大量重复'}（共 ${chapterCount} 章）`),
+      evidence: { failureReason: 'toc_duplicate', tocProblem: tocProb, chapterCount },
+      steps: steps.concat([{ step: 'toc', ok: false, count: chapterCount, tocProblem: tocProb }])
+    }
+  }
   steps.push({ step: 'toc', ok: true, count: chapterCount })
 
-  // 正文（取第一章链接，简化：用目录首个 URL）
-  const firstChapter = Array.isArray(chapters) ? chapters[0] : null
-  if (!firstChapter) return { status: 'weak', detail: '无章节链接', steps }
+  if (!chapterUrls.length) {
+    return { status: 'weak', detail: '取不到章节链接，正文无法校验', evidence: { failureReason: 'content_no_chapter_url', chapterCount }, steps }
+  }
 
-  return { status: 'ok', detail: `全链路通过：目录 ${chapterCount} 章`, steps }
+  // 正文规则（ruleContent.content；也兼容 ruleContent 直接是字符串）
+  const contentExpr = typeof source.ruleContent === 'string'
+    ? source.ruleContent
+    : String((contentRule && contentRule.content) || '')
+  if (!contentExpr) {
+    return { status: 'weak', detail: '书源缺正文规则，正文无法校验', evidence: { failureReason: 'content_no_rule', chapterCount }, steps }
+  }
+
+  // 三章抽样：首章 / 中间章 / 末章（索引去重），每章最多一次请求，整段受一个 timeoutMs 约束
+  const idxs = []
+  const pushIdx = i => { if (i >= 0 && i < chapterUrls.length && !idxs.includes(i)) idxs.push(i) }
+  pushIdx(0); pushIdx(Math.floor(chapterUrls.length / 2)); pushIdx(chapterUrls.length - 1)
+
+  const minChars = Number(cfg && cfg.contentMinChars) || 300
+  const deadline = Date.now() + Math.max(1000, tmo)
+  const texts = []
+  let failure = null
+
+  try {
+    for (const idx of idxs) {
+      const chapUrl = chapterUrls[idx]
+      const remain = deadline - Date.now()
+      if (remain <= 200) { failure = failure || { code: 'content_fetch_failed', detail: '正文校验超时' }; break }
+      let host
+      try { host = new URL(chapUrl).hostname } catch (e) { continue }
+      const resolved = await net.resolveHostIps(host)
+      if (resolved.ok && resolved.ips.some(net.isPrivateIp)) {
+        failure = failure || { code: 'content_fetch_failed', detail: '章节目标私网，跳过' }
+        continue
+      }
+      await net.rateLimitAcquire(host)
+      let res
+      try { res = await net.fetchWithTimeout(chapUrl, { headers: UA }, Math.min(tmo, remain)) }
+      catch (e) { failure = failure || { code: 'content_fetch_failed', detail: '正文请求失败: ' + String(e.message || e).slice(0, 60) }; continue }
+      if (!res || !res.ok) { failure = failure || { code: 'content_fetch_failed', detail: '正文 HTTP ' + (res && res.status) }; continue }
+      let html
+      try { html = await net.readText(res, Math.min(tmo, remain)) } catch (e) { html = '' }
+      let v
+      try { v = rule.applyRule(html, contentExpr) } catch (e) { v = undefined }
+      if (v && v.__unsupported) { failure = failure || { code: 'content_unsupported', detail: '正文规则含 JS，引擎无法执行' }; break }
+      const txt = Array.isArray(v) ? v.join('\n') : (v == null ? '' : String(v))
+      const prob = contentProblem(txt, minChars)
+      if (prob) { failure = failure || { code: prob }; break }
+      texts.push(txt)
+    }
+  } catch (e) {
+    failure = failure || { code: 'content_fetch_failed', detail: String(e.message || e).slice(0, 60) }
+  }
+
+  if (failure) {
+    const detail = failure.detail || ('正文校验未通过（' + failure.code + '）')
+    return {
+      status: 'weak',
+      detail: sanitizeDetail(detail),
+      evidence: { failureReason: failure.code, chapterCount, sampled: texts.length },
+      steps: steps.concat([{ step: 'content', ok: false, code: failure.code }])
+    }
+  }
+  if (texts.length < 2) {
+    return {
+      status: 'weak', detail: '正文抽样不足 2 章，无法校验互斥',
+      evidence: { failureReason: 'content_fetch_failed', chapterCount, sampled: texts.length },
+      steps: steps.concat([{ step: 'content', ok: false, code: 'content_fetch_failed' }])
+    }
+  }
+  if (!distinctContents(texts)) {
+    return {
+      status: 'weak', detail: '各章正文前 200 字相同（疑似返回同一段公共内容）',
+      evidence: { failureReason: 'content_duplicate', chapterCount, sampled: texts.length },
+      steps: steps.concat([{ step: 'content', ok: false, code: 'content_duplicate' }])
+    }
+  }
+
+  steps.push({ step: 'content', ok: true, sampled: texts.length })
+  return { status: 'ok', detail: `全链路通过：目录 ${chapterCount} 章，正文 ${texts.length} 章校验通过`, steps }
 }
 
 /**
@@ -698,4 +894,4 @@ async function checkAll(sources, cfg, kwConfig, onResult) {
   return results
 }
 
-module.exports = { checkOne, checkAll, applyHealth, detectStaticList, backoffHours, precheck, doSearch, fullChainCheck, resolveMediaType, classifyFailure, jsDomainFallback, fastScan, tcpProbe, STATUS_RANK, VERIFIED, COOL_DOWN_HOURS, isSwitchableFailure }
+module.exports = { checkOne, checkAll, applyHealth, detectStaticList, backoffHours, precheck, doSearch, fullChainCheck, resolveMediaType, classifyFailure, jsDomainFallback, fastScan, tcpProbe, STATUS_RANK, VERIFIED, COOL_DOWN_HOURS, isSwitchableFailure, contentProblem, tocProblem, distinctContents, extractChapterUrls }

@@ -3183,6 +3183,177 @@ console.log('\n隐私防护:')
     assert.equal(hitKind, 'sources', '第一条命中即停，不应同时进订阅池')
   })
 
+  console.log('正文质量 contentProblem（纯函数，只降 weak 不判 dead）:')
+  t('contentProblem：正常中文正文 → 空串（通过）', () => {
+    const good = '少年站在山巅，望着远方连绵起伏的山峦，心中涌起一股豪情，他知道从今天起自己的命运将彻底改变。'.repeat(20)
+    assert.equal(checker.contentProblem(good), '')
+  })
+  t('contentProblem：空 / 纯空白 → content_empty', () => {
+    assert.equal(checker.contentProblem(''), 'content_empty')
+    assert.equal(checker.contentProblem('   \n\t  '), 'content_empty')
+    assert.equal(checker.contentProblem(null), 'content_empty')
+  })
+  t('contentProblem：含锟斤拷 → content_garbled', () => {
+    assert.equal(checker.contentProblem('这是一段正常文字'.repeat(40) + '锟斤拷'), 'content_garbled')
+  })
+  t('contentProblem：3 个以上 � → content_garbled', () => {
+    assert.equal(checker.contentProblem('正常内容'.repeat(40) + '\uFFFD\uFFFD\uFFFD'), 'content_garbled')
+  })
+  t('contentProblem：私用区字符占比>1% → content_font_obfuscated', () => {
+    const pua = '\uE000'.repeat(60)
+    assert.equal(checker.contentProblem('中'.repeat(400) + pua), 'content_font_obfuscated')
+  })
+  t('contentProblem：短文本命中拦截词 → content_blocked', () => {
+    assert.equal(checker.contentProblem('请先登录后阅读本章内容'), 'content_blocked')
+    assert.equal(checker.contentProblem('VIP章节，请购买本章'), 'content_blocked')
+    assert.equal(checker.contentProblem('Just a moment...'), 'content_blocked')
+  })
+  t('contentProblem：长文本里出现 VIP 字样不误判 blocked', () => {
+    const longText = '他说的这句话让所有人都愣住了，没有人想到会是这样的答案。'.repeat(40) + 'VIP'
+    assert.notEqual(checker.contentProblem(longText), 'content_blocked')
+  })
+  t('contentProblem：长度不足 minChars → content_too_short', () => {
+    assert.equal(checker.contentProblem('短'.repeat(50)), 'content_too_short')
+  })
+  t('contentProblem：中文比例过低 → content_low_cjk', () => {
+    const ascii = 'abcdefghij'.repeat(40) // 400 个英文字母，无 CJK
+    assert.equal(checker.contentProblem(ascii), 'content_low_cjk')
+  })
+
+  console.log('目录质量 tocProblem:')
+  const mkChaps = n => Array.from({ length: n }, (_, i) => ({ title: '第' + (i + 1) + '章 标题' + (i + 1), url: '/c/' + (i + 1) }))
+  t('tocProblem：正常 12 章不重复 → 空串（通过）', () => {
+    assert.equal(checker.tocProblem(mkChaps(12)), '')
+  })
+  t('tocProblem：空目录 → toc_empty', () => {
+    assert.equal(checker.tocProblem([]), 'toc_empty')
+    assert.equal(checker.tocProblem(null), 'toc_empty')
+  })
+  t('tocProblem：少于门槛(10) → toc_too_short', () => {
+    assert.equal(checker.tocProblem(mkChaps(5)), 'toc_too_short')
+  })
+  t('tocProblem：章节 URL 大量重复 → toc_url_duplicate', () => {
+    const ch = Array.from({ length: 12 }, (_, i) => ({ title: '第' + i + '章', url: '/c/same' }))
+    assert.equal(checker.tocProblem(ch), 'toc_url_duplicate')
+  })
+  t('tocProblem：章节标题大量重复 → toc_title_duplicate', () => {
+    const ch = Array.from({ length: 12 }, (_, i) => ({ title: '重复标题', url: '/c/' + i }))
+    assert.equal(checker.tocProblem(ch), 'toc_title_duplicate')
+  })
+  t('tocProblem：字符串数组章节（无 url 字段）不误报 URL 重复', () => {
+    const ch = Array.from({ length: 12 }, (_, i) => '第' + i + '章 唯一标题' + i)
+    assert.equal(checker.tocProblem(ch), '')
+  })
+
+  console.log('三章互斥 distinctContents:')
+  t('distinctContents：三章内容不同 → true', () => {
+    assert.equal(checker.distinctContents(['第一章正文内容甲', '第二章正文内容乙', '第三章正文内容丙']), true)
+  })
+  t('distinctContents：三章内容相同 → false', () => {
+    const same = '这是一段所有章节都返回的公共内容'
+    assert.equal(checker.distinctContents([same, same, same]), false)
+  })
+  t('distinctContents：前200字相同（后面不同）也判 false', () => {
+    const base = '前'.repeat(250)
+    assert.equal(checker.distinctContents([base + '甲', base + '乙']), false)
+  })
+  t('distinctContents：仅1份无从比较 → true', () => {
+    assert.equal(checker.distinctContents(['只有一份']), true)
+  })
+
+  console.log('fullChainCheck 正文质量（mock 网络，不联网）:')
+  // 内联异步执行器：本段在统一 asyncTests 循环之后，ta 不会再被消费，故直接 await 执行
+  async function rt(name, fn) {
+    try { await fn(); console.log('  ✓ ' + name); pass++ }
+    catch (e) { console.log('  ✗ ' + name + ' → ' + e.message); fail++ }
+  }
+  const fccSrc = (over = {}) => Object.assign({
+    bookSourceUrl: 'https://fcc.example.com',
+    bookSourceName: 'FCC测试源',
+    ruleBookInfo: {},
+    // ruleEngine 的 cssSelect 只支持 .class / #id / tag 三种简写，不支持后代选择器 → 测试用 'a'
+    ruleToc: { chapterList: 'a' },
+    ruleContent: { content: '.reader-content@text' },
+  }, over)
+  const fccBook = { bookUrl: 'https://fcc.example.com/book/1', name: '测试书' }
+  const detailHtml = '<h1>测试书</h1><a href="/ch/1">第1章</a>'
+  const chapsHtml = Array.from({ length: 12 }, (_, i) => `<a href="/ch/${i + 1}">第${i + 1}章 标题${i + 1}</a>`).join('')
+  const detailWithChaps = '<div class="chapter-all">' + chapsHtml + '</div>'
+  const goodContent = i => '<article class="reader-content"><p>' + ('第' + i + '章正文，故事从这里开始，少年踏上旅途，前路漫漫。'.repeat(30)) + '</p></article>'
+
+  function withFccMock(netPatch, fn) {
+    const orig = { resolve: net.resolveHostIps, rl: net.rateLimitAcquire, fetch: net.fetchWithTimeout, read: net.readText }
+    net.resolveHostIps = async () => ({ ok: true, ips: ['8.8.8.8'] })
+    net.rateLimitAcquire = async () => {}
+    try { net.resolveHostIps = netPatch.resolve || net.resolveHostIps; net.fetchWithTimeout = netPatch.fetch; net.readText = netPatch.read } catch (e) {}
+    const restore = () => { net.resolveHostIps = orig.resolve; net.rateLimitAcquire = orig.rl; net.fetchWithTimeout = orig.fetch; net.readText = orig.read }
+    return Promise.resolve().then(fn).finally(restore)
+  }
+
+  await rt('fullChainCheck：正文正常 → ok（含目录章数与正文校验）', async () => {
+    await withFccMock({
+      fetch: async (u) => ({ status: 200, ok: true, __u: u }),
+      read: async (res) => {
+        const u = String(res && res.__u || '')
+        if (u.includes('/book/1')) return detailWithChaps
+        const m = u.match(/\/ch\/(\d+)/)
+        return goodContent(m ? m[1] : '1')
+      }
+    }, async () => {
+      const r = await checker.fullChainCheck(fccSrc(), fccBook, { timeoutMs: 800, tocMinChapters: 10, contentMinChars: 300 })
+      assert.equal(r.status, 'ok', '正文正常应判 ok：' + JSON.stringify(r))
+      assert.ok(/全链路通过/.test(r.detail), 'detail 应写全链路通过')
+      assert.ok(/正文/.test(r.detail), 'detail 应含正文校验结果')
+    })
+  })
+
+  await rt('fullChainCheck：正文为空 → weak + content_empty，不判 dead', async () => {
+    await withFccMock({
+      fetch: async (u) => ({ status: 200, ok: true, __u: u }),
+      read: async (res) => String(res && res.__u || '').includes('/book/1') ? detailWithChaps : '<div></div>'
+    }, async () => {
+      const r = await checker.fullChainCheck(fccSrc(), fccBook, { timeoutMs: 800, tocMinChapters: 10, contentMinChars: 300 })
+      assert.equal(r.status, 'weak', '正文空必须判 weak 不是 dead')
+      assert.equal(r.evidence && r.evidence.failureReason, 'content_empty')
+    })
+  })
+
+  await rt('fullChainCheck：正文乱码 → weak + content_garbled', async () => {
+    await withFccMock({
+      fetch: async (u) => ({ status: 200, ok: true, __u: u }),
+      read: async (res) => String(res && res.__u || '').includes('/book/1') ? detailWithChaps
+        : '<article class="reader-content"><p>' + ('锟斤拷文本'.repeat(60)) + '</p></article>'
+    }, async () => {
+      const r = await checker.fullChainCheck(fccSrc(), fccBook, { timeoutMs: 800, tocMinChapters: 10, contentMinChars: 300 })
+      assert.equal(r.status, 'weak')
+      assert.equal(r.evidence && r.evidence.failureReason, 'content_garbled')
+    })
+  })
+
+  await rt('fullChainCheck：章节 URL 大量重复 → weak + toc_duplicate', async () => {
+    const dupChaps = Array.from({ length: 12 }, (_, i) => `<a href="/ch/same">第${i + 1}章 标题${i + 1}</a>`).join('')
+    await withFccMock({
+      fetch: async () => ({ status: 200, ok: true }),
+      read: async () => '<div class="chapter-all">' + dupChaps + '</div>'
+    }, async () => {
+      const r = await checker.fullChainCheck(fccSrc(), fccBook, { timeoutMs: 800, tocMinChapters: 10 })
+      assert.equal(r.status, 'weak')
+      assert.equal(r.evidence && r.evidence.failureReason, 'toc_duplicate')
+    })
+  })
+
+  await rt('fullChainCheck：三章正文完全相同 → weak + content_duplicate', async () => {
+    const same = '<article class="reader-content"><p>' + ('公共内容'.repeat(120)) + '</p></article>'
+    await withFccMock({
+      fetch: async (u) => ({ status: 200, ok: true, __u: u }),
+      read: async (res) => String(res && res.__u || '').includes('/book/1') ? detailWithChaps : same
+    }, async () => {
+      const r = await checker.fullChainCheck(fccSrc(), fccBook, { timeoutMs: 800, tocMinChapters: 10 })
+      assert.equal(r.status, 'weak')
+      assert.equal(r.evidence && r.evidence.failureReason, 'content_duplicate')
+    })
+  })
+
   console.log(`\n结果: ${pass} 通过 / ${fail} 失败`)
   process.exit(fail ? 1 : 0)
 })()
