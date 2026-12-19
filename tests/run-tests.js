@@ -2469,6 +2469,100 @@ ta('RSS修复：checkRssOne 顶层兜底——内部异常转 invalid 不冒泡'
     assert.equal(rssCheckBatch.isRunning(), false, '结束后标记要释放（否则后续全被跳过）')
   })
 
+  // ===== 方案B：订阅源定时测活按 TTL/配额/每域限速只测到期的一批 =====
+  const mkRss = (url, status, checkedAt, extra) => ({ sourceUrl: url, _meta: { rssHealth: Object.assign({ status, checkedAt: checkedAt || 0 }, extra || {}) } })
+  ta('订阅选源B：pending 立即测、未到期 ok 跳过、过期 ok 进复检', async () => {
+    const now = 1700000000000
+    const pool = [
+      mkRss('https://a.com/1', 'pending', 0),
+      mkRss('https://b.com/2', 'ok', now - 2 * 86400000),
+      mkRss('https://c.com/3', 'ok', now - 8 * 86400000)
+    ]
+    const picked = rssCheckBatch.selectRssTargets(pool, { batchSize: 10 }, now)
+    const urls = picked.map(s => s.sourceUrl)
+    assert.ok(urls.includes('https://a.com/1'), 'pending 应入选')
+    assert.ok(!urls.includes('https://b.com/2'), '2天前 ok 未过期不应入选')
+    assert.ok(urls.includes('https://c.com/3'), '8天前 ok 应过期入选')
+  })
+  ta('订阅选源B：领取冷却 nextCheckAt 未到不重复选；冷却可配', async () => {
+    const now = 1700000000000
+    const pool = [
+      mkRss('https://a.com/1', 'pending', 0, { nextCheckAt: now + 3600000 }),
+      mkRss('https://b.com/2', 'pending', 0, { nextCheckAt: now - 1 })
+    ]
+    const picked = rssCheckBatch.selectRssTargets(pool, { batchSize: 10 }, now)
+    assert.deepEqual(picked.map(s => s.sourceUrl), ['https://b.com/2'], '冷却中的不选')
+    rssCheckBatch.markRssClaimed([pool[1]], now, 12 * 3600000)
+    assert.equal(pool[1]._meta.rssHealth.nextCheckAt, now + 12 * 3600000, '领取写入冷却')
+    assert.equal(pool[1]._meta.health, undefined, '不应误写书源的 health 字段')
+    assert.equal(rssCheckBatch.selectRssTargets(pool, { batchSize: 10 }, now + 1000).length, 0, '领取后冷却期内不再选')
+  })
+  ta('订阅选源B：单域每批上限 + 每域每日上限生效', async () => {
+    const now = 1700000000000
+    const dk = checkPlan.dayKey(now)
+    const pool = []
+    for (let i = 0; i < 30; i++) pool.push(mkRss('https://same.com/' + i, 'pending', 0))
+    for (let i = 0; i < 30; i++) pool.push(mkRss('https://other.com/' + i, 'pending', 0))
+    const picked = rssCheckBatch.selectRssTargets(pool, { batchSize: 40, maxPerDomainPerBatch: 5, pendingSteadyThreshold: 200 }, now)
+    assert.ok(picked.filter(s => s.sourceUrl.includes('same.com')).length <= 5, '单域每批上限')
+    assert.ok(picked.filter(s => s.sourceUrl.includes('other.com')).length <= 5, '单域每批上限')
+    // 每日上限
+    const pool2 = []
+    for (let i = 0; i < 30; i++) pool2.push(mkRss('https://cap.com/' + i, 'pending', 0, { claimDay: dk, claimCount: 3 }))
+    for (let i = 0; i < 30; i++) pool2.push(mkRss('https://free.com/' + i, 'pending', 0))
+    const p2 = rssCheckBatch.selectRssTargets(pool2, { batchSize: 40, maxPerDomainPerBatch: 20, maxPerDomainPerDay: 4, pendingSteadyThreshold: 200 }, now)
+    assert.ok(p2.filter(s => s.sourceUrl.includes('cap.com')).length <= 1, '每日已领3、上限4 → 本批最多再领1')
+  })
+  ta('订阅选源B：稳态切换复检优先、pending仍最前（FIFO）', async () => {
+    const now = 1700000000000
+    const old = now - 40 * 86400000
+    const pool = [mkRss('https://dead.com/1', 'dead', old)]
+    for (let i = 0; i < 30; i++) pool.push(mkRss('https://ok.com/' + i, 'ok', old))
+    pool.push(mkRss('https://pend.com/1', 'pending', 0))
+    const picked = rssCheckBatch.selectRssTargets(pool, { batchSize: 10, pendingSteadyThreshold: 200 }, now)
+    assert.equal(picked[0].sourceUrl, 'https://pend.com/1', 'pending 排第一')
+    assert.ok(picked.some(s => s._meta.rssHealth.status === 'ok'), '稳态期 ok 复检应入选')
+  })
+  ta('checkPlan：healthKey 可切 rssHealth，不影响原有 health 口径', async () => {
+    const now = 1700000000000
+    const sub = mkRss('https://x.com/1', 'pending', 0)
+    assert.equal(checkPlan.dueKind(sub, {}, now), 'pending', '默认 health 字段缺省也视为 pending（兼容）')
+    const src = { bookSourceUrl: 'https://y.com/1', _meta: { health: { status: 'ok', checkedAt: now - 8 * 86400000 }, rssHealth: { status: 'pending', checkedAt: 0 } } }
+    assert.equal(checkPlan.dueKind(src, { healthKey: 'rssHealth' }, now), 'pending', 'healthKey=rssHealth 时读 rssHealth')
+    assert.equal(checkPlan.dueKind(src, {}, now), 'expiredOk', '默认仍读 health')
+  })
+
+  ta('订阅选源B：runAutoCheckBatch 全流程——只测到期且合并后保留领取字段', async () => {
+    const now = Date.now(), D = 86400000
+    let pool = [
+      { sourceUrl: 'https://f.com/1', _meta: { rssHealth: { status: 'ok', checkedAt: now - 1 * D, ruleHash: 'h' } } },
+      { sourceUrl: 'https://s.com/2', _meta: { rssHealth: { status: 'ok', checkedAt: now - 8 * D, ruleHash: 'h' } } },
+      { sourceUrl: 'https://p.com/3', _meta: { rssHealth: { status: 'pending', checkedAt: 0 } } }
+    ]
+    const seen = []
+    const r = await rssCheckBatch.runAutoCheckBatch({
+      loadPool: () => pool, savePool: arr => { pool = arr }, withLock: fn => fn(),
+      checkOne: async (s) => { seen.push(s.sourceUrl); return { status: 'ok', ruleHash: 'h', checkedAt: Date.now() } },
+      cfg: {}, rssAuto: { batchSize: 100, claimCooldownHours: 24, okTtlDays: 7, weakTtlDays: 3, deadTtlDays: 30, invalidTtlDays: 30, pendingSteadyThreshold: 200 }, now
+    })
+    assert.equal(r.picked, 2, '只选到期的 2 条（s.com + p.com）')
+    assert.deepEqual(seen.sort(), ['https://p.com/3', 'https://s.com/2'])
+    assert.equal(pool.find(x => x.sourceUrl.includes('f.com'))._meta.rssHealth.checkedAt, now - 1 * D, '未到期不动')
+    // 关键回归：合并测活结果后 nextCheckAt 必须还在（否则每域每日上限失效）
+    for (const u of seen) {
+      const h = pool.find(x => x.sourceUrl === u)._meta.rssHealth
+      assert.ok(h.nextCheckAt > now, u + ' nextCheckAt 应保留')
+      assert.equal(h.claimCount, 1, u + ' claimCount 应保留')
+    }
+    // 第二轮（刚测完，冷却中）→ 无到期
+    const r2 = await rssCheckBatch.runAutoCheckBatch({
+      loadPool: () => pool, savePool: arr => { pool = arr }, withLock: fn => fn(),
+      checkOne: async () => ({ status: 'ok', ruleHash: 'h', checkedAt: Date.now() }),
+      cfg: {}, rssAuto: { batchSize: 100, claimCooldownHours: 24, okTtlDays: 7, weakTtlDays: 3, deadTtlDays: 30, invalidTtlDays: 30, pendingSteadyThreshold: 200 }, now: Date.now() + 1000
+    })
+    assert.equal(r2.picked, 0, '冷却中不应重复选')
+  })
+
 // 统一执行异步断言
 ;(async () => {
   for (const { name, fn } of asyncTests) {

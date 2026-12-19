@@ -24,14 +24,14 @@ const DAY_MS = 86400000
 // 不参与常规轮测：引擎能力边界类（blocked 不是能力边界，是"最可能自愈"的复检对象，已移出）
 const SKIP_STATUSES = new Set(['needs_interaction', 'unsupported', 'js_error', 'uncheckable'])
 
-function health(s) { return (s && s._meta && s._meta.health) || {} }
+function health(s, key) { return (s && s._meta && s._meta[key || 'health']) || {} }
 function num(v, d) { const n = Number(v); return Number.isFinite(n) ? n : d }
 // 当天日期键（本地 YYYYMMDD）
 function dayKey(ms) { const d = new Date(ms || Date.now()); return d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate() }
 
 // 每域每日已领取次数（跨天自动归零）
-function claimedToday(s, now) {
-  const h = health(s)
+function claimedToday(s, now, key) {
+  const h = health(s, key)
   return h.claimDay === dayKey(now) ? (Number(h.claimCount) || 0) : 0
 }
 
@@ -41,7 +41,8 @@ function claimedToday(s, now) {
  */
 function dueKind(s, cfg, now) {
   now = Number(now) || Date.now()
-  const h = health(s)
+  const key = (cfg && cfg.healthKey) || 'health'
+  const h = health(s, key)
   const st = h.status || 'pending'
   // 兼容旧的嵌套 ttlDays 和新的扁平字段
   const ttl = (cfg && cfg.ttlDays) || cfg || DEFAULTS
@@ -96,7 +97,7 @@ function selectCheckTargets(pool, cfg, now) {
     const k = dueKind(s, cfg, now)
     if (k) groups[k].push(s)
   }
-  const byOld = (a, b) => (Number(health(a).checkedAt) || 0) - (Number(health(b).checkedAt) || 0)
+  const byOld = (a, b) => (Number(health(a, (cfg && cfg.healthKey) || 'health').checkedAt) || 0) - (Number(health(b, (cfg && cfg.healthKey) || 'health').checkedAt) || 0)
   for (const k of Object.keys(groups)) groups[k].sort(byOld)
 
   // 稳态判定：pending 少于阈值时切换到"复检优先"
@@ -116,9 +117,9 @@ function selectCheckTargets(pool, cfg, now) {
     let got = 0
     for (const s of arr) {
       if (got >= n || picked.length >= batchSize) break
-      const dom = facets.siteKey(s) || '_'
+      const dom = (cfg.domainOf ? cfg.domainOf(s) : facets.siteKey(s)) || '_'
       const usedBatch = domainCount.get(dom) || 0
-      const usedDay = dayCount.get(dom) || claimedToday(s, now)
+      const usedDay = dayCount.get(dom) || claimedToday(s, now, (cfg && cfg.healthKey) || 'health')
       if (usedBatch >= maxBatch || usedDay >= maxDay) continue // 该域超限，跳过换下一条
       domainCount.set(dom, usedBatch + 1)
       dayCount.set(dom, usedDay + 1)
@@ -152,15 +153,16 @@ function selectCheckTargets(pool, cfg, now) {
  * 领取标记：把选中项的 nextCheckAt 推到未来（默认 24h），防重复领取。
  * 直接改源对象的 _meta.health，调用方随后 savePool。
  */
-function markClaimed(items, now, cooldownMs) {
+function markClaimed(items, now, cooldownMs, healthKey) {
   now = Number(now) || Date.now()
   const cd = Number(cooldownMs) > 0 ? Number(cooldownMs) : 24 * 3600000
   const dk = dayKey(now)
+  const key = healthKey || 'health'
   let n = 0
   for (const s of items || []) {
     s._meta = s._meta || {}
-    s._meta.health = s._meta.health || {}
-    const h = s._meta.health
+    s._meta[key] = s._meta[key] || {}
+    const h = s._meta[key]
     h.nextCheckAt = now + cd
     // 每域每日计数：跨天归零，同天累加
     if (h.claimDay !== dk) { h.claimDay = dk; h.claimCount = 1 }

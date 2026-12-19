@@ -7,6 +7,8 @@
  * 合并按 sourceUrl 定位、沿用 ruleHash 防旧结果覆盖（与原逻辑一致）。
  */
 
+const checkPlan = require('./checkPlan')
+
 const DEFAULTS = { batchSize: 100, pauseMs: 300 }
 
 // 进行中标记：锁不再串行测活后，定时任务与手动"测活订阅源"可能重叠 → 双倍上游请求+双倍写回
@@ -33,7 +35,12 @@ function mergeBatch(pool, items) {
     const prev = s._meta.rssHealth || {}
     // 规则改过的旧结果不覆盖新规则（保留原口径）；异常兜底结果 force 直接写
     if (it.force || !prev.ruleHash || prev.ruleHash === it.health.ruleHash) {
-      s._meta.rssHealth = it.health
+      const merged = it.health
+      // 保留领取/配额字段：checkRssOne 返回的是全新 health 对象，整对象替换会把 nextCheckAt/claimDay/claimCount 冲掉，
+      // 导致"每域每日上限"跨批失效（领取计数被清零）。这三个字段只属于调度领取，不属于测活结果。
+      if (prev.nextCheckAt !== undefined) merged.nextCheckAt = prev.nextCheckAt
+      if (prev.claimDay !== undefined) { merged.claimDay = prev.claimDay; merged.claimCount = prev.claimCount }
+      s._meta.rssHealth = merged
       applied++
     } else skipped++
   }
@@ -113,4 +120,55 @@ async function runBatchedInner(o) {
   return { checked, summary, batches }
 }
 
-module.exports = { runBatched, mergeBatch, isRunning, DEFAULTS }
+/**
+ * 选订阅源这一批该测谁（方案 B）：复用 checkPlan 的分级 TTL / 配额 / 领取冷却 / 每域限速，
+ * 只是健康字段是 _meta.rssHealth 而不是 _meta.health。
+ * 返回选中的源对象数组（不修改池）。
+ */
+function selectRssTargets(pool, cfg, now) {
+  const c = Object.assign({ healthKey: 'rssHealth' }, cfg || {})
+  return checkPlan.selectCheckTargets(pool || [], c, now)
+}
+
+/** 领取标记：写到 _meta.rssHealth.nextCheckAt + 每域每日计数 */
+function markRssClaimed(items, now, cooldownMs) {
+  return checkPlan.markClaimed(items, now, cooldownMs, 'rssHealth')
+}
+
+/**
+ * 方案B 完整一轮：选到期订阅 → 锁内领取 → 分批测活合并。
+ * 返回 { picked: 选中的 sourceUrl 数, checked, summary, batches } 或 { picked: 0 }（无到期）。
+ * @param {object} o { loadPool, savePool, withLock, checkOne, cfg, rssAuto, now }
+ */
+async function runAutoCheckBatch(o) {
+  const rc = o.rssAuto || {}
+  const now = Number(o.now) || Date.now()
+  const pool = o.loadPool() || []
+  const targets = selectRssTargets(pool, Object.assign({ healthKey: 'rssHealth' }, rc), now)
+  if (!targets.length) return { picked: 0, checked: 0, summary: {}, batches: 0 }
+
+  const cooldownMs = (Number(rc.claimCooldownHours) > 0 ? Number(rc.claimCooldownHours) : 24) * 3600000
+  const urls = targets.map(t => t.sourceUrl)
+  // 锁内重读并领取：防止这期间合并写回冲掉 nextCheckAt，且只领取仍在池里的
+  await o.withLock(async () => {
+    const fresh = o.loadPool() || []
+    const byUrl = new Map(fresh.map(s => [s.sourceUrl, s]))
+    const claimed = urls.map(u => byUrl.get(u)).filter(Boolean)
+    markRssClaimed(claimed, now, cooldownMs)
+    o.savePool(fresh)
+  })
+
+  const r = await runBatched({
+    loadPool: o.loadPool,
+    savePool: o.savePool,
+    withLock: o.withLock,
+    checkOne: o.checkOne,
+    cfg: o.cfg,
+    urls,
+    batchSize: rc.batchSize || DEFAULTS.batchSize,
+    pauseMs: o.pauseMs
+  })
+  return { picked: urls.length, checked: r.checked, summary: r.summary || {}, batches: r.batches || 0, skipped: r.skipped }
+}
+
+module.exports = { runBatched, mergeBatch, isRunning, DEFAULTS, selectRssTargets, markRssClaimed, runAutoCheckBatch }

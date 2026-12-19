@@ -1273,7 +1273,21 @@ function buildSchedulerTasks() {
       log.pushLog({ module: '自动测活', level: 'info', msg: `本批 ${targets.length} 条：${JSON.stringify(summary)}` })
     }),
     // 订阅测活：分批 + 锁外测活/锁内短写回（原整池串行持 write:all 20+ 分钟，堵死全部写接口）
+    // 方案B：定时任务按 TTL/配额/每域限速只测到期的一批（check.rssAuto）；手动按钮仍全池。
     checkRss: async () => {
+      const rc = (cfg.check && cfg.check.rssAuto) || {}
+      if (rc.enabled) {
+        const r = await rssCheckBatch.runAutoCheckBatch({
+          loadPool: () => store.loadPool('subscriptions'),
+          savePool: arr => store.savePool('subscriptions', arr),
+          withLock: fn => withLock('write:all', fn),
+          checkOne: (s, c) => rssChecker.checkRssOne(s, c),
+          cfg: cfg.check,
+          rssAuto: rc
+        })
+        log.pushLog({ module: '订阅测活', level: 'info', msg: r.picked ? `本批 ${r.picked} 条：${JSON.stringify(r.summary || {})}` : '本批无到期订阅源，跳过' })
+        return
+      }
       await rssCheckBatch.runBatched({
         loadPool: () => store.loadPool('subscriptions'),
         savePool: arr => store.savePool('subscriptions', arr),
@@ -1288,11 +1302,13 @@ function buildSchedulerTasks() {
 
 function buildSchedulerIntervals() {
   const ac = cfg.check.autoCheck || {}
+  const rc = cfg.check.rssAuto || {}
   return {
     collect: cfg.collect.intervalHours,
     check: cfg.check.intervalHours,
     autoCheck: ac.enabled ? (Number(ac.intervalHours) || 8) : 0, // 双层开关：autoCheck.enabled 关则不调度
-    checkRss: cfg.scheduler.checkRssIntervalHours,
+    // 订阅测活：rssAuto.enabled（方案B 只测到期一批）时用 rssAuto.intervalHours 的批间隔，否则沿用 scheduler 的整池间隔
+    checkRss: rc.enabled ? (Number(rc.intervalHours) || 4) : cfg.scheduler.checkRssIntervalHours,
     publish: cfg.scheduler.publishIntervalHours
   }
 }

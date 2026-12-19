@@ -1337,6 +1337,23 @@
       ['check.autoCheck.steadyPending', '稳态期未测占比(0-1)', 'number', { step: '0.05' }],
       ['check.autoCheck.steadyExpired', '稳态期复检占比(0-1)', 'number', { step: '0.05' }]
     ]},
+    { g: '订阅自动测活', items: [
+      ['check.rssAuto.enabled', '定时只测到期订阅(关则全量)', 'bool'],
+      ['check.rssAuto.batchSize', '每批条数', 'number'],
+      ['check.rssAuto.intervalHours', '批间隔(小时)', 'number'],
+      ['check.rssAuto.okTtlDays', '正常源复检周期(天)', 'number'],
+      ['check.rssAuto.weakTtlDays', '偏弱源复检周期(天)', 'number'],
+      ['check.rssAuto.deadTtlDays', '失效源墓碑探测周期(天)', 'number'],
+      ['check.rssAuto.invalidTtlDays', '无效源墓碑探测周期(天)', 'number'],
+      ['check.rssAuto.claimCooldownHours', '领取冷却(小时,防重复)', 'number'],
+      ['check.rssAuto.maxPerDomainPerBatch', '单域每批上限(条)', 'number'],
+      ['check.rssAuto.maxPerDomainPerDay', '单域每日上限(条)', 'number'],
+      ['check.rssAuto.pendingSteadyThreshold', '稳态阈值(未测少于此转复检优先)', 'number'],
+      ['check.rssAuto.cleanPending', '清理期未测占比(0-1)', 'number', { step: '0.05' }],
+      ['check.rssAuto.cleanExpired', '清理期复检占比(0-1)', 'number', { step: '0.05' }],
+      ['check.rssAuto.steadyPending', '稳态期未测占比(0-1)', 'number', { step: '0.05' }],
+      ['check.rssAuto.steadyExpired', '稳态期复检占比(0-1)', 'number', { step: '0.05' }]
+    ]},
     { g: '调度', items: [
       ['scheduler.enabled', '启用定时调度', 'bool'], ['scheduler.publishIntervalHours', '发布间隔(小时)', 'number'],
       ['scheduler.checkRssIntervalHours', '订阅测活间隔(小时)', 'number']
