@@ -1340,7 +1340,10 @@
     { g: '订阅自动测活', items: [
       ['check.rssAuto.enabled', '定时只测到期订阅(关则全量)', 'bool'],
       ['check.rssAuto.batchSize', '每批条数', 'number'],
-      ['check.rssAuto.intervalHours', '批间隔(小时)', 'number'],
+      ['check.rssAuto.intervalHours', '批间隔(小时,自适应开启时为基准)', 'number'],
+      ['check.rssAuto.adaptive', '自适应间隔(积压缩短/空闲拉长)', 'bool'],
+      ['check.rssAuto.adaptiveMinHours', '自适应最小间隔(小时)', 'number'],
+      ['check.rssAuto.adaptiveMaxHours', '自适应最大间隔(小时)', 'number'],
       ['check.rssAuto.okTtlDays', '正常源复检周期(天)', 'number'],
       ['check.rssAuto.weakTtlDays', '偏弱源复检周期(天)', 'number'],
       ['check.rssAuto.deadTtlDays', '失效源墓碑探测周期(天)', 'number'],

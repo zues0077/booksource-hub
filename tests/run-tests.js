@@ -129,6 +129,30 @@ t('失败且无代理指数退避', () => {
   const p = schedule.planNext({ now: 1000, lastResult: { ok: false, attempts: 1 }, proxyHealthy: false })
   assert.equal(p.kind, 'backoff')
 })
+t('自适应间隔：未开启时按固定间隔（原行为不变）', () => {
+  assert.equal(schedule.adaptiveIntervalHours(4, { picked: 100, batchSize: 100 }), 4)
+  assert.equal(schedule.adaptiveIntervalHours(4, { adaptive: false, picked: 0 }), 4)
+  assert.equal(schedule.adaptiveIntervalHours(4, {}), 4, '无数据返回基础间隔')
+})
+t('自适应间隔：选满一批（还有积压）缩短到 min；0 到期拉长到 max', () => {
+  const st = { adaptive: true, batchSize: 100, minHours: 1, maxHours: 12 }
+  assert.equal(schedule.adaptiveIntervalHours(4, Object.assign({ picked: 100 }, st)), 1, '选满应缩到最小间隔')
+  assert.equal(schedule.adaptiveIntervalHours(4, Object.assign({ picked: 0 }, st)), 12, '0 到期应拉长到最大间隔')
+  const half = schedule.adaptiveIntervalHours(4, Object.assign({ picked: 50 }, st))
+  assert.ok(half > 1 && half < 12, '半满应在中间，实际 ' + half)
+  // 单调：picked 越多间隔越短
+  const a = schedule.adaptiveIntervalHours(4, Object.assign({ picked: 20 }, st))
+  const b = schedule.adaptiveIntervalHours(4, Object.assign({ picked: 80 }, st))
+  assert.ok(a > b, 'picked 越多应越短：' + a + ' > ' + b)
+})
+t('自适应间隔：边界（min/max 未配用默认、超过 batchSize 仍取 min）', () => {
+  const base = schedule.adaptiveIntervalHours(4, { adaptive: true, picked: 200, batchSize: 100 })
+  assert.equal(base, 1, '超过 batchSize 也按选满处理，默认 min=1')
+  const idle = schedule.adaptiveIntervalHours(4, { adaptive: true, picked: 0, batchSize: 100 })
+  assert.equal(idle, 12, '默认 max = base*3 = 12')
+  const clamped = schedule.adaptiveIntervalHours(4, { adaptive: true, picked: 50, batchSize: 100, minHours: 6, maxHours: 2 })
+  assert.ok(clamped >= 2 && clamped <= 6, 'min>max 时应被夹在 [max,min] 合法范围，实际 ' + clamped)
+})
 
 console.log('ruleEngine:')
 t('JSONPath 取字段', () => {
@@ -636,6 +660,37 @@ t('scheduler 注册 autoCheck 任务状态', () => {
     sch.stop()
     return true
   })(), 'autoCheck 应可被调度与停止')
+})
+t('调度器：任务返回值（picked）进 lastResult，供自适应间隔用', async () => {
+  const sch = schedulerLib.createScheduler({}, {}, { adaptive: { checkRss: { enabled: true, batchSize: 100, minHours: 1, maxHours: 12 } } })
+  const task = async () => ({ picked: 100, checked: 100 })
+  sch.start({ checkRss: task }, { checkRss: 4 })
+  // 复刻 runTask：拿到 task 返回值 → 存进 lastResult
+  const ret = await task()
+  sch.state.checkRss.lastResult = Object.assign({ ok: true, attempts: 0 }, ret)
+  assert.equal(sch.state.checkRss.lastResult.picked, 100, 'picked 应写入 lastResult')
+  assert.equal(sch.effectiveInterval('checkRss'), 1, '写入 picked 后自适应间隔应生效')
+  sch.stop()
+})
+t('调度器：adaptive 开启后 effectiveInterval 按 picked 自适应（选满→1h，空闲→12h，关→基准 4h）', () => {
+  const sch = schedulerLib.createScheduler({}, {}, { adaptive: { checkRss: { enabled: true, batchSize: 100, minHours: 1, maxHours: 12 } } })
+  sch.start({ checkRss: async () => {} }, { checkRss: 4 })
+  const s = sch.state.checkRss
+  assert.equal(sch.effectiveInterval('checkRss'), 4, '还没跑过（无 picked）应回基准间隔')
+  s.lastResult = { ok: true, picked: 100, checked: 100 }
+  assert.equal(sch.effectiveInterval('checkRss'), 1, '选满（还有积压）应缩到 1h')
+  s.lastResult = { ok: true, picked: 0, checked: 0 }
+  assert.equal(sch.effectiveInterval('checkRss'), 12, '本轮 0 到期应拉长到 12h')
+  s.lastResult = { ok: true, picked: 50, checked: 50 }
+  const mid = sch.effectiveInterval('checkRss')
+  assert.ok(mid > 1 && mid < 12, '半满应在中间，实际 ' + mid)
+  sch.stop()
+  // adaptive 关闭 → 始终返回基准
+  const falsy = schedulerLib.createScheduler({}, {}, { adaptive: { checkRss: { enabled: false, batchSize: 100, minHours: 1, maxHours: 12 } } })
+  falsy.start({ checkRss: async () => {} }, { checkRss: 4 })
+  falsy.state.checkRss.lastResult = { ok: true, picked: 0 }
+  assert.equal(falsy.effectiveInterval('checkRss'), 4, '关闭自适应应按基准 4h')
+  falsy.stop()
 })
 
 console.log('checkPlan:')

@@ -1287,7 +1287,8 @@ function buildSchedulerTasks() {
         })
         if (r.skipped === 'inflight') log.pushLog({ module: '订阅测活', level: 'info', msg: '已有测活在跑，本轮跳过（未领取、不改 nextCheckAt）' })
         else log.pushLog({ module: '订阅测活', level: 'info', msg: r.picked ? `本批 ${r.picked} 条：${JSON.stringify(r.summary || {})}` : '本批无到期订阅源，跳过' })
-        return
+        // 返回值给调度器：picked 为本轮到期/领取数，用于自适应间隔（选满=还有积压→缩短；0=空闲→拉长）
+        return { picked: r.picked || 0, checked: r.checked || 0, skipped: r.skipped || undefined }
       }
       await rssCheckBatch.runBatched({
         loadPool: () => store.loadPool('subscriptions'),
@@ -1321,12 +1322,22 @@ function applyScheduler() {
     if (sch) { sch.stop(); log.pushLog({ module: '调度', level: 'info', msg: '定时调度已关闭' }) }
     return
   }
+  // 自适应间隔：只给 checkRss（订阅测活）开——按本轮到期量调下一次间隔
+  const rc = (cfg.check && cfg.check.rssAuto) || {}
+  const adaptive = rc.enabled ? {
+    checkRss: {
+      enabled: rc.adaptive === true,
+      batchSize: Number(rc.batchSize) || 100,
+      minHours: Number(rc.adaptiveMinHours) || 1,
+      maxHours: Number(rc.adaptiveMaxHours) || 12
+    }
+  } : {}
   if (!sch) {
-    sch = scheduler.createScheduler(store, cfg, { proxyHealthy: () => !!(net.getProxy && net.getProxy()) })
+    sch = scheduler.createScheduler(store, cfg, { proxyHealthy: () => !!(net.getProxy && net.getProxy()), adaptive })
     sch.start(buildSchedulerTasks(), buildSchedulerIntervals())
     log.pushLog({ module: '调度', level: 'info', msg: '定时调度已启用' })
   } else {
-    sch.reconfigure(buildSchedulerTasks(), buildSchedulerIntervals())
+    sch.reconfigure(buildSchedulerTasks(), buildSchedulerIntervals(), adaptive)
   }
 }
 

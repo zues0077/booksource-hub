@@ -9,7 +9,7 @@
  */
 
 const { pushLog } = require('./log')
-const { planNext } = require('./schedule')
+const { planNext, adaptiveIntervalHours } = require('./schedule')
 
 function createScheduler(store, cfg, opts) {
   opts = opts || {}
@@ -64,9 +64,9 @@ function createScheduler(store, cfg, opts) {
     s.running = true
     const startedAt = Date.now()
     pushLog({ module: '调度', level: 'info', msg: `${name} 定时任务启动` })
-    let ok = false, errMsg = ''
+    let ok = false, errMsg = '', ret = null
     try {
-      await tasks[name]()
+      ret = await tasks[name]()
       ok = true
       s.fails = 0
       s.lastOk = startedAt
@@ -77,10 +77,29 @@ function createScheduler(store, cfg, opts) {
     } finally {
       s.running = false
       s.lastRun = Date.now()
-      s.lastResult = ok ? { ok: true, attempts: s.fails } : { ok: false, attempts: s.fails, error: errMsg }
+      // 任务返回值（如 checkRss 的 {picked, checked, skipped}）保留进 lastResult，供自适应间隔与诊断使用
+      const info = (ret && typeof ret === 'object') ? ret : null
+      s.lastResult = ok
+        ? Object.assign({ ok: true, attempts: s.fails }, info || {})
+        : { ok: false, attempts: s.fails, error: errMsg }
       savePersist()
       scheduleOne(name)
     }
+  }
+
+  /** 按任务返回的到期量算本次实际间隔（adaptive 未开时就是固定 intervals[name]） */
+  function effectiveInterval(name) {
+    const base = intervals[name]
+    const s = state[name]
+    const info = s.lastResult || {}
+    const adapted = adaptiveIntervalHours(base, {
+      adaptive: opts.adaptive && opts.adaptive[name] && opts.adaptive[name].enabled === true,
+      picked: info.picked,
+      batchSize: opts.adaptive && opts.adaptive[name] && opts.adaptive[name].batchSize,
+      minHours: opts.adaptive && opts.adaptive[name] && opts.adaptive[name].minHours,
+      maxHours: opts.adaptive && opts.adaptive[name] && opts.adaptive[name].maxHours
+    })
+    return adapted
   }
 
   function scheduleOne(name) {
@@ -88,9 +107,11 @@ function createScheduler(store, cfg, opts) {
     if (!tasks[name]) return
     const s = state[name]
     // 用 planNext 决策：正常按间隔、失败退避、配额/代理健康分支、到期立即补跑
+    // 间隔：checkRss 等开了 adaptive 的任务按本轮到期量自适应（积压→缩短，空闲→拉长）
+    const usedHours = effectiveInterval(name)
     const plan = planNext({
       now: Date.now(),
-      intervalHours: intervals[name],
+      intervalHours: usedHours,
       lastRun: s.lastRun,
       lastResult: s.lastResult,
       quota: s.quota || null,
@@ -102,7 +123,8 @@ function createScheduler(store, cfg, opts) {
     const t = setTimeout(() => runTask(name), delay)
     t.unref && t.unref()
     timers.set(name, t)
-    pushLog({ module: '调度', level: 'info', msg: `${name} 计划：${plan.reason}，${Math.round(delay / 60000)} 分钟后（${plan.kind}）` })
+    const adapted = usedHours !== intervals[name] ? `（自适应 ${usedHours}h）` : ''
+    pushLog({ module: '调度', level: 'info', msg: `${name} 计划：${plan.reason}${adapted}，${Math.round(delay / 60000)} 分钟后（${plan.kind}）` })
   }
 
   function start(newTasks, newIntervals) {
@@ -115,8 +137,9 @@ function createScheduler(store, cfg, opts) {
   }
 
   /** 配置变更后热重建：清旧 timer、替换任务与间隔、按新配置重排 */
-  function reconfigure(newTasks, newIntervals) {
+  function reconfigure(newTasks, newIntervals, newAdaptive) {
     stop()
+    if (newAdaptive !== undefined) opts.adaptive = newAdaptive
     // 清空不再启用的任务
     for (const name of Object.keys(tasks)) if (!(newTasks && newTasks[name])) delete tasks[name]
     start(newTasks, newIntervals)
@@ -131,7 +154,7 @@ function createScheduler(store, cfg, opts) {
   /** 设置某任务的配额状态（供 planNext 的 quota 分支使用） */
   function setQuota(name, quota) { if (state[name]) state[name].quota = quota }
 
-  return { start, stop, reconfigure, scheduleOne, nextDelayMs, state, setQuota, savePersist }
+  return { start, stop, reconfigure, scheduleOne, nextDelayMs, state, setQuota, savePersist, effectiveInterval }
 }
 
 module.exports = { createScheduler }
