@@ -1181,16 +1181,24 @@
   // ===== 导入（书源/订阅源/规则/上游共享弹窗；类型由后端自动识别，上游走独立分支） =====
   let importFileText = ''
   let importReload = null // 导入成功后刷新当前页列表的函数
+  let importKind = '' // 当前导入弹窗的类型（sources/subscriptions/rules/upstreams）
+  let lastUpstreamAdded = null // 上一次通过 URL 添加的上游配置，供弹窗内试采/采集用
   function openImport(kind) {
     importFileText = ''
+    importKind = kind
+    lastUpstreamAdded = null
     const isUp = kind === 'upstreams'
-    $('importTitle').textContent = isUp ? '导入上游 JSON'
+    $('importTitle').textContent = isUp ? '添加上游（贴地址或导入 JSON）'
       : '导入' + ({ sources: '书源', subscriptions: '订阅源', rules: '替换规则' }[kind] || '')
-    $('importUrlRow').style.display = isUp ? 'none' : '' // 上游配置不是订阅，只留文件入口
+    $('importUrlRow').style.display = '' // 上游也显示 URL 入口
+    $('importUrlRow').querySelector('.sub').textContent = isUp
+      ? '方式一：贴一个书源 JSON 订阅地址，自动建一个通用 JSON 上游（内网地址会在试采时被拦截）'
+      : '方式一：贴一个订阅链接，抓取其中全部条目，自动识别类型并去重入库'
     $('importUrl').value = ''
     $('importFile').value = ''
     $('importFileInfo').textContent = ''
     $('importResult').textContent = ''
+    $('upUrlActions').style.display = 'none'
     $('importOverlay').style.display = 'flex'
   }
   function closeImport() { $('importOverlay').style.display = 'none' }
@@ -1248,6 +1256,40 @@
     } finally { $('importSubmit').disabled = false }
   }
 
+  // 上游：贴一个书源 JSON 地址 → 包装成通用 JSON 上游保存（type=json 走后端通用抓取分支，无需探测类型）
+  function upstreamIdFromUrl(url) {
+    let host = ''
+    try { host = new URL(url).hostname || '' } catch (_) { host = '' }
+    const base = 'url-' + (host.replace(/^www\./, '').replace(/[^a-z0-9._-]+/gi, '-').slice(0, 40) || 'custom')
+    const ids = new Set(upstreamCache.map(u => u.id))
+    if (!ids.has(base)) return base
+    // 重名加短后缀（时间戳后 6 位），确保不覆盖已有上游
+    let id = base + '-' + String(Date.now()).slice(-6)
+    while (ids.has(id)) id = base + '-' + String(Date.now() + Math.floor(Math.random() * 999)).slice(-6)
+    return id
+  }
+  async function submitUpstreamUrl(url) {
+    let host = ''
+    try { host = new URL(url).hostname || '' } catch (_) { importResult('失败：地址格式不对，请填完整 URL（含 http:// 或 https://）'); return }
+    const u = {
+      id: upstreamIdFromUrl(url), name: host.replace(/^www\./, '') || url.slice(0, 40),
+      type: 'json', url, kind: 'bookSource', enabled: true, intervalHours: 24,
+      note: '由导入弹窗贴地址添加'
+    }
+    importResult('正在保存上游…')
+    $('importSubmit').disabled = true
+    try {
+      const r = await api.saveUpstream(u)
+      if (!r.ok) { importResult('失败：' + (r.error || '未知错误')); return }
+      lastUpstreamAdded = u
+      importResult(`已添加上游「${u.id}」（地址 ${host}）。可先点「试采」看抓到几条，再决定正式采集。`)
+      $('upUrlActions').style.display = ''
+      toast('上游已添加')
+      loadUpstreamsView()
+    } catch (e) { importResult('失败：' + String(e && e.message || e)) }
+    finally { $('importSubmit').disabled = false }
+  }
+
   if ($('importFile')) $('importFile').onchange = e => {
     const f = e.target.files && e.target.files[0]
     if (!f) return
@@ -1264,11 +1306,39 @@
   if ($('ruleImport')) $('ruleImport').onclick = () => { importReload = loadRules; openImport('rules') }
   if ($('upImport')) $('upImport').onclick = () => openImport('upstreams')
   if ($('importSubmit')) $('importSubmit').onclick = () => {
-    if ($('importUrlRow').style.display === 'none') submitUpstreamImport()
-    else submitImport()
+    if (importKind === 'upstreams') {
+      const url = $('importUrl').value.trim()
+      if (importFileText) submitUpstreamImport()
+      else if (url) submitUpstreamUrl(url)
+      else toast('请贴书源 JSON 地址或选择 upstreams.json 文件')
+      return
+    }
+    submitImport()
   }
   if ($('importClose')) $('importClose').onclick = closeImport
   if ($('importCancel')) $('importCancel').onclick = closeImport
+  if ($('upUrlTest')) $('upUrlTest').onclick = async e => {
+    if (!lastUpstreamAdded) return
+    e.target.disabled = true; e.target.textContent = '试采中…'
+    try {
+      const rr = await api.testUpstream(lastUpstreamAdded)
+      const res = rr.result || {}
+      importResult(rr.ok && res.ok
+        ? `试采成功：抓到 ${res.added || 0} 条（跳过重复 ${res.skipped || 0}）。确认没问题可点「正式采集」。`
+        : ('试采失败：' + (res.error || rr.error || '未知错误')) + '（内网/本地地址会在此步被拦截）')
+    } catch (err) { importResult('试采失败：' + String(err && err.message || err)) }
+    finally { e.target.disabled = false; e.target.textContent = '试采（看抓到几条）' }
+  }
+  if ($('upUrlCollect')) $('upUrlCollect').onclick = async e => {
+    if (!lastUpstreamAdded) return
+    e.target.disabled = true; e.target.textContent = '采集中…'
+    try {
+      const rr = await api.collect({ upstreamId: lastUpstreamAdded.id })
+      importResult(rr.ok ? `正式采集完成：${JSON.stringify(rr.summary || rr || {})}` : ('采集失败：' + (rr.error || '未知错误')))
+      toast(rr.ok ? '采集完成' : '采集失败')
+    } catch (err) { importResult('采集失败：' + String(err && err.message || err)) }
+    finally { e.target.disabled = false; e.target.textContent = '正式采集' }
+  }
   if ($('importOverlay')) $('importOverlay').onclick = e => { if (e.target === $('importOverlay')) closeImport() }
   document.addEventListener('keydown', e => { if (e.key === 'Escape') closeImport() })
 
