@@ -1,0 +1,12 @@
+{
+  "total": 583,
+  "pureJs": 142,
+  "done": 583,
+  "rescued_ok": 0,
+  "rescued_weak": 15,
+  "still_unverifiable": 127,
+  "shadow_skipped": 441,
+  "shadow_error": 0,
+  "elapsedSec": 144,
+  "finished": true
+}
