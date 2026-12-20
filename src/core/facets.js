@@ -28,7 +28,8 @@ const VALID_SURFACE = ['web', 'desktop', 'mobile', 'app-api', 'fusion']
  * 待验（unverified）：引擎测不了但站点可能可用的源，与失效源严格区分。
  * - needs_interaction：需登录/交互（webJs 非空 / webView:true / loginUrl-Cookie / 表单点击滑动语义）。
  * - unsupported：引擎无对应执行/嗅探能力（非文本 type 但只支持文本、sourceRegex 嗅探 mp3/mp4/m3u8、需原生 WebView/第三方 App 跳转）。
- * 两类都不是失效——手机 Legado 有真实引擎，可自行导入试用，故单独发布供订阅验证。
+ * 两类都不是失效——服务端测活引擎没拿到确定结论（JS 未执行/要登录/需原生 WebView），不代表只能手机用；
+ * 可在手机 Legado 自行导入试用，故单独发布供订阅验证。
  * 注意：本模块只读 health.status 分类，不产生/修改状态——与「测活引擎」组通过 status 字段解耦。
  */
 const VERIFY_NEEDS_INTERACTION = 'needs_interaction'

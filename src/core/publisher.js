@@ -6,7 +6,7 @@
  *
  * 产物（data/publish/）：
  *   sources.json  书源数组（只含 ok/weak，按 weight 排序）
- *   sources-unverified.json  待验源（needs_interaction/unsupported，引擎测不了但站点可能可用，供手机端自行验证）
+ *   sources-unverified.json  待验源（needs_interaction/unsupported，服务端没拿到确定结论但站点可能可用，可在手机 Legado 自行试用）
  *   sources-needs-login.json / sources-unsupported.json  待验源的两个子类视图（含义不同，可分别订阅）
  *   sources-discovery.json   纯发现型源（searchUrl 空+发现规则，只能浏览无搜索入口，带"仅发现"标签）
  *   rss.json      订阅源数组
@@ -34,7 +34,8 @@ const { pushLog } = require('./log')
 const BASE_TIME = Date.UTC(2026, 0, 1) // 保留：供 fingerprintTimestamp 兼容旧测试
 
 // 自定义筛选订阅的硬门槛：按池当前状态，可订阅 = 验证有效(ok/weak) + 待验证(needs_interaction/unsupported/js_error)。
-// 用户拍板：待验证源在手机 Legado 能用（服务端测活器跑不了 JS/交互），放开让用户自行验证；
+// 用户拍板：待验证源允许订阅（服务端测活没拿到确定结论——JS 未执行/要登录/需网页渲染，
+// 不代表手机才能用；手机 Legado 里可自行试用），放开让用户自行验证；
 // 但不可用三态(blocked/dead/invalid)及未测/其他态仍不可订阅。快照可能过期，一切以池当前 status 为准。
 const SUBSCRIBABLE = new Set(['ok', 'weak', 'needs_interaction', 'unsupported', 'js_error'])
 
