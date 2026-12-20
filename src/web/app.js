@@ -1028,6 +1028,22 @@
     }
     setTimeout(poll, 2000)
   }
+  // 从手机 legado Web 服务主动拉校验状态（官方新版 /getBookSourceCheckStates），FAILED 直接标坏源
+  if ($('legadoDevicePullBtn')) $('legadoDevicePullBtn').onclick = async e => {
+    const out = $('legadoDevicePullResult')
+    e.target.disabled = true; out.textContent = '正在从手机 legado 拉取校验状态…'
+    try {
+      const r = await api.legadoDevicePull()
+      if (!r || !r.ok) { out.textContent = '拉取失败：' + ((r && r.error) || '未知错误'); return }
+      out.textContent = `手机拉取完成：解析 ${r.parsed} 条｜命中 ${r.matched} 条 → 标注坏源 ${r.marked} 条` +
+        (r.recheckQueued ? '（已排队强制复测并重发布）' : '') +
+        (r.unmatched && r.unmatched.length ? `｜未在池中 ${r.unmatched.length} 条` : '')
+      toast(r.marked ? '已标注 ' + r.marked + ' 条坏源' : '拉取完成，没有需要标注的源')
+      loadLegadoErrors()
+    } catch (err) {
+      out.textContent = '拉取失败：' + (err && err.message || err)
+    } finally { e.target.disabled = false }
+  }
   loadLegadoErrors()
 
   // ===== 二维码弹层：本地生成，零依赖、离线可用 =====
@@ -1429,7 +1445,9 @@
       ['push.mode', '推送模式(api)', 'text'], ['push.publishBaseUrl', '发布基础URL', 'text'],
       ['push.legado.baseUrl', 'Legado 服务地址', 'text'], ['push.legado.password', 'Legado 密码', 'password'],
       ['push.legado.onlyVerified', '仅推送已验证源', 'bool'],
-      ['push.legado.keyword', 'Legado 校验关键词', 'text']
+      ['push.legado.keyword', 'Legado 校验关键词', 'text'],
+      ['push.legado.deviceBaseUrl', '手机 legado 地址(http://IP:1122)', 'text'],
+      ['push.legado.deviceToken', '手机 legado Token', 'password']
     ]},
     { g: '鉴权', items: [['auth.user', '管理用户名', 'text'], ['auth.password', '管理密码', 'password']] }
   ]

@@ -3472,6 +3472,72 @@ console.log('\n隐私防护:')
       assert.ok(st2.batchErrors >= 1, '批次失败被计数')
     } finally { net.fetchWithTimeout = oFetch; net.readText = oRead }
   })
+  await hrt('POST /api/legado/device/pull：手机新版 states → FAILED落标/PASSED忽略，direct+token在header', async () => {
+    const fs2 = require('node:fs'), p2 = require('node:path'), os2 = require('node:os')
+    const td = fs2.mkdtempSync(p2.join(os2.tmpdir(), 'bsh-device-pull-'))
+    const oldDir = process.env.DATA_DIR
+    const routes = webAuth.routes
+    const oFetch = net.fetchWithTimeout, oRead = net.readText, oCheckAll = checker.checkAll
+    const calls = []
+    net.fetchWithTimeout = async (url, opts, timeoutMs, channel) => {
+      calls.push({ url, opts, channel })
+      return { ok: true, status: 200, headers: { get: () => null }, __body: JSON.stringify({
+        states: [
+          { bookSourceUrl: 'https://a.example/s', status: 'FAILED', detail: '搜索失效' },
+          { bookSourceUrl: 'https://b.example/s', status: 'PASSED', detail: 'ok' },
+          { bookSourceUrl: 'https://c.example/s', status: 'UNCHECKABLE', detail: '?' }
+        ]
+      }) }
+    }
+    net.readText = async (res) => String(res && res.__body || '')
+    checker.checkAll = async () => []
+    process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+    try {
+      const mk = (url) => ({ bookSourceUrl: url, bookSourceName: url, searchUrl: 'https://x/?q={{key}}', ruleSearch: '[]', _meta: { health: { status: 'ok' } } })
+      store.savePool('sources', [mk('https://a.example/s'), mk('https://b.example/s'), mk('https://c.example/s')])
+      ;['subscriptions', 'rules', 'tts'].forEach(k => store.savePool(k, []))
+      const body = { baseUrl: 'http://10.0.0.9:1122/', token: 'devtok123', noRecheck: true }
+      const req = { on(ev, fn) { if (ev === 'data') setImmediate(() => fn(Buffer.from(JSON.stringify(body)))); if (ev === 'end') setImmediate(() => fn()); return this } }
+      const r = await routes['POST /api/legado/device/pull'](req)
+      assert.equal(r.ok, true, JSON.stringify(r))
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].url, 'http://10.0.0.9:1122/getBookSourceCheckStates', '去尾斜杠拼接口')
+      assert.equal(calls[0].opts.method, 'GET')
+      assert.equal(calls[0].channel, 'direct', '内网手机直连不走代理')
+      assert.equal(calls[0].opts.headers['X-Legado-Token'], 'devtok123', 'token 在 header')
+      assert.ok(!calls[0].url.includes('devtok123'), 'token 不进 URL')
+      assert.equal(r.parsed, 1, '只解析 FAILED 一条')
+      assert.equal(r.matched, 1); assert.equal(r.marked, 1)
+      const pool = store.loadPool('sources')
+      const a = pool.find(s => s.bookSourceUrl === 'https://a.example/s')
+      const b = pool.find(s => s.bookSourceUrl === 'https://b.example/s')
+      assert.ok((a._meta.manual || {}).legadoError, 'FAILED 落 legadoError')
+      assert.ok(!(b._meta.manual || {}).legadoError, 'PASSED 不落标')
+    } finally {
+      net.fetchWithTimeout = oFetch; net.readText = oRead; checker.checkAll = oCheckAll
+      if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+      store.setDataDir(process.env.DATA_DIR || p2.join(__dirname, '..', 'data'))
+    }
+  })
+  await hrt('POST /api/legado/device/pull：未配置地址/非200/非法JSON → 明确错误不写池', async () => {
+    const routes = webAuth.routes
+    const oFetch = net.fetchWithTimeout, oRead = net.readText
+    const mkReq = (b) => ({ on(ev, fn) { if (ev === 'data') setImmediate(() => fn(Buffer.from(JSON.stringify(b)))); if (ev === 'end') setImmediate(() => fn()); return this } })
+    try {
+      net.readText = async (res) => String(res && res.__body || '')
+      // 未配置地址（body 不给，cfg 默认空）
+      const r0 = await routes['POST /api/legado/device/pull'](mkReq({}))
+      assert.equal(r0.ok, false); assert.ok(/未配置手机/.test(r0.error), r0.error)
+      // 非 200
+      net.fetchWithTimeout = async () => ({ ok: false, status: 401, headers: { get: () => null }, __body: 'no' })
+      const r1 = await routes['POST /api/legado/device/pull'](mkReq({ baseUrl: 'http://10.0.0.9:1122' }))
+      assert.equal(r1.ok, false); assert.ok(/HTTP 401/.test(r1.error), r1.error)
+      // 非法 JSON
+      net.fetchWithTimeout = async () => ({ ok: true, status: 200, headers: { get: () => null }, __body: 'not-json' })
+      const r2 = await routes['POST /api/legado/device/pull'](mkReq({ baseUrl: 'http://10.0.0.9:1122' }))
+      assert.equal(r2.ok, false); assert.ok(/合法 JSON/.test(r2.error), r2.error)
+    } finally { net.fetchWithTimeout = oFetch; net.readText = oRead }
+  })
   t('web-bridge / index.html / app.js：新增 legadoPull 接口、按钮与 push.legado.keyword 设置项', () => {
     const fs2 = require('node:fs'), p2 = require('node:path')
     const webDir = p2.join(__dirname, '..', 'src', 'web')
@@ -3485,6 +3551,11 @@ console.log('\n隐私防护:')
     assert.ok(app.includes("push.legado.keyword"), '设置页 CFG_FIELDS 有 push.legado.keyword')
     const def = JSON.parse(fs2.readFileSync(p2.join(__dirname, '..', 'config', 'config.default.json'), 'utf8'))
     assert.ok('keyword' in def.push.legado, 'config.default.json 有 push.legado.keyword 默认值')
+    // 二期：手机主动拉
+    assert.ok(bridge.includes('/api/legado/device/pull') && /legadoDevicePull\s*:/.test(bridge), 'web-bridge 暴露 legadoDevicePull')
+    assert.ok(html.includes('id="legadoDevicePullBtn"') && html.includes('id="legadoDevicePullResult"'), 'index.html 有手机拉取按钮和结果区')
+    assert.ok(app.includes("api.legadoDevicePull(") && app.includes('push.legado.deviceBaseUrl') && app.includes('push.legado.deviceToken'), 'app.js 绑定手机拉取按钮+设置项')
+    assert.ok('deviceBaseUrl' in def.push.legado && 'deviceToken' in def.push.legado, 'config.default.json 有手机拉取配置默认值')
   })
 
   console.log('网络TTS朗读引擎(kind=tts):')

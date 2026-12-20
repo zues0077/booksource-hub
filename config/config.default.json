@@ -84,7 +84,9 @@
       "baseUrl": "",
       "password": "",
       "onlyVerified": false,
-      "keyword": "我的"
+      "keyword": "我的",
+      "deviceBaseUrl": "",
+      "deviceToken": ""
     },
     "publishBaseUrl": ""
   },

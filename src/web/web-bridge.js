@@ -52,6 +52,7 @@
     legadoClear: (body) => call('/api/legado/clear', { method: 'POST', body }),
     legadoPull: (body) => call('/api/legado/pull', { method: 'POST', body: body || {} }),
     legadoPullStatus: () => call('/api/legado/pull/status'),
+    legadoDevicePull: (body) => call('/api/legado/device/pull', { method: 'POST', body: body || {} }),
     poolUnmark: (body) => call('/api/pool/unmark', { method: 'POST', body }),
     poolDelete: (body) => call('/api/pool/delete', { method: 'POST', body }),
   poolBlacklistRemove: (body) => call('/api/pool/blacklist-and-remove', { method: 'POST', body }),

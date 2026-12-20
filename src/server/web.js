@@ -1367,6 +1367,48 @@ const routes = {
 
   'GET /api/legado/pull/status': async () => pullStatusSnapshot(),
 
+  // 二期：从手机 legado Web 服务主动拉校验状态（官方新版 /getBookSourceCheckStates）
+  // 与 /api/legado/pull（legado-server hub-check 后台任务）不同，这是直连手机 App。
+  'POST /api/legado/device/pull': async (req) => {
+    const body = await readBody(req).catch(() => ({}))
+    const lg = (cfg.push && cfg.push.legado) || {}
+    const baseUrl = String((body && body.baseUrl) || lg.deviceBaseUrl || '').trim().replace(/\/+$/, '')
+    const token = String((body && body.token) || lg.deviceToken || '')
+    const timeoutMs = Math.min(60000, Math.max(5000, Number((body && body.timeoutMs) || 15000)))
+    if (!baseUrl) return { ok: false, error: '未配置手机 legado 地址（设置页「推送」组 → 手机 legado 地址）' }
+    if (!/^https?:\/\//i.test(baseUrl)) return { ok: false, error: '手机 legado 地址需为 http(s) 地址（如 http://192.168.1.x:1122）' }
+    let res, json
+    try {
+      const headers = { 'User-Agent': net.UA, Accept: 'application/json, */*' }
+      if (token) headers['X-Legado-Token'] = token
+      res = await net.fetchWithTimeout(baseUrl + '/getBookSourceCheckStates', { method: 'GET', headers }, timeoutMs, 'direct')
+      const text = await net.readText(res, timeoutMs)
+      if (!res.ok) return { ok: false, error: '手机 legado 拉取失败：HTTP ' + res.status }
+      try { json = text ? JSON.parse(text) : null } catch (e) { return { ok: false, error: '手机 legado 返回不是合法 JSON' } }
+      if (!json || typeof json !== 'object') return { ok: false, error: '手机 legado 返回内容为空或格式异常' }
+    } catch (e) {
+      return { ok: false, error: '手机 legado 拉取失败：' + String(e && e.message || e).slice(0, 120) }
+    }
+    const applied = await withLock('write:all', async () => {
+      const pool = store.loadPool('sources')
+      const r = legadoLink.applyReport(pool, json) // 新版 states 由 normalizeReport 解析，只认 FAILED
+      store.savePool('sources', pool)
+      if (r.matched > 0) {
+        try { publisher.publishAll(); tagSubCache.clear(); filterSubCache.clear() } catch (e) {}
+      }
+      return r
+    })
+    const recheck = !(body && body.noRecheck) && applied.matched > 0
+    if (recheck) queueLegadoRecheck(applied.matchedRows.map(r => r.url))
+    log.pushLog({ module: 'legado回传', level: 'info', msg: `手机主动拉：解析 ${applied.parsed} 条，命中 ${applied.matched} 条，标注 ${applied.marked} 条` })
+    return {
+      ok: true, parsed: applied.parsed, matched: applied.matched, marked: applied.marked,
+      unmatched: applied.unmatched.slice(0, 50),
+      rows: applied.matchedRows.map(r => ({ url: r.url, name: r.name, prevStatus: r.prevStatus, reason: r.reason })),
+      recheckQueued: recheck
+    }
+  },
+
   // 查看当前被 legado 报错标注的源（已从 sources.json 剔除），供页面/手机端待删清单
   'GET /api/legado/errors': async () => {
     const pool = store.loadPool('sources')
