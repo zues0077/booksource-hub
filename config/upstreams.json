@@ -24,6 +24,38 @@
       "note": "20 条替换规则（实测可取）；规则更新低频"
     },
     {
+      "id": "wuyun-purify",
+      "name": "乌雲净化规则 V3",
+      "type": "jsdelivr",
+      "url": "https://cdn.jsdelivr.net/gh/ll1791/YueDu-ShuYuan@master/YueDu3/%E5%87%80%E5%8C%96%E8%A7%84%E5%88%99by%E7%83%8F%E9%9B%B2%E3%80%90V3%E7%89%88%E3%80%9120.03.15.txt",
+      "kind": "replaceRule",
+      "enabled": true,
+      "intervalHours": 720,
+      "headers": {},
+      "note": "40 条净化规则（.txt 后缀但内容标准 JSON，字段 scope 为空与项目兼容）；2020 停更但净化规则不过时，与 tickmao 互补"
+    },
+    {
+      "id": "yck-sources",
+      "name": "yck 官网书源(全类型)",
+      "type": "yck",
+      "url": "https://www.yck2027.vip",
+      "backupUrl": "https://www.yck2026.fun",
+      "kind": "bookSource",
+      "enabled": true,
+      "intervalHours": 168,
+      "batchSize": 25,
+      "startPage": 1,
+      "maxPages": 25,
+      "pageIntervalMs": 800,
+      "batchIntervalMs": 600,
+      "headers": {},
+      "endpoints": [
+        { "app": "yuedu", "sub": "shuyuan", "kind": "bookSource" },
+        { "app": "yuedu", "sub": "rss", "kind": "rssSource" }
+      ],
+      "note": "模板基线：书源+订阅双端点；生产实际配置在 data/upstreams.json 覆盖层（按 id 整条替换）"
+    },
+    {
       "id": "aoaostar-all",
       "name": "aoaostar 全量书源",
       "type": "json",

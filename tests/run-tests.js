@@ -1465,6 +1465,30 @@ ta('yck.fetchYckSite：翻页取 id → 批量取 → 归一 → 过滤裸IP与�
   assert.equal(r3.items[0].bookSourceUrl, 'https://p2.com')
   assert.ok(!calls3.some(c => c.includes('page=1')), 'startPage=2 不应请求 page1')
 })
+ta('yck.fetchYckSite：端点页码覆盖 + 只有sourceUrl的rss项也能采到（L238兼容）', async () => {
+  const calls = []
+  const fetchText = async (url) => {
+    calls.push(url)
+    if (url.includes('/index.html?page=1') && url.includes('/yuedu/rss/'))
+      return '<input name="ids[]" value="7">共有 1 条数据'
+    if (url.includes('jsons?id=7'))
+      // 只有 sourceUrl（标准 RssSource 主键），无 bookSourceUrl/url——验证 L238 兼容 sourceUrl
+      return JSON.stringify([{ sourceUrl: 'https://rss.example.com/feed', sourceName: 'RSS源' }])
+    throw new Error('意外URL: ' + url)
+  }
+  const up = {
+    id: 'yck-eppage-test', name: '端点页码测试', type: 'yck', url: 'https://yck.example.com',
+    kind: 'bookSource', startPage: 11, maxPages: 25, batchSize: 25,
+    endpoints: [{ app: 'yuedu', sub: 'rss', kind: 'rssSource', startPage: 1, maxPages: 1 }]
+  }
+  const r = await collector.fetchYckSite(up, {}, { cursors: {}, lastRun: {} }, {}, { fetchText, sleep: async () => {} })
+  assert.ok(calls.some(c => c.includes('/yuedu/rss/index.html?page=1')), '端点 startPage=1 应请求 page1')
+  assert.ok(!calls.some(c => c.includes('page=11')), '不应按全局 startPage=11 请求')
+  assert.equal(r.items.length, 1)
+  assert.equal(r.items[0].sourceUrl, 'https://rss.example.com/feed')
+  assert.equal(r.items[0]._meta.yckApp, 'yuedu', '端点页码测试同时验证来源标注')
+  assert.equal(r.items[0]._meta.endpoint, 'rss')
+})
 ta('yiove.fetchYioveSite：meta取total → import分批取 → 归一 → 过滤裸IP/重复 → maxItems限流', async () => {
   const calls = []
   const fetchText = async (url) => {
@@ -1864,6 +1888,43 @@ t('dedupe.dedupeSources：同 URL 不同内容类型不误合并', () => {
   const video = { bookSourceUrl: 'http://ts3.txs12.com/s', bookSourceName: '短剧', bookSourceType: 4, searchUrl: 'x' }
   const r = dedupe.dedupeSources([novel, video], [])
   assert.equal(r.kept.length, 2, '同 URL 但小说/短剧应都保留')
+})
+
+t('yck 来源标注：raw._yckApp/_yckSub 写入 _meta.yckApp/_meta.endpoint，不覆盖 targetApp，无则兼容', () => {
+  const raw = { bookSourceUrl: 'https://app.example.com/s', bookSourceName: 'Y', bookSourceType: 0, searchUrl: 'x',
+    _yckApp: 'yuedu', _yckSub: 'shuyuan' }
+  const s = parser.normalizeBookSource(raw, 'yck-sources')
+  assert.equal(s._meta.yckApp, 'yuedu', '书源写 yckApp')
+  assert.equal(s._meta.endpoint, 'shuyuan', '书源写 endpoint')
+  assert.equal(s._meta.source, 'yck-sources')
+  assert.ok(s._meta.targetApp, 'targetApp 仍在（结构推断，未被覆盖）')
+  // rss 子端点
+  const rssRaw = { sourceUrl: 'https://app.example.com/rss', sourceName: 'R', _yckApp: 'yuedu', _yckSub: 'rss' }
+  const rss = parser.normalizeRssSource(rssRaw, 'yck-sources')
+  assert.equal(rss._meta.yckApp, 'yuedu', '订阅也写 yckApp')
+  assert.equal(rss._meta.endpoint, 'rss')
+  // 旧源无标注字段：不写、不报错
+  const old = parser.normalizeBookSource({ bookSourceUrl: 'https://old.example.com/s', bookSourceName: 'O', searchUrl: 'x' }, 'other')
+  assert.ok(!('_yckApp' in old._meta), '无 _yckApp 时不写该字段')
+  assert.ok(!('endpoint' in old._meta), '无 _yckSub 时不写 endpoint')
+})
+
+t('dedupe.sourceKey：同 URL 不同 contentKind 得不同 key；#注释/尾斜杠归一后同 key', () => {
+  assert.equal(typeof dedupe.sourceKey, 'function', 'sourceKey 应导出')
+  const novel = { bookSourceUrl: 'https://site.example.com/s', bookSourceType: 0, searchUrl: 'x' }
+  const comic = { bookSourceUrl: 'https://site.example.com/s', bookSourceType: 2, searchUrl: 'x' }
+  const k1 = dedupe.sourceKey(novel), k2 = dedupe.sourceKey(comic)
+  assert.notEqual(k1, k2, '同 URL 不同内容类型 key 不同')
+  assert.ok(k1.includes('\u0000'), 'key 用 NUL 分隔 URL 与 contentKind')
+  // #注释 / 尾斜杠归一
+  const a = { bookSourceUrl: 'https://site.example.com/s', bookSourceType: 0, searchUrl: 'x' }
+  const b = { bookSourceUrl: 'https://site.example.com/s/', bookSourceType: 0, searchUrl: 'x' }
+  const c = { bookSourceUrl: 'https://site.example.com/s#推荐', bookSourceType: 0, searchUrl: 'x' }
+  assert.equal(dedupe.sourceKey(a), dedupe.sourceKey(b), '尾斜杠归一后同 key')
+  assert.equal(dedupe.sourceKey(a), dedupe.sourceKey(c), '#注释归一后同 key')
+  // dedupeSources 内部 keyOf 与导出的 sourceKey 口径一致：同 URL+同类型只留一条
+  const r = dedupe.dedupeSources([a, b], [])
+  assert.equal(r.kept.length, 1, 'dedupeSources 复用 sourceKey，归一后视为同 URL')
 })
 
 t('autoDedupe：灰区仅标记不删（header 差异/空规则写法）', () => {

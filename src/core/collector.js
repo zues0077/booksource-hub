@@ -191,11 +191,15 @@ async function fetchYckSite(upstream, cfg, state, opts, deps) {
     const app = String(ep.app || 'yuedu')
     const sub = String(ep.sub || 'shuyuan')
     const epKind = ep.kind || upstream.kind || 'bookSource'
+    // 端点级页码覆盖：优先用端点自己的 startPage/maxPages，否则回退上游全局值。
+    // 场景：书源端点分批采 11-25 页，但订阅端点只有 4 页，需从 1 页起。
+    const epStartPage = Math.max(1, Number(ep.startPage) || startPage)
+    const epMaxPages = Math.max(1, Number(ep.maxPages) || maxPages)
     const seenIds = new Set()
     const ids = []
     let declared = Infinity
     let reachedEnd = false
-    for (let page = startPage; page <= maxPages; page++) {
+    for (let page = epStartPage; page <= epMaxPages; page++) {
       let html = '', curBase = ''
       for (const b of bases) {
         try {
@@ -205,7 +209,7 @@ async function fetchYckSite(upstream, cfg, state, opts, deps) {
         } catch (e) { /* 主域失败切备域 */ }
       }
       if (!html) {
-        if (page === startPage) pushLog({ module: '采集', level: 'warn', msg: upstream.name + ' ' + app + '/' + sub + ' 列表页取不到 id，跳过该端点' })
+        if (page === epStartPage) pushLog({ module: '采集', level: 'warn', msg: upstream.name + ' ' + app + '/' + sub + ' 列表页取不到 id，跳过该端点' })
         reachedEnd = true
         break
       }
@@ -218,11 +222,11 @@ async function fetchYckSite(upstream, cfg, state, opts, deps) {
       ids.push(...pageIds)
       state.cursors = state.cursors || {}
       state.cursors[upstream.id + ':yckPage'] = page // 页码级断点：本轮采到第几页
-      if (ids.length >= declared || page >= maxPages) { reachedEnd = true; break }
-      if (page < maxPages) await sleepFn(pageInterval)
+      if (ids.length >= declared || page >= epMaxPages) { reachedEnd = true; break }
+      if (page < epMaxPages) await sleepFn(pageInterval)
     }
     allIds.push(...ids)
-    stats.push(app + '/' + sub + ':' + startPage + '-' + (startPage + Math.max(0, ids.length / 100 | 0)) + 'p/' + ids.length + 'id')
+    stats.push(app + '/' + sub + ':' + epStartPage + '-' + (epStartPage + Math.max(0, ids.length / 100 | 0)) + 'p/' + ids.length + 'id')
     for (let i = 0; i < ids.length; i += batchSize) {
       const batchUrl = buildYckBatchUrl(usedBase, app, sub, ids.slice(i, i + batchSize))
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -231,10 +235,11 @@ async function fetchYckSite(upstream, cfg, state, opts, deps) {
           const arr = safeJsonArray(txt)
           if (arr) {
             for (const x of arr) {
-              const u = String((x && (x.bookSourceUrl || x.url)) || '')
+              const u = String((x && (x.bookSourceUrl || x.sourceUrl || x.url)) || '')
               if (!u || isBareIpUrl(u) || seenUrl.has(u)) continue
               seenUrl.add(u)
-              rawItems.push(Object.assign({}, x, { _kind: epKind }))
+              // 标注来源 app/子目录：供 parser 写进 _meta.yckApp/_meta.endpoint，按 yck 端点精确区分来源
+              rawItems.push(Object.assign({}, x, { _kind: epKind, _yckApp: app, _yckSub: sub }))
             }
             break
           }

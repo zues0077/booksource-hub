@@ -202,6 +202,9 @@ function normalizeBookSource(raw, upstreamId = '') {
     rawFormat: rawFormatByApp[appInfo.value] || 'legado-json',
     health: { status: 'pending', checkedAt: 0, latencyMs: 0, detail: '', revision: ruleFingerprint(raw) }
   }
+  // yck 来源标注（与 targetApp 正交）：采集器在 raw 上注入 _yckApp/_yckSub，有才写，保持旧源兼容
+  if (raw._yckApp) out._meta.yckApp = String(raw._yckApp)
+  if (raw._yckSub) out._meta.endpoint = String(raw._yckSub)
   // URL 尾部注释保留（##组名等），供同站多源说明
   const originNote = extractUrlNote(raw.bookSourceUrl || raw.url || '')
   if (originNote) out._meta.originNote = originNote
@@ -253,6 +256,8 @@ function normalizeRssSource(raw, upstreamId = '') {
     customOrder: Number(raw.customOrder || 0)
   }
   out._meta = { source: upstreamId, fetchedAt: Date.now(), sha256: crypto.createHash('sha256').update(JSON.stringify(raw)).digest('hex') }
+  if (raw._yckApp) out._meta.yckApp = String(raw._yckApp)
+  if (raw._yckSub) out._meta.endpoint = String(raw._yckSub)
   return out
 }
 

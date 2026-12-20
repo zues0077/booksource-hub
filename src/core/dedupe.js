@@ -127,9 +127,17 @@ function better(a, b) {
  * @param {Array} existing 现有池
  * @returns {{kept:Array, duplicates:Array}}
  */
+/**
+ * 去重/合并归一键：归一化 URL + 内容类型。同 URL 但文本/漫画/听书是不同源，不能互相吞掉。
+ * 导出供 web.js mergeCollected 复用，避免两处口径漂移。
+ */
+function sourceKey(s) {
+  return parser.normalizeSourceUrl((s && s.bookSourceUrl) || '') + '\u0000' + facets.inferFacets(s).contentKind
+}
+
 function dedupeSources(list, existing = []) {
-  // 去重 key = 归一化URL + 内容类型：同 URL 但小说/漫画/听书是不同源，不能互相吞掉
-  const keyOf = s => parser.normalizeSourceUrl(s.bookSourceUrl || '') + '\u0000' + facets.inferFacets(s).contentKind
+  // 去重 key = 归一化URL + 内容类型（统一走导出的 sourceKey，口径单一）
+  const keyOf = sourceKey
   const byUrl = new Map()
   for (const s of existing) byUrl.set(keyOf(s), s)
   const duplicates = []
@@ -338,4 +346,4 @@ function makeGroup(key, type, idxs, list) {
   }
 }
 
-module.exports = { dedupeSources, domainVariants, better, normalizeHost, autoDedupe, enhancedFingerprint, diffFields }
+module.exports = { dedupeSources, sourceKey, domainVariants, better, normalizeHost, autoDedupe, enhancedFingerprint, diffFields }

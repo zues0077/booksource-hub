@@ -1650,23 +1650,23 @@ function mergeCollected(items) {
     if (it._kind === 'tts') { ttsItems.push(it); continue }
     sourceItems.push(it)
   }
-  // 一次性批量去重：采集项之间先按 better 合并，再按 URL 与现有池比较。
-  // 关键：池里已有同 URL 的项只做"原位替换"，绝不 push，否则产生同 URL 两条、统计虚高。
+  // 一次性批量去重：采集项之间先按 better 合并，再按 sourceKey（归一 URL + contentKind）与现有池比较。
+  // 关键：池里已有同 sourceKey 的项只做"原位替换"，绝不 push，否则产生重复条目、统计虚高。
   if (sourceItems.length) {
-    const byUrl = new Map()
-    for (let i = 0; i < pool.length; i++) if (pool[i].bookSourceUrl) byUrl.set(pool[i].bookSourceUrl, i)
+    const byKey = new Map()
+    for (let i = 0; i < pool.length; i++) if (pool[i].bookSourceUrl) byKey.set(dedupe.sourceKey(pool[i]), i)
     const pending = new Map()
     for (const it of sourceItems) {
-      const key = it.bookSourceUrl
-      if (!key) continue
+      if (!it.bookSourceUrl) continue
+      const key = dedupe.sourceKey(it)
       const prev = pending.get(key)
       pending.set(key, prev ? dedupe.better(prev, it) : it)
     }
-    for (const [url, item] of pending) {
-      const idx = byUrl.get(url)
+    for (const [key, item] of pending) {
+      const idx = byKey.get(key)
       if (idx === undefined) {
         pool.push(item)
-        byUrl.set(url, pool.length - 1)
+        byKey.set(key, pool.length - 1)
         addedSources++
       } else if (dedupe.better(pool[idx], item) === item) {
         // 采到的更好 → 原位替换；继承旧测活状态（内容指纹变了会被版本保护自动重测）
