@@ -1386,6 +1386,10 @@ const routes = {
       if (!res.ok) return { ok: false, error: '手机 legado 拉取失败：HTTP ' + res.status }
       try { json = text ? JSON.parse(text) : null } catch (e) { return { ok: false, error: '手机 legado 返回不是合法 JSON' } }
       if (!json || typeof json !== 'object') return { ok: false, error: '手机 legado 返回内容为空或格式异常' }
+      // 官方新版 web API 用 isSuccess/errorMsg 表示业务错误（HTTP 仍是 200），token 错时尤其如此
+      if (json.isSuccess === false) {
+        return { ok: false, error: '手机 legado 拒绝：' + String(json.errorMsg || '鉴权失败/请求被拒').slice(0, 120) }
+      }
     } catch (e) {
       return { ok: false, error: '手机 legado 拉取失败：' + String(e && e.message || e).slice(0, 120) }
     }

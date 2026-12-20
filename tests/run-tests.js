@@ -3170,6 +3170,10 @@ console.log('\n隐私防护:')
     // 纯 state 数组形态
     const out3 = lr.normalizeReport(resp.states)
     assert.equal(out3.length, 1, '纯数组形态同样识别')
+    // 官方新版 web API 包一层 data：{ data:{states}, isSuccess:true }
+    const out4 = lr.normalizeReport({ data: { states: resp.states }, isSuccess: true, errorMsg: '' })
+    assert.equal(out4.length, 1, 'data.states 包装形态同样识别')
+    assert.equal(out4[0].reason, '搜索无结果')
     // 空/无关输入不误判
     assert.equal(lr.normalizeReport({ states: [] }).length, 0)
     assert.equal(lr.normalizeReport({ states: [{ bookSourceUrl: 'https://x.com', status: 'PASSED' }] }).length, 0, 'PASSED 不误标')
@@ -3482,11 +3486,11 @@ console.log('\n隐私防护:')
     net.fetchWithTimeout = async (url, opts, timeoutMs, channel) => {
       calls.push({ url, opts, channel })
       return { ok: true, status: 200, headers: { get: () => null }, __body: JSON.stringify({
-        states: [
+        data: { states: [
           { bookSourceUrl: 'https://a.example/s', status: 'FAILED', detail: '搜索失效' },
           { bookSourceUrl: 'https://b.example/s', status: 'PASSED', detail: 'ok' },
           { bookSourceUrl: 'https://c.example/s', status: 'UNCHECKABLE', detail: '?' }
-        ]
+        ] }, isSuccess: true, errorMsg: ''
       }) }
     }
     net.readText = async (res) => String(res && res.__body || '')
@@ -3536,6 +3540,10 @@ console.log('\n隐私防护:')
       net.fetchWithTimeout = async () => ({ ok: true, status: 200, headers: { get: () => null }, __body: 'not-json' })
       const r2 = await routes['POST /api/legado/device/pull'](mkReq({ baseUrl: 'http://10.0.0.9:1122' }))
       assert.equal(r2.ok, false); assert.ok(/合法 JSON/.test(r2.error), r2.error)
+      // 业务失败：isSuccess:false（token 错，HTTP 仍 200）
+      net.fetchWithTimeout = async () => ({ ok: true, status: 200, headers: { get: () => null }, __body: JSON.stringify({ isSuccess: false, errorMsg: 'Web 书源访问令牌未配置或不正确' }) })
+      const r3 = await routes['POST /api/legado/device/pull'](mkReq({ baseUrl: 'http://10.0.0.9:1122' }))
+      assert.equal(r3.ok, false); assert.ok(/令牌/.test(r3.error), r3.error)
     } finally { net.fetchWithTimeout = oFetch; net.readText = oRead }
   })
   t('web-bridge / index.html / app.js：新增 legadoPull 接口、按钮与 push.legado.keyword 设置项', () => {

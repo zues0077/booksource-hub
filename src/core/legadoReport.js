@@ -81,6 +81,8 @@ function normalizeHubCheck(resp) {
 function normalizeCheckStates(resp) {
   const out = []
   if (!resp || typeof resp !== 'object') return out
+  // 官方新版 web API 包一层 data：{ data:{ states:[...] }, isSuccess:true }
+  if (resp.data && typeof resp.data === 'object' && !Array.isArray(resp.data)) resp = resp.data
   // 只认明确的 {states:[...]} 包裹或纯 state 数组；避免把 hub-check 的 {results} 误当新版
   let states = null
   if (Array.isArray(resp.states)) states = resp.states
@@ -187,7 +189,8 @@ function normalizeReport(input) {
       for (const e of normalizeHubCheck(obj)) pushUniq(out, seen, e)
       return
     }
-    if (obj && typeof obj === 'object' && !Array.isArray(obj) && Array.isArray(obj.states)) {
+    if (obj && typeof obj === 'object' && !Array.isArray(obj) &&
+        (Array.isArray(obj.states) || (obj.data && Array.isArray(obj.data.states)))) {
       for (const e of normalizeCheckStates(obj)) pushUniq(out, seen, e)
       return
     }
@@ -230,14 +233,16 @@ function normalizeReport(input) {
     else addUrls(input)
   }
   else if (input && typeof input === 'object') {
+    // 官方新版 web API 包一层 data：{ data:{states:[...]}, isSuccess:true }
+    const statesObj = (Array.isArray(input.states) || (input.data && Array.isArray(input.data.states))) ? input : null
     // hub-check 响应 { results:[...] }：只收 FAILED
     if (Array.isArray(input.results)) addHubOrEntity(input)
-    // 官方新版 /getBookSourceCheckStates 响应 { states:[...] }：只收 FAILED
-    if (Array.isArray(input.states)) addHubOrEntity(input)
+    // 官方新版 /getBookSourceCheckStates 响应 { states:[...] } 或 { data:{states} }：只收 FAILED
+    if (statesObj) addHubOrEntity(statesObj)
     if (input.items) { if (Array.isArray(input.items)) for (const it of input.items) addEntity(it); }
     if (input.urls) addUrls(input.urls)
     if (input.text) addText(input.text)
-    const hasStates = Array.isArray(input.states)
+    const hasStates = !!statesObj
     if (!input.items && !input.urls && !input.text && !Array.isArray(input.results) && !hasStates && (input.bookSourceUrl || input.bookSources)) addEntity(input)
   }
   return out
