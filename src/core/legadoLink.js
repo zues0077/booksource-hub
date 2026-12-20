@@ -17,6 +17,7 @@
 const store = require('./store')
 const governance = require('./governance')
 const legadoReport = require('./legadoReport')
+const checkPlan = require('./checkPlan')
 
 /** 把一个 URL 归一成池内匹配用的键（去空白/尾斜杠） */
 function urlKey(u) { return String(u == null ? '' : u).trim().replace(/\/+$/, '') }
@@ -95,6 +96,56 @@ function applyReport(pool, input) {
     unmatched: rows.filter(r => !r.matched).map(r => r.url),
     marked
   }
+}
+
+/**
+ * 手机 legado PASSED 回填：只对「测不了」的源（checkPlan.SKIP_STATUSES 四类）回填 ok，
+ * 撤销 legadoError 坏标（恢复发布），并设保护期（期内定时测活跳过、不回退）。
+ * 有明确结论的状态（ok/weak/dead/blocked/invalid/pending）一律不动。
+ * 不保存池、不触发测活，由调用方做（与 applyReport 同约定）。
+ * @param {Array} pool
+ * @param {any} input  手机 /getBookSourceCheckStates 原始返回
+ * @param {object} opts { protectDays } 保护期天数，默认 7
+ */
+const PASSED_ELIGIBLE = new Set(checkPlan.SKIP_STATUSES)
+function applyPassed(pool, input, opts) {
+  const days = Number(opts && opts.protectDays) > 0 ? Number(opts.protectDays) : 7
+  const at = Date.now()
+  const protectedUntil = at + days * 86400000
+  const entries = legadoReport.normalizeReport(input, { statuses: ['PASSED'] })
+  const rows = matchPool(pool, entries)
+  const out = { at, protectedUntil, parsed: entries.length, matched: 0,
+    applied: 0, skipped: 0, cleared: 0, unmatched: [], rows: [] }
+  for (const r of rows) {
+    if (!r.matched) { out.unmatched.push(r.url); continue }
+    out.matched++
+    let touched = false
+    for (const idx of r.indexes) {
+      const s = pool[idx]
+      s._meta = s._meta || {}
+      const h = s._meta.health || (s._meta.health = { status: 'pending' })
+      const st = h.status || 'pending'
+      if (!PASSED_ELIGIBLE.has(st)) { out.skipped++; continue } // 有明确结论的不动
+      // 回填 ok：保留 health 其余字段，清退避，设保护期
+      Object.assign(h, {
+        status: 'ok',
+        detail: '手机 legado 校验 PASSED，已回填 ok（保护期至 ' + new Date(protectedUntil).toISOString() + '）',
+        checkedAt: at,
+        protectedUntil,
+        nextCheckAt: 0, retryAfterHours: 0, lastFailAt: 0, failCount: 0
+      })
+      // 撤销坏标 + 低权重可疑标
+      if (governance.governance(s).legadoError) {
+        governance.clearGovernance(s, 'legadoError')
+        out.cleared++
+      }
+      if (s._meta.manual && s._meta.manual.legadoSuspect) governance.clearGovernance(s, 'legadoSuspect')
+      out.applied++
+      touched = true
+    }
+    if (touched) out.rows.push({ url: r.url, name: r.name, prevStatus: r.prevStatus })
+  }
+  return out
 }
 
 /**
@@ -192,4 +243,4 @@ function listMarked(pool) {
   return out
 }
 
-module.exports = { urlKey, matchPool, applyReport, applyHubCheck, listMarked, HUB_BAD_STATES }
+module.exports = { urlKey, matchPool, applyReport, applyPassed, applyHubCheck, listMarked, HUB_BAD_STATES }

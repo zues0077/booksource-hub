@@ -271,7 +271,8 @@ function applyHealth(source, result, cfg) {
       lastFailAt: result.checkedAt || Date.now(),
       failCount,
       retryAfterHours: backoffHours(failCount),
-      lastFailDetail: sanitizeDetail(result.detail || '').slice(0, 200)
+      lastFailDetail: sanitizeDetail(result.detail || '').slice(0, 200),
+      protectedUntil: cur.protectedUntil
     })
     pushLog({ module: '测活', level: 'warn', msg: (source.bookSourceName || '') + ` 瞬时失败，保留 ${cur.status}，${backoffHours(failCount)}h 后重试` })
     return false
@@ -287,7 +288,8 @@ function applyHealth(source, result, cfg) {
     revision: meta.sha256 || result.revision || cur.revision,
     evidence: result.evidence || null,
     failCount: 0,
-    staticSuspect: !!(result.evidence && result.evidence.staticSuspect)
+    staticSuspect: !!(result.evidence && result.evidence.staticSuspect),
+    protectedUntil: cur.protectedUntil
   }
   return changed
 }
@@ -972,6 +974,8 @@ async function checkAll(sources, cfg, kwConfig, onResult) {
       if (h && Number(h.retryAfterHours) > 0 && Number(h.lastFailAt) > 0) {
         if (now - Number(h.lastFailAt) < Number(h.retryAfterHours) * 3600 * 1000) continue
       }
+      // 手机 PASSED 保护期内不自动重测（force 仍可强制复测）
+      if (h && Number(h.protectedUntil) > now) continue
     }
     queue.push(s)
   }

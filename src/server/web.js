@@ -1393,22 +1393,32 @@ const routes = {
     } catch (e) {
       return { ok: false, error: '手机 legado 拉取失败：' + String(e && e.message || e).slice(0, 120) }
     }
+    const protectDays = Number(lg.passedProtectDays) > 0 ? Number(lg.passedProtectDays)
+      : (Number((body && body.passedProtectDays)) > 0 ? Number(body.passedProtectDays) : 7)
     const applied = await withLock('write:all', async () => {
       const pool = store.loadPool('sources')
-      const r = legadoLink.applyReport(pool, json) // 新版 states 由 normalizeReport 解析，只认 FAILED
+      const failed = legadoLink.applyReport(pool, json)       // FAILED → legadoError 标注
+      const passed = legadoLink.applyPassed(pool, json, { protectDays }) // PASSED → 回填 ok + 撤坏标 + 保护期
       store.savePool('sources', pool)
-      if (r.matched > 0) {
+      if (failed.matched > 0 || passed.applied > 0 || passed.cleared > 0) {
         try { publisher.publishAll(); tagSubCache.clear(); filterSubCache.clear() } catch (e) {}
       }
-      return r
+      return { failed, passed }
     })
-    const recheck = !(body && body.noRecheck) && applied.matched > 0
-    if (recheck) queueLegadoRecheck(applied.matchedRows.map(r => r.url))
-    log.pushLog({ module: 'legado回传', level: 'info', msg: `手机主动拉：解析 ${applied.parsed} 条，命中 ${applied.matched} 条，标注 ${applied.marked} 条` })
+    // 只把 FAILED 排队复测；PASSED 绝不进 recheck（否则 force 复测会把它测回退）
+    const recheck = !(body && body.noRecheck) && applied.failed.matched > 0
+    if (recheck) queueLegadoRecheck(applied.failed.matchedRows.map(r => r.url))
+    log.pushLog({ module: 'legado回传', level: 'info', msg: `手机主动拉：FAILED 解析 ${applied.failed.parsed}/标注 ${applied.failed.marked}；PASSED 解析 ${applied.passed.parsed}/回填 ${applied.passed.applied}/撤坏标 ${applied.passed.cleared}` })
     return {
-      ok: true, parsed: applied.parsed, matched: applied.matched, marked: applied.marked,
-      unmatched: applied.unmatched.slice(0, 50),
-      rows: applied.matchedRows.map(r => ({ url: r.url, name: r.name, prevStatus: r.prevStatus, reason: r.reason })),
+      ok: true,
+      parsed: applied.failed.parsed, matched: applied.failed.matched, marked: applied.failed.marked,
+      passedParsed: applied.passed.parsed,
+      passed: applied.passed.applied,
+      passedSkipped: applied.passed.skipped,
+      cleared: applied.passed.cleared,
+      protectedUntil: applied.passed.protectedUntil,
+      unmatched: applied.failed.unmatched.concat(applied.passed.unmatched).slice(0, 50),
+      rows: applied.failed.matchedRows.map(r => ({ url: r.url, name: r.name, prevStatus: r.prevStatus, reason: r.reason })),
       recheckQueued: recheck
     }
   },

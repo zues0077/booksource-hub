@@ -77,6 +77,8 @@ function dueKind(s, cfg, now) {
   }
   // 领取冷却：上一批刚领走、还没到 nextCheckAt → 不重复领
   if (Number(h.nextCheckAt) > 0 && Number(h.nextCheckAt) > now) return null
+  // 手机 PASSED 回填的保护期：期内不自动重测（只保护书源 health，不碰订阅 rssHealth）
+  if (key === 'health' && Number(h.protectedUntil) > now) return null
 
   if (st === 'pending') return 'pending'
   if (SKIP_STATUSES.has(st)) return null

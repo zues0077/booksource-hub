@@ -302,6 +302,17 @@ t('轻失败保护：瞬时失败不推翻已验证 ok', () => {
   assert.equal(src._meta.health.status, 'ok')
   assert.equal(src._meta.health.retryAfterHours, 1)
 })
+  t('保护期：applyHealth 正常写入与瞬时失败都保留 protectedUntil', () => {
+    const prot = Date.now() + 7 * 86400000
+    // 正常写入分支
+    const a = { bookSourceName: 'A', _meta: { sha256: 'H', health: { status: 'ok', revision: 'H', checkedAt: 1, protectedUntil: prot } } }
+    checker.applyHealth(a, { status: 'weak', revision: 'H', detail: 'x', checkedAt: 2 }, {})
+    assert.equal(a._meta.health.protectedUntil, prot, '正常写入保留保护期')
+    // 瞬时失败分支
+    const b = { bookSourceName: 'B', _meta: { sha256: 'H', health: { status: 'ok', revision: 'H', checkedAt: 1, protectedUntil: prot } } }
+    checker.applyHealth(b, { status: 'dead', revision: 'H', transient: true, detail: 'timeout', checkedAt: 2 }, {})
+    assert.equal(b._meta.health.protectedUntil, prot, '瞬时失败保留保护期')
+  })
 // 端到端验证 #2：checkOne 必须把 doSearch 的 transient 标记透传出来，
 // 否则 applyHealth 的保护拿不到标记，网络抖动就会把 ok 打成 dead。
 t('resolveMediaType：facets.contentKind 优先于旧 mediaType（测活口径与展示统一）', () => {
@@ -3182,6 +3193,71 @@ console.log('\n隐私防护:')
     assert.equal(ent.length, 1)
     assert.equal(ent[0].source, 'legado-check', '旧实体分支不受影响')
   })
+  t('legadoReport.normalizeReport opts.statuses：显式取 PASSED，默认仍只 FAILED', () => {
+    const lr = require('../src/core/legadoReport')
+    const resp = { data: { states: [
+      { bookSourceUrl: 'https://f.com', status: 'FAILED', detail: '坏', checkedAt: 111, revision: 2 },
+      { bookSourceUrl: 'https://p.com', status: 'PASSED', detail: '好', checkedAt: 222, revision: 3 },
+      { bookSourceUrl: 'https://u.com', status: 'UNCHECKABLE' }
+    ] }, isSuccess: true }
+    assert.equal(lr.normalizeReport(resp).length, 1, '默认只 FAILED')
+    const passed = lr.normalizeReport(resp, { statuses: ['PASSED'] })
+    assert.equal(passed.length, 1, '显式取 PASSED 一条')
+    assert.equal(passed[0].url, 'https://p.com')
+    assert.equal(passed[0].status, 'PASSED')
+    assert.equal(passed[0].checkedAt, 222, '带 checkedAt')
+    assert.equal(passed[0].revision, '3', '带 revision')
+    const failed = lr.normalizeReport(resp, { statuses: ['FAILED'] })
+    assert.equal(failed.length, 1); assert.equal(failed[0].status, 'FAILED')
+    // JSON 字符串 + 纯数组形态同样可筛
+    assert.equal(lr.normalizeReport(JSON.stringify(resp), { statuses: ['PASSED'] }).length, 1)
+    assert.equal(lr.normalizeReport(resp.data.states, { statuses: ['PASSED'] }).length, 1)
+  })
+  t('legadoLink.applyPassed：四类测不了回填ok+保护期撤坏标，六类有结论不误翻', () => {
+    const ll = require('../src/core/legadoLink')
+    const gov = require('../src/core/governance')
+    const mk = (url, st, bad) => ({ bookSourceUrl: url, bookSourceName: url, _meta: {
+      health: { status: st }, ...(bad ? { manual: { legadoError: { at: 1, source: 'x', reason: 'bad', status: st } } } : {})
+    } })
+    const pool = [
+      mk('https://ni.com', 'needs_interaction', true), mk('https://un.com', 'unsupported'),
+      mk('https://js.com', 'js_error'), mk('https://uc.com', 'uncheckable'),
+      mk('https://ok.com', 'ok'), mk('https://weak.com', 'weak'),
+      mk('https://dead.com', 'dead'), mk('https://blocked.com', 'blocked'),
+      mk('https://invalid.com', 'invalid'), mk('https://pending.com', 'pending')
+    ]
+    const states = pool.map(s => ({ bookSourceUrl: s.bookSourceUrl, status: 'PASSED', detail: '手机可用' }))
+    const r = ll.applyPassed(pool, { data: { states }, isSuccess: true }, { protectDays: 7 })
+    assert.equal(r.parsed, 10)
+    assert.equal(r.applied, 4, '四类测不了回填')
+    assert.equal(r.skipped, 6, '六类有结论跳过')
+    assert.equal(r.cleared, 1, '撤掉1条 legadoError')
+    assert.ok(r.protectedUntil - r.at >= 7 * 86400000 - 1000, '保护期7天')
+    for (const url of ['ni.com','un.com','js.com','uc.com']) {
+      const s = pool.find(x => x.bookSourceUrl.endsWith(url))
+      assert.equal(s._meta.health.status, 'ok', url + ' 回填 ok')
+      assert.ok(s._meta.health.protectedUntil > r.at, url + ' 有保护期')
+      assert.equal(s._meta.health.nextCheckAt, 0, '清退避')
+    }
+    assert.equal(gov.governance(pool[0]).legadoError, null, '坏标已撤')
+    const origStatus = new Map(pool.map(s => [s.bookSourceUrl, s._meta.health.status]))
+    for (const url of ['ok.com','weak.com','dead.com','blocked.com','invalid.com','pending.com']) {
+      const s = pool.find(x => x.bookSourceUrl.endsWith(url))
+      assert.equal(s._meta.health.status, origStatus.get(s.bookSourceUrl), url + ' 状态未被改')
+      assert.ok(!s._meta.health.protectedUntil, url + ' 无保护期')
+    }
+  })
+  t('checkPlan.dueKind：保护期内跳过、到期恢复、rssHealth 不受保护期影响', () => {
+    const cp = require('../src/core/checkPlan')
+    const now = 1700000000000
+    const mk = (extra) => ({ bookSourceUrl: 'https://x.com', _meta: { health: Object.assign({ status: 'ok', checkedAt: now - 1000 }, extra) } })
+    assert.equal(cp.dueKind(mk({ protectedUntil: now + 86400000 }), {}, now), null, '保护期内不测')
+    // 到期后且 checkedAt 足够老（超过 ok 的 7 天 TTL）→ 恢复可测
+    assert.ok(cp.dueKind(mk({ protectedUntil: now - 1, checkedAt: now - 8 * 86400000 }), {}, now), '到期后恢复可测')
+    const s = mk({ protectedUntil: now + 86400000, checkedAt: now - 8 * 86400000 })
+    s._meta.rssHealth = { status: 'ok', checkedAt: now - 8 * 86400000 }
+    assert.ok(cp.dueKind(s, { healthKey: 'rssHealth' }, now), '订阅源不受 health 保护期影响')
+  })
   t('legadoReport.hubCheckStrength：强=站点层（http_4xx/http_5xx/ssrf/network-DNS），弱=引擎差异', () => {
     const lr = require('../src/core/legadoReport')
     assert.equal(lr.hubCheckStrength('http_4xx', ''), 'strong')
@@ -3476,7 +3552,7 @@ console.log('\n隐私防护:')
       assert.ok(st2.batchErrors >= 1, '批次失败被计数')
     } finally { net.fetchWithTimeout = oFetch; net.readText = oRead }
   })
-  await hrt('POST /api/legado/device/pull：手机新版 states → FAILED落标/PASSED忽略，direct+token在header', async () => {
+  await hrt('POST /api/legado/device/pull：FAILED落标+PASSED回填ok+UNCHECKABLE忽略，direct+token在header', async () => {
     const fs2 = require('node:fs'), p2 = require('node:path'), os2 = require('node:os')
     const td = fs2.mkdtempSync(p2.join(os2.tmpdir(), 'bsh-device-pull-'))
     const oldDir = process.env.DATA_DIR
@@ -3489,6 +3565,7 @@ console.log('\n隐私防护:')
         data: { states: [
           { bookSourceUrl: 'https://a.example/s', status: 'FAILED', detail: '搜索失效' },
           { bookSourceUrl: 'https://b.example/s', status: 'PASSED', detail: 'ok' },
+          { bookSourceUrl: 'https://d.example/s', status: 'PASSED', detail: 'ok' },
           { bookSourceUrl: 'https://c.example/s', status: 'UNCHECKABLE', detail: '?' }
         ] }, isSuccess: true, errorMsg: ''
       }) }
@@ -3498,7 +3575,13 @@ console.log('\n隐私防护:')
     process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
     try {
       const mk = (url) => ({ bookSourceUrl: url, bookSourceName: url, searchUrl: 'https://x/?q={{key}}', ruleSearch: '[]', _meta: { health: { status: 'ok' } } })
-      store.savePool('sources', [mk('https://a.example/s'), mk('https://b.example/s'), mk('https://c.example/s')])
+      store.savePool('sources', [
+        mk('https://a.example/s'), mk('https://b.example/s'), mk('https://c.example/s'), mk('https://d.example/s')
+      ].map(s => {
+        if (s.bookSourceUrl === 'https://b.example/s') s._meta.health.status = 'needs_interaction'
+        if (s.bookSourceUrl === 'https://c.example/s') s._meta.health.status = 'unsupported'
+        return s
+      }))
       ;['subscriptions', 'rules', 'tts'].forEach(k => store.savePool(k, []))
       const body = { baseUrl: 'http://10.0.0.9:1122/', token: 'devtok123', noRecheck: true }
       const req = { on(ev, fn) { if (ev === 'data') setImmediate(() => fn(Buffer.from(JSON.stringify(body)))); if (ev === 'end') setImmediate(() => fn()); return this } }
@@ -3510,13 +3593,24 @@ console.log('\n隐私防护:')
       assert.equal(calls[0].channel, 'direct', '内网手机直连不走代理')
       assert.equal(calls[0].opts.headers['X-Legado-Token'], 'devtok123', 'token 在 header')
       assert.ok(!calls[0].url.includes('devtok123'), 'token 不进 URL')
-      assert.equal(r.parsed, 1, '只解析 FAILED 一条')
+      assert.equal(r.parsed, 1, 'FAILED 解析一条')
       assert.equal(r.matched, 1); assert.equal(r.marked, 1)
+      assert.equal(r.passedParsed, 2, 'PASSED 解析两条')
+      assert.equal(r.passed, 1, 'needs_interaction 那条回填 ok')
+      assert.equal(r.passedSkipped, 1, 'ok 那条有结论跳过')
+      assert.ok(r.protectedUntil > r.at || r.protectedUntil > 0, '返回保护期')
       const pool = store.loadPool('sources')
       const a = pool.find(s => s.bookSourceUrl === 'https://a.example/s')
       const b = pool.find(s => s.bookSourceUrl === 'https://b.example/s')
+      const c = pool.find(s => s.bookSourceUrl === 'https://c.example/s')
+      const d = pool.find(s => s.bookSourceUrl === 'https://d.example/s')
       assert.ok((a._meta.manual || {}).legadoError, 'FAILED 落 legadoError')
-      assert.ok(!(b._meta.manual || {}).legadoError, 'PASSED 不落标')
+      assert.equal(b._meta.health.status, 'ok', 'PASSED 回填 ok')
+      assert.ok(b._meta.health.protectedUntil > 0, '回填带保护期')
+      assert.ok(!(b._meta.manual || {}).legadoError, 'PASSED 不落坏标')
+      assert.equal(c._meta.health.status, 'unsupported', 'UNCHECKABLE 不动')
+      assert.equal(d._meta.health.status, 'ok', '有结论的 PASSED 不翻（保持 ok，无保护期）')
+      assert.ok(!d._meta.health.protectedUntil, '有结论的无保护期')
     } finally {
       net.fetchWithTimeout = oFetch; net.readText = oRead; checker.checkAll = oCheckAll
       if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
@@ -3564,6 +3658,9 @@ console.log('\n隐私防护:')
     assert.ok(html.includes('id="legadoDevicePullBtn"') && html.includes('id="legadoDevicePullResult"'), 'index.html 有手机拉取按钮和结果区')
     assert.ok(app.includes("api.legadoDevicePull(") && app.includes('push.legado.deviceBaseUrl') && app.includes('push.legado.deviceToken'), 'app.js 绑定手机拉取按钮+设置项')
     assert.ok('deviceBaseUrl' in def.push.legado && 'deviceToken' in def.push.legado, 'config.default.json 有手机拉取配置默认值')
+    assert.equal(def.push.legado.passedProtectDays, 7, '默认保护期7天')
+    assert.ok(app.includes('push.legado.passedProtectDays'), '设置页有保护期配置')
+    assert.ok(app.includes('回填 ok'), '前端结果文案含回填 ok')
   })
 
   console.log('网络TTS朗读引擎(kind=tts):')

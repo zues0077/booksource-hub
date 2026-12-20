@@ -86,7 +86,8 @@
       "onlyVerified": false,
       "keyword": "我的",
       "deviceBaseUrl": "",
-      "deviceToken": ""
+      "deviceToken": "",
+      "passedProtectDays": 7
     },
     "publishBaseUrl": ""
   },

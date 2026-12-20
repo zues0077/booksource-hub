@@ -96,14 +96,16 @@ function normalizeCheckStates(resp) {
   const seen = new Set()
   for (const it of states) {
     if (!it || typeof it !== 'object') continue
-    if (String(it.status || '').toUpperCase() !== 'FAILED') continue // PASSED/UNCHECKABLE/其它一律忽略
+    const st = String(it.status || '').toUpperCase()
+    if (st !== 'FAILED' && st !== 'PASSED') continue // UNCHECKABLE/其它忽略；FAILED 走标注、PASSED 走回填
     const u = trimUrl(it.bookSourceUrl || it.url || '')
     if (!u || seen.has(u)) continue
     seen.add(u)
     const detail = String(it.detail || '').trim()
     const reason = detail.slice(0, 120)
     const raw = String(it.raw || detail || JSON.stringify({ status: it.status, checkedAt: it.checkedAt, revision: it.revision })).slice(0, 300)
-    out.push({ url: u, reason, raw, source: 'legado-check' })
+    out.push({ url: u, reason, raw, source: 'legado-check', status: st,
+      checkedAt: Number(it.checkedAt) || 0, revision: it.revision == null ? '' : String(it.revision) })
   }
   return out
 }
@@ -147,10 +149,11 @@ function pushUniq(list, seen, entry) {
 }
 
 /**
- * 归一任意输入为 [{ url, reason, raw, source }]。
+ * 归一任意输入为 [{ url, reason, raw, source, status? }]。
  * @param {any} input  { urls, items, text } 或字符串或数组
+ * @param {object} opts 可选：{ statuses:['PASSED'] } 只保留指定状态（FAILED/PASSED）；不传则行为不变（默认仍只收 FAILED）
  */
-function normalizeReport(input) {
+function normalizeReport(input, opts) {
   const out = []
   const seen = new Set()
 
@@ -245,7 +248,10 @@ function normalizeReport(input) {
     const hasStates = !!statesObj
     if (!input.items && !input.urls && !input.text && !Array.isArray(input.results) && !hasStates && (input.bookSourceUrl || input.bookSources)) addEntity(input)
   }
-  return out
+  const want = opts && opts.statuses
+  if (want && want.length) return out.filter(e => want.includes(e.status || 'FAILED'))
+  // 默认只收 FAILED（PASSED 必须显式 opts.statuses 才取），保证 applyReport 等旧调用行为不变
+  return out.filter(e => (e.status || 'FAILED') === 'FAILED')
 }
 
 module.exports = {
