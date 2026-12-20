@@ -1279,15 +1279,32 @@ const routes = {
       const g = login.headers && typeof login.headers.get === 'function' ? login.headers.get('set-cookie') : ''
       return g ? String(g).split(/;\s*(?=[^;=]+=)/).map(c => String(c).split(';')[0]).filter(Boolean).join('; ') : ''
     })()
-    try {
-      check = await post('/api/sources/hub-check', { keyword, timeoutMs },
-        Object.assign({ 'X-CSRF-Token': csrf }, rawCookie ? { Cookie: rawCookie } : {}))
-    } catch (e) {
-      return { ok: false, error: '调用 hub-check 失败：' + String(e && e.message || e).slice(0, 120) }
+    // 分批拉：单次 hub-check 跑全量源会超时（实测 1739 源 >120s，整轮被 abort），按 batchSize 切片循环。
+    // ids 默认取池内全部 URL（本地读，不多一次网络请求）；调用方也可直接传 ids。
+    const authHeaders = Object.assign({ 'X-CSRF-Token': csrf }, rawCookie ? { Cookie: rawCookie } : {})
+    const batchSize = Math.max(1, Math.min(500, Number(body.batchSize) || 100))
+    const perBatchTimeout = Math.min(timeoutMs, 60000)
+    const ids = (body && Array.isArray(body.ids) && body.ids.length)
+      ? body.ids.map(String)
+      : store.loadPool('sources').map(s => s && s.bookSourceUrl).filter(Boolean)
+    const allResults = []
+    let batches = 0, batchErrors = 0, lastErr = '', mergedCheckedAt = 0
+    for (let i = 0; i < ids.length; i += batchSize) {
+      let r
+      try {
+        r = await post('/api/sources/hub-check', { ids: ids.slice(i, i + batchSize), keyword, timeoutMs: perBatchTimeout }, authHeaders)
+      } catch (e) {
+        batchErrors++; lastErr = String(e && e.message || e).slice(0, 120); continue
+      }
+      if (!r.ok || !r.json || !Array.isArray(r.json.results)) {
+        batchErrors++; lastErr = 'HTTP ' + r.status + (r.json && r.json.error ? ' ' + String(r.json.error).slice(0, 80) : ''); continue
+      }
+      batches++
+      if (r.json.checkedAt) mergedCheckedAt = r.json.checkedAt
+      allResults.push(...r.json.results)
     }
-    if (!check.ok || !check.json || !Array.isArray(check.json.results)) {
-      return { ok: false, error: 'hub-check 返回异常：HTTP ' + check.status + (check.json && check.json.error ? ' ' + String(check.json.error).slice(0, 80) : '') }
-    }
+    if (batches === 0) return { ok: false, error: 'hub-check 全部批次失败：' + (lastErr || '无结果') }
+    check = { ok: true, json: { total: allResults.length, checkedAt: mergedCheckedAt, keyword, results: allResults } }
     const noRecheck = !!(body && body.noRecheck)
     let applied
     try {
@@ -1321,6 +1338,8 @@ const routes = {
       ignored: applied.ignored,
       unmatched: applied.unmatched.length,
       recheckQueued,
+      batches,
+      batchErrors,
       rows: applied.rows.slice(0, 50)
     }
   },

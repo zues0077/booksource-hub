@@ -3334,6 +3334,45 @@ console.log('\n隐私防护:')
       store.setDataDir(process.env.DATA_DIR || p2.join(__dirname, '..', 'data'))
     }
   })
+  await hrt('POST /api/legado/pull：分批拉——池内源按 batchSize 切片循环、结果累加（不超时）', async () => {
+    const fs2 = require('node:fs'), p2 = require('node:path'), os2 = require('node:os')
+    const td = fs2.mkdtempSync(p2.join(os2.tmpdir(), 'bsh-legado-batch-'))
+    const oldDir = process.env.DATA_DIR
+    const routes = webAuth.routes
+    const oFetch = net.fetchWithTimeout, oRead = net.readText, oCheckAll = checker.checkAll
+    const calls = []
+    net.fetchWithTimeout = async (url, opts, timeoutMs, channel) => {
+      calls.push({ url, opts, channel })
+      if (/\/api\/auth\/login$/.test(url)) {
+        return { ok: true, status: 200, headers: { get: () => null }, __body: JSON.stringify({ csrfToken: 'csrf-x' }) }
+      }
+      const hcBody = JSON.parse(opts.body)
+      const results = (hcBody.ids || []).map(id => ({ id, name: id, url: id, status: 'FAILED', category: 'http_5xx', error: 'HTTP 502', latencyMs: 10, resultCount: 0 }))
+      return { ok: true, status: 200, headers: { get: () => null }, __body: JSON.stringify({ total: results.length, checkedAt: 1, keyword: '我的', results }) }
+    }
+    net.readText = async (res) => String(res && res.__body || '')
+    checker.checkAll = async () => []
+    process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+    try {
+      const urls = ['https://x1.example/s', 'https://x2.example/s', 'https://x3.example/s', 'https://x4.example/s', 'https://x5.example/s']
+      store.savePool('sources', urls.map(u => ({ bookSourceUrl: u, bookSourceName: u, searchUrl: 's', ruleSearch: '[]', _meta: { health: { status: 'dead' } } })))
+      ;['subscriptions', 'rules', 'tts'].forEach(k => store.savePool(k, []))
+      const body = { baseUrl: 'http://lg:9/', password: 'p', keyword: '我的', batchSize: 2, noRecheck: true }
+      const req = { on(ev, fn) { if (ev === 'data') setImmediate(() => fn(Buffer.from(JSON.stringify(body)))); if (ev === 'end') setImmediate(() => fn()); return this } }
+      const r = await routes['POST /api/legado/pull'](req)
+      assert.equal(r.ok, true, JSON.stringify(r))
+      const hcCalls = calls.filter(c => /hub-check/.test(c.url))
+      assert.equal(hcCalls.length, 3, '5 条按 batchSize=2 → 3 批')
+      assert.equal(r.batches, 3); assert.equal(r.batchErrors, 0)
+      assert.deepEqual(JSON.parse(hcCalls[0].opts.body).ids, ['https://x1.example/s', 'https://x2.example/s'], '第一批 ids')
+      assert.equal(hcCalls[0].channel, 'direct')
+      assert.equal(r.total, 5, '结果累加为 5'); assert.equal(r.failed, 5)
+    } finally {
+      net.fetchWithTimeout = oFetch; net.readText = oRead; checker.checkAll = oCheckAll
+      if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+      store.setDataDir(process.env.DATA_DIR || p2.join(__dirname, '..', 'data'))
+    }
+  })
   await hrt('POST /api/legado/pull：缺 baseUrl/password 返回明确错误（不发起网络请求）', async () => {
     const routes = webAuth.routes
     const oFetch = net.fetchWithTimeout
