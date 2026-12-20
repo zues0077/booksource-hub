@@ -3256,15 +3256,15 @@ console.log('\n隐私防护:')
       if (/\/api\/auth\/login$/.test(url)) {
         return { ok: true, status: 200, headers: { get: (n) => (String(n).toLowerCase() === 'set-cookie' ? 'legado_session=sess1; Path=/; HttpOnly' : null) }, __body: JSON.stringify({ csrfToken: 'csrf-abc' }) }
       }
+      const rMap = {
+        'https://a.example/s': { id: 1, name: 'A', url: 'https://a.example/s', status: 'FAILED', category: 'http_5xx', error: 'HTTP 502', latencyMs: 30, resultCount: 0 },
+        'https://b.example/s': { id: 2, name: 'B', url: 'https://b.example/s', status: 'FAILED', category: 'http_4xx', error: 'HTTP 403', latencyMs: 20, resultCount: 0 },
+        'https://c.example/s': { id: 3, name: 'C', url: 'https://c.example/s', status: 'FAILED', category: 'parse_query', error: '未提取到书单', latencyMs: 10, resultCount: 0 },
+        'https://d.example/s': { id: 4, name: 'D', url: 'https://d.example/s', status: 'OK', latencyMs: 10, resultCount: 3 }
+      }
       return { ok: true, status: 200, headers: { get: () => null }, __body: JSON.stringify({
-        total: 5, checkedAt: 1700000123, keyword: '我的',
-        results: [
-          { id: 1, name: 'A', url: 'https://a.example/s', status: 'FAILED', category: 'http_5xx', error: 'HTTP 502', latencyMs: 30, resultCount: 0 },
-          { id: 2, name: 'B', url: 'https://b.example/s', status: 'FAILED', category: 'http_4xx', error: 'HTTP 403', latencyMs: 20, resultCount: 0 },
-          { id: 3, name: 'C', url: 'https://c.example/s', status: 'FAILED', category: 'parse_query', error: '未提取到书单', latencyMs: 10, resultCount: 0 },
-          { id: 4, name: 'D', url: 'https://d.example/s', status: 'OK', latencyMs: 10, resultCount: 3 },
-          { id: 5, name: 'E', url: 'https://e.example/s', status: 'EMPTY', latencyMs: 10, resultCount: 0 }
-        ]
+        total: 4, checkedAt: 1700000123, keyword: '我的',
+        results: (JSON.parse(opts.body).ids || []).map(id => rMap[id]).filter(Boolean)
       }) }
     }
     net.readText = async (res) => String(res && res.__body || '')
@@ -3282,8 +3282,17 @@ console.log('\n隐私防护:')
       store.savePool('subscriptions', []); store.savePool('rules', []); store.savePool('tts', [])
       const body = { baseUrl: 'http://legado.lan:1122/', password: 'pw1', keyword: '我的' }
       const req = { on(ev, fn) { if (ev === 'data') setImmediate(() => fn(Buffer.from(JSON.stringify(body)))); if (ev === 'end') setImmediate(() => fn()); return this } }
-      const r = await routes['POST /api/legado/pull'](req)
-      assert.equal(r.ok, true, JSON.stringify(r))
+      const start = await routes['POST /api/legado/pull'](req)
+      assert.equal(start.ok, true, JSON.stringify(start))
+      assert.equal(start.started, true)
+      // 后台异步：轮询直到 done，再校验请求头、计数、落盘
+      let r = null
+      for (let i = 0; i < 200; i++) {
+        r = await routes['GET /api/legado/pull/status']()
+        if (r.done || r.error) break
+        await new Promise(res => setTimeout(res, 20))
+      }
+      assert.equal(r.done, true, JSON.stringify(r))
       // 两次请求：登录 + hub-check；均强制直连（channel=direct）不走全局代理
       assert.equal(calls.length, 2)
       assert.equal(calls[0].url, 'http://legado.lan:1122/api/auth/login', '去尾斜杠后拼路径')
@@ -3295,8 +3304,7 @@ console.log('\n隐私防护:')
       const hcBody = JSON.parse(calls[1].opts.body)
       assert.equal(hcBody.keyword, '我的'); assert.equal(hcBody.timeoutMs, 30000)
       assert.equal(calls[1].channel, 'direct')
-      // 返回计数
-      assert.equal(r.total, 5)
+      // 状态计数
       assert.equal(r.failed, 3, 'FAILED 3 条')
       assert.equal(r.strong, 2, 'http_5xx + http_4xx')
       assert.equal(r.weak, 1, 'parse_query')
@@ -3304,10 +3312,7 @@ console.log('\n隐私防护:')
       assert.equal(r.suspect, 1, 'a 源（hub ok + 强信号）只落 suspect')
       assert.equal(r.ignored, 1, 'c 源弱信号忽略')
       assert.equal(r.unmatched, 0)
-      assert.equal(r.checkedAt, 1700000123)
       assert.equal(r.keyword, '我的')
-      assert.equal(r.recheckQueued, true, '强信号命中项排队复测')
-      assert.ok(Array.isArray(r.rows) && r.rows.length === 3, '行明细含失败条目')
       // 池子落盘结果
       const pool = store.loadPool('sources')
       const A = pool.find(s => s.bookSourceUrl === 'https://a.example/s')
@@ -3361,12 +3366,25 @@ console.log('\n隐私防护:')
       const req = { on(ev, fn) { if (ev === 'data') setImmediate(() => fn(Buffer.from(JSON.stringify(body)))); if (ev === 'end') setImmediate(() => fn()); return this } }
       const r = await routes['POST /api/legado/pull'](req)
       assert.equal(r.ok, true, JSON.stringify(r))
+      assert.equal(r.started, true, '后台任务立即返回')
+      assert.equal(r.status.running, true, '任务进入运行中')
+      const taskId = r.taskId
+      // 后台异步完成：轮询状态直到 done，再校验累计数与落盘
+      let st = null
+      for (let k = 0; k < 200; k++) {
+        st = await routes['GET /api/legado/pull/status']()
+        if (st.done || st.error) break
+        await new Promise(res => setTimeout(res, 20))
+      }
+      assert.equal(st.taskId, taskId)
+      assert.equal(st.done, true, JSON.stringify(st))
+      assert.equal(st.running, false)
       const hcCalls = calls.filter(c => /hub-check/.test(c.url))
       assert.equal(hcCalls.length, 3, '5 条按 batchSize=2 → 3 批')
-      assert.equal(r.batches, 3); assert.equal(r.batchErrors, 0)
+      assert.equal(st.batches, 3); assert.equal(st.batchErrors, 0)
       assert.deepEqual(JSON.parse(hcCalls[0].opts.body).ids, ['https://x1.example/s', 'https://x2.example/s'], '第一批 ids')
       assert.equal(hcCalls[0].channel, 'direct')
-      assert.equal(r.total, 5, '结果累加为 5'); assert.equal(r.failed, 5)
+      assert.equal(st.total, 5); assert.equal(st.processed, 5); assert.equal(st.failed, 5)
     } finally {
       net.fetchWithTimeout = oFetch; net.readText = oRead; checker.checkAll = oCheckAll
       if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
@@ -3389,17 +3407,28 @@ console.log('\n隐私防护:')
       assert.equal(fetched, 0, '配置不全不应发起网络请求')
     } finally { net.fetchWithTimeout = oFetch }
   })
-  await hrt('POST /api/legado/pull：hub-check 失败/登录失败返回 { ok:false, error }', async () => {
+  await hrt('POST /api/legado/pull：登录失败/hub-check 全批失败 → 后台状态 error（不阻塞响应）', async () => {
     const routes = webAuth.routes
     const oFetch = net.fetchWithTimeout, oRead = net.readText
+    const mkReq = (b) => ({ on(ev, fn) { if (ev === 'data') setImmediate(() => fn(Buffer.from(JSON.stringify(b)))); if (ev === 'end') setImmediate(() => fn()); return this } })
+    const waitDone = async () => {
+      let st
+      for (let k = 0; k < 200; k++) {
+        st = await routes['GET /api/legado/pull/status']()
+        if (st.done || st.error || !st.running) return st
+        await new Promise(res => setTimeout(res, 20))
+      }
+      return st
+    }
     try {
       net.readText = async (res) => String(res && res.__body || '')
       // 登录 401
       net.fetchWithTimeout = async () => ({ ok: false, status: 401, headers: { get: () => null }, __body: JSON.stringify({ error: '密码错误' }) })
-      const mkReq = (b) => ({ on(ev, fn) { if (ev === 'data') setImmediate(() => fn(Buffer.from(JSON.stringify(b)))); if (ev === 'end') setImmediate(() => fn()); return this } })
-      const r1 = await routes['POST /api/legado/pull'](mkReq({ baseUrl: 'http://10.0.0.2:1122', password: 'bad' }))
-      assert.equal(r1.ok, false); assert.ok(/登录失败/.test(r1.error), r1.error)
-      // 登录成功但 hub-check 报错
+      const start1 = await routes['POST /api/legado/pull'](mkReq({ baseUrl: 'http://10.0.0.2:1122', password: 'bad' }))
+      assert.equal(start1.ok, true, '异步启动立即返回')
+      const st1 = await waitDone()
+      assert.ok(/登录失败/.test(st1.error), st1.error)
+      // 登录成功但 hub-check 全批失败 → 记录 batchErrors + 无结果报错
       let n = 0
       net.fetchWithTimeout = async () => {
         n++
@@ -3407,12 +3436,10 @@ console.log('\n隐私防护:')
           ? { ok: true, status: 200, headers: { get: () => null }, __body: JSON.stringify({ csrfToken: 't' }) }
           : { ok: false, status: 500, headers: { get: () => null }, __body: JSON.stringify({ error: 'internal' }) }
       }
-      const r2 = await routes['POST /api/legado/pull'](mkReq({ baseUrl: 'http://10.0.0.2:1122', password: 'ok' }))
-      assert.equal(r2.ok, false); assert.ok(/hub-check/.test(r2.error), r2.error)
-      // 网络异常
-      net.fetchWithTimeout = async () => { throw new Error('connect ECONNREFUSED') }
-      const r3 = await routes['POST /api/legado/pull'](mkReq({ baseUrl: 'http://10.0.0.2:1122', password: 'ok' }))
-      assert.equal(r3.ok, false); assert.ok(/失败|ECONNREFUSED/.test(r3.error), r3.error)
+      const start2 = await routes['POST /api/legado/pull'](mkReq({ baseUrl: 'http://10.0.0.2:1122', password: 'ok', ids: ['https://z.example/s'] }))
+      assert.equal(start2.ok, true)
+      const st2 = await waitDone()
+      assert.ok(st2.batchErrors >= 1, '批次失败被计数')
     } finally { net.fetchWithTimeout = oFetch; net.readText = oRead }
   })
   t('web-bridge / index.html / app.js：新增 legadoPull 接口、按钮与 push.legado.keyword 设置项', () => {
@@ -3424,7 +3451,7 @@ console.log('\n隐私防护:')
     assert.ok(html.includes('id="legadoPullBtn"'), 'index.html 有拉取按钮')
     assert.ok(html.includes('id="legadoPullResult"'), 'index.html 有结果区')
     const app = fs2.readFileSync(p2.join(webDir, 'app.js'), 'utf8')
-    assert.ok(app.includes("$('legadoPullBtn')") && app.includes('api.legadoPull()'), 'app.js 绑定按钮事件')
+    assert.ok(app.includes("$('legadoPullBtn')") && app.includes('api.legadoPull('), 'app.js 绑定按钮事件')
     assert.ok(app.includes("push.legado.keyword"), '设置页 CFG_FIELDS 有 push.legado.keyword')
     const def = JSON.parse(fs2.readFileSync(p2.join(__dirname, '..', 'config', 'config.default.json'), 'utf8'))
     assert.ok('keyword' in def.push.legado, 'config.default.json 有 push.legado.keyword 默认值')

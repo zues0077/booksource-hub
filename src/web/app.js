@@ -1002,19 +1002,31 @@
     loadLegadoErrors()
   }
   if ($('legadoRefreshBtn')) $('legadoRefreshBtn').onclick = loadLegadoErrors
-  // 从 legado-server 拉取校验（/api/legado/pull）：双证据落标，返回强/弱信号与标注/可疑计数
+  // 从 legado-server 拉取校验：启动后台任务 + 轮询进度（不再长时间阻塞按钮）
   if ($('legadoPullBtn')) $('legadoPullBtn').onclick = async e => {
     const out = $('legadoPullResult')
-    e.target.disabled = true; out.textContent = '正在从 legado-server 拉取校验（可能需等待数分钟）…'
+    e.target.disabled = true; out.textContent = '正在启动后台拉取任务…'
     let r
-    try { r = await api.legadoPull() } finally { e.target.disabled = false }
-    if (!r || !r.ok) { out.textContent = '拉取失败：' + ((r && r.error) || '未知错误'); return }
-    out.textContent = `共校验 ${r.total} 条｜失败 ${r.failed}（强信号 ${r.strong} / 弱信号 ${r.weak}）→ 标注坏源 ${r.marked} 条、可疑 ${r.suspect} 条、忽略 ${r.ignored} 条` +
-      (r.unmatched ? `｜未在池中 ${r.unmatched} 条` : '') +
-      (r.recheckQueued ? '｜已排队强制复测' : '') +
-      (r.weak ? '\n弱信号（引擎差异，不标坏源）：仅记日志，不剔除发布' : '')
-    toast(r.marked ? '已标注 ' + r.marked + ' 条坏源' : (r.suspect ? '可疑 ' + r.suspect + ' 条（不剔除）' : '没有需要标注的源'))
-    loadLegadoErrors()
+    try { r = await api.legadoPull({ batchSize: 50 }) } catch (err) { e.target.disabled = false; out.textContent = '启动失败：' + err.message; return }
+    if (!r || !r.ok) { e.target.disabled = false; out.textContent = '启动失败：' + ((r && r.error) || '未知错误'); return }
+    out.textContent = `后台任务已启动（taskId=${r.taskId}），校验中…`
+    const poll = async () => {
+      let st
+      try { st = await api.legadoPullStatus() } catch (err) { out.textContent = '进度查询失败：' + err.message; e.target.disabled = false; return }
+      if (!st || !st.ok) { e.target.disabled = false; return }
+      if (st.running) {
+        out.textContent = `后台校验中：已处理 ${st.processed}/${st.total} 条（${st.batches} 批）｜失败 ${st.failed}（强 ${st.strong}/弱 ${st.weak}）→ 标注 ${st.marked}/可疑 ${st.suspect}`
+        setTimeout(poll, 3000)
+        return
+      }
+      e.target.disabled = false
+      if (st.error) { out.textContent = '拉取失败：' + st.error; return }
+      out.textContent = `后台校验完成：共 ${st.processed} 条｜失败 ${st.failed}（强 ${st.strong}/弱 ${st.weak}）→ 标注坏源 ${st.marked} 条、可疑 ${st.suspect} 条、忽略 ${st.ignored} 条｜批次失败 ${st.batchErrors}` +
+        (st.unmatched ? `｜未在池中 ${st.unmatched} 条` : '')
+      toast(st.marked ? '已标注 ' + st.marked + ' 条坏源' : '拉取完成，没有需要标注的源')
+      loadLegadoErrors()
+    }
+    setTimeout(poll, 2000)
   }
   loadLegadoErrors()
 
