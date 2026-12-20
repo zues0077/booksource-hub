@@ -9,8 +9,9 @@
  * 归一规则（顺序）：
  *   1. 数组/对象已经是"书源实体"（有 bookSourceUrl）→ 直接取，并识别 legado 校验失效信号；
  *   2. hub-check 响应 { results:[...] }（legado-server /api/sources/hub-check）→ 只收 FAILED 条目；
- *   3. URL 清单（每行一个，允许带 http(s):// 前缀、尾部注释）；
- *   4. 任意文本：用正则抠出所有 http(s) URL 及其后面一行的行尾说明。
+ *   3. 官方新版 LegadoTeam /getBookSourceCheckStates 响应 { states:[...] }（或 state 数组）→ 只收 FAILED，reason 取 detail，PASSED/UNCHECKABLE 忽略；
+ *   4. URL 清单（每行一个，允许带 http(s):// 前缀、尾部注释）；
+ *   5. 任意文本：用正则抠出所有 http(s) URL 及其后面一行的行尾说明。
  * 去重（同 URL 只留一条，保留第一条的 reason/raw），保持出现顺序。
  *
  * 双证据（见 hubCheckStrength）：legado FAILED 不能直接当坏源。引擎差异类（parse_query/
@@ -65,6 +66,42 @@ function normalizeHubCheck(resp) {
     if (!e || seen.has(e.url)) continue
     seen.add(e.url)
     out.push(e)
+  }
+  return out
+}
+
+/**
+ * 官方新版 LegadoTeam 的独立校验状态表 BookSourceCheckState（device-local 元数据，
+ * 不随书源导出/备份，见架构文档 §路径A）。/getBookSourceCheckStates 返回 { states:[...] }：
+ *   { bookSourceUrl, status: 'FAILED'|'PASSED'|'UNCHECKABLE', detail, checkedAt, revision }
+ * 只收 FAILED：归一为 { url, reason(detail), raw, source:'legado-check' }；PASSED/UNCHECKABLE 一律忽略
+ * （绝不能把通过的源标成报错）。与 hub-check 的 {results} 区分：这里认 {states} 包裹或 state 数组，
+ * 且以 bookSourceUrl + status 枚举判定，不碰书源实体的 group/comment 逻辑。
+ */
+function normalizeCheckStates(resp) {
+  const out = []
+  if (!resp || typeof resp !== 'object') return out
+  // 只认明确的 {states:[...]} 包裹或纯 state 数组；避免把 hub-check 的 {results} 误当新版
+  let states = null
+  if (Array.isArray(resp.states)) states = resp.states
+  else if (Array.isArray(resp)) {
+    // 纯数组：仅当元素带 status 且是新版枚举时按 state 处理，否则交给实体分支（书源数组）
+    const looksLikeState = resp.some(it => it && typeof it === 'object' && it.bookSourceUrl && /^(FAILED|PASSED|UNCHECKABLE)$/i.test(String(it.status || '')))
+    if (!looksLikeState) return out
+    states = resp
+  }
+  if (!states) return out
+  const seen = new Set()
+  for (const it of states) {
+    if (!it || typeof it !== 'object') continue
+    if (String(it.status || '').toUpperCase() !== 'FAILED') continue // PASSED/UNCHECKABLE/其它一律忽略
+    const u = trimUrl(it.bookSourceUrl || it.url || '')
+    if (!u || seen.has(u)) continue
+    seen.add(u)
+    const detail = String(it.detail || '').trim()
+    const reason = detail.slice(0, 120)
+    const raw = String(it.raw || detail || JSON.stringify({ status: it.status, checkedAt: it.checkedAt, revision: it.revision })).slice(0, 300)
+    out.push({ url: u, reason, raw, source: 'legado-check' })
   }
   return out
 }
@@ -150,6 +187,14 @@ function normalizeReport(input) {
       for (const e of normalizeHubCheck(obj)) pushUniq(out, seen, e)
       return
     }
+    if (obj && typeof obj === 'object' && !Array.isArray(obj) && Array.isArray(obj.states)) {
+      for (const e of normalizeCheckStates(obj)) pushUniq(out, seen, e)
+      return
+    }
+    if (Array.isArray(obj)) {
+      const states = normalizeCheckStates(obj)
+      if (states.length) { for (const e of states) pushUniq(out, seen, e); return }
+    }
     addEntity(obj)
   }
 
@@ -178,19 +223,27 @@ function normalizeReport(input) {
   }
 
   if (typeof input === 'string') addText(input)
-  else if (Array.isArray(input)) addUrls(input)
+  else if (Array.isArray(input)) {
+    // 纯数组：先试新版 check_states（元素带 status 枚举），否则按 URL/书源数组处理
+    const states = normalizeCheckStates(input)
+    if (states.length) { for (const e of states) pushUniq(out, seen, e) }
+    else addUrls(input)
+  }
   else if (input && typeof input === 'object') {
     // hub-check 响应 { results:[...] }：只收 FAILED
     if (Array.isArray(input.results)) addHubOrEntity(input)
+    // 官方新版 /getBookSourceCheckStates 响应 { states:[...] }：只收 FAILED
+    if (Array.isArray(input.states)) addHubOrEntity(input)
     if (input.items) { if (Array.isArray(input.items)) for (const it of input.items) addEntity(it); }
     if (input.urls) addUrls(input.urls)
     if (input.text) addText(input.text)
-    if (!input.items && !input.urls && !input.text && !Array.isArray(input.results) && (input.bookSourceUrl || input.bookSources)) addEntity(input)
+    const hasStates = Array.isArray(input.states)
+    if (!input.items && !input.urls && !input.text && !Array.isArray(input.results) && !hasStates && (input.bookSourceUrl || input.bookSources)) addEntity(input)
   }
   return out
 }
 
 module.exports = {
-  normalizeReport, normalizeHubCheck, hubCheckStrength, legadoEntityFailure,
+  normalizeReport, normalizeHubCheck, normalizeCheckStates, hubCheckStrength, legadoEntityFailure,
   LEGADO_GROUP_FAIL, LEGADO_COMMENT_ERR, HUB_CHECK_STRONG_CATEGORIES
 }

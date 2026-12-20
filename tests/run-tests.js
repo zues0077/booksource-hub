@@ -3148,6 +3148,36 @@ console.log('\n隐私防护:')
     assert.equal(out2.length, 2, 'JSON 字符串形态同样只收 FAILED')
     assert.equal(lr.normalizeReport({ results: [] }).length, 0)
   })
+  t('legadoReport.normalizeReport：官方新版 check_states {states:[...]}——只收 FAILED，PASSED/UNCHECKABLE 忽略，detail 作 reason', () => {
+    const lr = require('../src/core/legadoReport')
+    const resp = {
+      states: [
+        { bookSourceUrl: 'https://failed.com/s', status: 'FAILED', detail: '搜索无结果', checkedAt: 1700000000000, revision: 3 },
+        { bookSourceUrl: 'https://passed.com/s', status: 'PASSED', detail: '', checkedAt: 1700000000000, revision: 1 },
+        { bookSourceUrl: 'https://uncheck.com/s', status: 'UNCHECKABLE', detail: '需登录', checkedAt: 1700000000000, revision: 1 },
+        { bookSourceUrl: 'https://failed.com/s', status: 'FAILED', detail: '重复项', checkedAt: 1700000000001, revision: 4 }
+      ]
+    }
+    const out = lr.normalizeReport(resp)
+    assert.equal(out.length, 1, '只收 FAILED，且去重')
+    assert.equal(out[0].url, 'https://failed.com/s')
+    assert.equal(out[0].reason, '搜索无结果', 'detail 作 reason')
+    assert.equal(out[0].source, 'legado-check', '新分支 source 与 hub-check 统一')
+    // JSON 字符串形态（用户贴 /getBookSourceCheckStates 返回）
+    const out2 = lr.normalizeReport(JSON.stringify(resp))
+    assert.equal(out2.length, 1, 'JSON 字符串形态同样识别')
+    assert.equal(out2[0].reason, '搜索无结果')
+    // 纯 state 数组形态
+    const out3 = lr.normalizeReport(resp.states)
+    assert.equal(out3.length, 1, '纯数组形态同样识别')
+    // 空/无关输入不误判
+    assert.equal(lr.normalizeReport({ states: [] }).length, 0)
+    assert.equal(lr.normalizeReport({ states: [{ bookSourceUrl: 'https://x.com', status: 'PASSED' }] }).length, 0, 'PASSED 不误标')
+    // 不破坏原有书源数组：带失效分组的实体仍按 legado-check 处理
+    const ent = lr.normalizeReport([{ bookSourceUrl: 'https://e.com/s', bookSourceGroup: '小说,失效' }])
+    assert.equal(ent.length, 1)
+    assert.equal(ent[0].source, 'legado-check', '旧实体分支不受影响')
+  })
   t('legadoReport.hubCheckStrength：强=站点层（http_4xx/http_5xx/ssrf/network-DNS），弱=引擎差异', () => {
     const lr = require('../src/core/legadoReport')
     assert.equal(lr.hubCheckStrength('http_4xx', ''), 'strong')
@@ -3692,6 +3722,110 @@ console.log('\n隐私防护:')
       assert.equal(r.status, 'weak')
       assert.equal(r.evidence && r.evidence.failureReason, 'content_duplicate')
     })
+  })
+
+  console.log('JS 沙箱影子模式（vm 执行，不联网）:')
+  const shadowJs = require('../src/core/shadowJs')
+
+  await rt('shadowJs：纯计算 @js: 还原 searchUrl（无 ajax，不联网）', async () => {
+    const code = '@js:\n(function(){var b="searchkey="+encodeURIComponent(key);return "https://x.example/search/,"+JSON.stringify({method:"POST",body:b});})()'
+    const r = await shadowJs.runShadowJs(code, { key: '重生', page: 1, baseUrl: 'https://x.example', timeoutMs: 1000 })
+    assert.equal(r.ok, true)
+    assert.equal(r.ajaxCalls, 0)
+    assert.ok(/^https:\/\/x\.example\/search\//.test(r.value), '还原出 URL: ' + r.value)
+  })
+
+  await rt('shadowJs：java.ajax 两阶段回填（fetcher 注入，不联网）', async () => {
+    const code = '@js:\n(function(){var h=java.ajax("https://x.example/api?k="+encodeURIComponent(key));return "https://x.example/search?q="+h;})()'
+    const seen = []
+    const r = await shadowJs.runShadowJs(code, {
+      key: '重生', baseUrl: 'https://x.example', timeoutMs: 1000,
+      fetcher: async (url) => { seen.push(url); return { ok: true, text: 'ABC123' } }
+    })
+    assert.equal(r.ok, true)
+    assert.equal(r.ajaxCalls, 1)
+    assert.equal(seen.length, 1, '只抓一次')
+    assert.ok(/q=ABC123/.test(r.value), '回填后拼出 URL: ' + r.value)
+  })
+
+  await rt('shadowJs：交互源跳过（startBrowserAwait → skipped）', async () => {
+    const code = '@js:\njava.startBrowserAwait("https://x.example")'
+    const r = await shadowJs.runShadowJs(code, { key: 'a', timeoutMs: 1000 })
+    assert.equal(r.ok, false)
+    assert.equal(r.skipped, true)
+  })
+
+  await rt('shadowCheckJsSource：影子救活（还原URL→提取书单→rescued_ok）', async () => {
+    const src = {
+      bookSourceUrl: 'https://x.example', bookSourceName: '影子测试源',
+      searchUrl: '@js:\n(function(){return "https://x.example/search?k="+encodeURIComponent(key);})()',
+      ruleSearch: { bookList: '.item', name: 'a@text', bookUrl: 'a@href' }
+    }
+    const html = '<div class="item"><a href="/b/1">书甲</a></div><div class="item"><a href="/b/2">书乙</a></div>'
+    const fetcher = async (url) => {
+      // java.ajax 阶段不会被调用（纯计算），这里是还原后搜索请求
+      return { ok: true, status: 200, text: html, arrayBuffer: async () => Buffer.from(html, 'utf8') }
+    }
+    const cfg = { shadowJs: true, timeoutMs: 1000, _shadowFetcher: fetcher, _shadowResolve: async () => ({ ok: true, ips: ['8.8.8.8'] }) }
+    const r = await checker.shadowCheckJsSource(src, cfg, { generic: ['重生'] })
+    assert.equal(r.shadowStatus, 'rescued_ok', JSON.stringify(r))
+    assert.equal(r.bookCount, 2)
+    assert.ok(/影子救活/.test(r.shadowDetail))
+  })
+
+  await rt('shadowCheckJsSource：还原URL抓到空页 → rescued_weak（不判 dead）', async () => {
+    const src = {
+      bookSourceUrl: 'https://x.example', bookSourceName: '影子空页源',
+      searchUrl: '@js:\n(function(){return "https://x.example/search?k="+key;})()',
+      ruleSearch: { bookList: 'div.item' }
+    }
+    const html = '<html><body>无结果</body></html>'
+    const fetcher = async () => ({ ok: true, status: 200, text: html, arrayBuffer: async () => Buffer.from(html, 'utf8') })
+    const cfg = { shadowJs: true, timeoutMs: 1000, _shadowFetcher: fetcher, _shadowResolve: async () => ({ ok: true, ips: ['8.8.8.8'] }) }
+    const r = await checker.shadowCheckJsSource(src, cfg, { generic: ['x'] })
+    assert.equal(r.shadowStatus, 'rescued_weak', JSON.stringify(r))
+    assert.equal(r.bookCount, 0)
+  })
+
+  await rt('shadowCheckJsSource：非纯JS源 → shadow_skipped', async () => {
+    const src = { bookSourceUrl: 'https://x.example', searchUrl: 'https://x.example/search?k={{key}}' }
+    const r = await checker.shadowCheckJsSource(src, { timeoutMs: 1000 }, { generic: ['x'] })
+    assert.equal(r.shadowStatus, 'shadow_skipped')
+  })
+
+  await rt('影子SSRF：还原URL指向127.0.0.1 → 拒绝（不请求、不误判救活）', async () => {
+    const src = {
+      bookSourceUrl: 'https://x.example', bookSourceName: '私网源',
+      searchUrl: '@js:\n(function(){return "http://127.0.0.1:8080/search?k="+key;})()',
+      ruleSearch: {}
+    }
+    let fetched = false
+    const fetcher = async () => { fetched = true; return { ok: true, status: 200 } }
+    const r = await checker.shadowCheckJsSource(src, { shadowJs: true, timeoutMs: 1000, _shadowFetcher: fetcher, _shadowResolve: async () => ({ ok: true, ips: ['8.8.8.8'] }) }, { generic: ['x'] })
+    assert.equal(r.shadowStatus, 'still_unverifiable')
+    assert.equal(r.failureReason, 'private_ip')
+    assert.equal(fetched, false, '绝不能对私网地址发起请求')
+  })
+
+  await rt('影子模式不改主判定：checkAll 开启 shadowJs 后 health.status 不变、只写 _meta.shadowJsCheck', async () => {
+    const src = {
+      bookSourceUrl: 'https://x.example', bookSourceName: '影子隔离源',
+      searchUrl: '@js:\n(function(){return "";})()', // JS 还原失败 → 主判定本就测不了
+      ruleSearch: {},
+      _meta: { health: { status: 'unsupported', checkedAt: 1 } }
+    }
+    const origResolve = net.resolveHostIps, origRl = net.rateLimitAcquire, origFetch = net.fetchWithTimeout
+    net.resolveHostIps = async () => ({ ok: true, ips: ['8.8.8.8'] })
+    net.rateLimitAcquire = async () => {}
+    net.fetchWithTimeout = async () => ({ ok: false, status: 0 })
+    try {
+      const cfg = { shadowJs: true, timeoutMs: 500, force: true, checkKeywords: 1, depth: 'search', fastScan: false }
+      await checker.checkAll([src], cfg, { generic: ['x'] })
+      assert.equal(src._meta.health.status, 'unsupported', '主判定状态不被影子改动')
+      assert.ok(src._meta.shadowJsCheck, '影子结果单独落 _meta.shadowJsCheck')
+    } finally {
+      net.resolveHostIps = origResolve; net.rateLimitAcquire = origRl; net.fetchWithTimeout = origFetch
+    }
   })
 
   console.log(`\n结果: ${pass} 通过 / ${fail} 失败`)

@@ -16,6 +16,7 @@ const { sanitizeDetail } = require('./privacy')
 const rule = require('./ruleEngine')
 const { isPureJsSearchUrl } = require('./ruleEngine')
 const sand = require('../sandbox/sand')
+const { runShadowJs } = require('./shadowJs')
 const store = require('./store')
 const { pushLog } = require('./log')
 
@@ -26,6 +27,8 @@ const STATUS_RANK = {
 }
 /** 已验证过的状态（轻失败不推翻这些） */
 const VERIFIED = new Set(['ok', 'weak'])
+/** 影子模式针对的"测不了"状态（主判定不动，仅触发影子对照） */
+const UNVERIFIABLE = new Set(['unsupported', 'js_error', 'needs_interaction', 'uncheckable'])
 /** 网络类失败退避阶梯（小时）——抄 tickmao COOL_DOWN_HOURS */
 const COOL_DOWN_HOURS = [1, 6, 24, 72, 168]
 /** 网络类瞬时失败（"站点面前的天气"，不应直接判死） */
@@ -711,6 +714,115 @@ async function fullChainCheck(source, firstBook, cfg) {
  * @param {object} kwConfig keywords.json
  * @returns {Promise<object>} 结果（含 status/detail/latencyMs/revision/evidence）
  */
+/**
+ * 【影子模式】对"测不了"的纯 JS 源，尝试用沙箱执行 JS 还原 searchUrl 并做一次搜索验证。
+ * 硬性约束：只产出影子结论对象，**绝不写 health、绝不改主判定**，由调用方写进 _meta.shadowJsCheck。
+ * 网络全部走 net 层（每跳 resolveHostIps+isPrivateIp 复检 + rateLimitAcquire 限速）。
+ * 任何异常都收敛为 {shadowStatus:'shadow_error',...}，不向外抛。
+ *
+ * @returns {Promise<object>} {at, shadowStatus, shadowDetail, restoredUrl?, bookCount?, ajaxCalls?, failureReason?}
+ *   shadowStatus ∈ rescued_ok | rescued_weak | still_unverifiable | shadow_skipped | shadow_error
+ */
+async function shadowCheckJsSource(source, cfg, kwConfig) {
+  const at = Date.now()
+  const out = { at, shadowStatus: 'shadow_error', shadowDetail: '', ajaxCalls: 0 }
+  try {
+    const searchUrl = String(source.searchUrl || '')
+    if (!isPureJsSearchUrl(searchUrl)) {
+      out.shadowStatus = 'shadow_skipped'
+      out.shadowDetail = '非纯 JS searchUrl，影子仅针对测不了的纯 JS 源'
+      return out
+    }
+    const baseUrl = String(source.bookSourceUrl || '')
+    const timeoutMs = Number(cfg && cfg.timeoutMs) || 15000
+    const kw = ((kwConfig && kwConfig.generic) || ['重生'])[0] || '重生'
+    // 注入 fetcher：可注入 seam 供单测；默认 shadowJs 内部已带 SSRF+限速
+    const fetcher = (cfg && cfg._shadowFetcher) || null
+    const jsCtx = { key: kw, page: 1, baseUrl, timeoutMs }
+    if (fetcher) jsCtx.fetcher = fetcher
+
+    const r = await runShadowJs(searchUrl, jsCtx)
+    out.ajaxCalls = r.ajaxCalls || 0
+    if (r.skipped) {
+      out.shadowStatus = 'shadow_skipped'
+      out.shadowDetail = sanitizeDetail(r.error || '影子执行跳过')
+      return out
+    }
+    if (!r.ok || !r.value) {
+      out.shadowStatus = 'still_unverifiable'
+      out.shadowDetail = sanitizeDetail('JS 未还原出 searchUrl：' + (r.error || '空结果'))
+      out.failureReason = 'js_restore_failed'
+      return out
+    }
+
+    // 还原后的 URL 走 buildSearchRequest（处理 POST 选项串），再按现有 HTTP 链路验证
+    const restored = r.value
+    out.restoredUrl = sanitizeDetail(String(restored).split(',')[0].slice(0, 200))
+    const probeSource = Object.assign({}, source, { searchUrl: restored })
+    const req = rule.buildSearchRequest(probeSource, kw, 1)
+    if (!req.url || !/^https?:\/\//i.test(req.url)) {
+      out.shadowStatus = 'still_unverifiable'
+      out.shadowDetail = '还原后的搜索地址非法'
+      out.failureReason = 'restored_url_invalid'
+      return out
+    }
+
+    // 每跳私网复检（防还原 URL 指向内网）——resolveHostIps 可经 cfg._shadowResolve 注入以便单测
+    let host
+    try { host = new URL(req.url).hostname } catch (e) { out.shadowDetail = '还原 URL 解析失败'; return out }
+    const resolveFn = (cfg && cfg._shadowResolve) || net.resolveHostIps
+    // 字面量 IP 主机直接判（防注入 DNS/ rebinding 绕过）：主机名本身是私网 IP 一律拒绝
+    const isLiteralIp = /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(':')
+    if (isLiteralIp && net.isPrivateIp(host)) {
+      out.shadowStatus = 'still_unverifiable'
+      out.shadowDetail = '还原后目标为私网/回环字面量，拒绝请求（SSRF 防护）'
+      out.failureReason = 'private_ip'
+      return out
+    }
+    const resolved = await resolveFn(host)
+    if (!resolved.ok || (resolved.ips || []).some(net.isPrivateIp)) {
+      out.shadowStatus = 'still_unverifiable'
+      out.shadowDetail = '还原后目标为私网/回环，拒绝请求（SSRF 防护）'
+      out.failureReason = 'private_ip'
+      return out
+    }
+    await net.rateLimitAcquire(host)
+    let res
+    try {
+      const fetchFn = fetcher || net.fetchWithTimeout
+      res = await fetchFn(req.url, { method: req.method, body: req.body, headers: req.headers }, timeoutMs)
+    } catch (e) {
+      out.shadowStatus = 'still_unverifiable'
+      out.shadowDetail = sanitizeDetail('还原后请求失败: ' + String(e && e.message || e).slice(0, 80))
+      out.failureReason = 'fetch_failed'
+      return out
+    }
+    if (!res || !res.ok) {
+      out.shadowStatus = 'still_unverifiable'
+      out.shadowDetail = '还原后 HTTP ' + (res && res.status)
+      out.failureReason = 'http_' + (res && res.status)
+      return out
+    }
+    let text
+    try { text = await net.readText(res, timeoutMs) } catch (e) { text = '' }
+    const extracted = rule.extractBookList(text, probeSource.ruleSearch)
+    const books = (extracted && extracted.items) || []
+    out.bookCount = books.length
+    if (books.length > 0) {
+      out.shadowStatus = 'rescued_ok'
+      out.shadowDetail = `影子救活：JS 还原 searchUrl 后提取到 ${books.length} 条书单`
+    } else {
+      out.shadowStatus = 'rescued_weak'
+      out.shadowDetail = '影子可见：JS 还原 searchUrl、站点可达，但未提取到书单（疑似需登录/规则失配）'
+    }
+    return out
+  } catch (e) {
+    out.shadowStatus = 'shadow_error'
+    out.shadowDetail = sanitizeDetail('影子异常: ' + String(e && e.message || e).slice(0, 100))
+    return out
+  }
+}
+
 /** 测活内容口径：与展示/发布统一，优先已落库 _meta.facets.contentKind，回退旧 mediaType */
 function resolveMediaType(source) {
   const fm = source && source._meta && source._meta.facets
@@ -871,6 +983,18 @@ async function checkAll(sources, cfg, kwConfig, onResult) {
     } catch (e) {
       result = { id: s.bookSourceUrl, name: s.bookSourceName, status: 'uncheckable', detail: sanitizeDetail('测活异常: ' + String(e.message).slice(0, 80)), checkedAt: Date.now(), revision: (s._meta || {}).sha256 || '' }
     }
+    // 【影子模式】默认关闭；开启时对"测不了"的纯 JS 源跑沙箱影子验证，只写 _meta.shadowJsCheck，不改 health/status。
+    if (cfg && cfg.shadowJs && UNVERIFIABLE.has(result.status) && isPureJsSearchUrl(String(s.searchUrl || ''))) {
+      try {
+        const shadow = await shadowCheckJsSource(s, cfg, kwConfig)
+        s._meta = s._meta || {}
+        s._meta.shadowJsCheck = shadow
+      } catch (e) {
+        // 影子任何异常都不污染主判定
+        s._meta = s._meta || {}
+        s._meta.shadowJsCheck = { at: Date.now(), shadowStatus: 'shadow_error', shadowDetail: sanitizeDetail(String(e && e.message || e).slice(0, 100)), ajaxCalls: 0 }
+      }
+    }
     results.push(result)
     store.appendHealthEvidence(result)
     if (onResult) {
@@ -894,4 +1018,4 @@ async function checkAll(sources, cfg, kwConfig, onResult) {
   return results
 }
 
-module.exports = { checkOne, checkAll, applyHealth, detectStaticList, backoffHours, precheck, doSearch, fullChainCheck, resolveMediaType, classifyFailure, jsDomainFallback, fastScan, tcpProbe, STATUS_RANK, VERIFIED, COOL_DOWN_HOURS, isSwitchableFailure, contentProblem, tocProblem, distinctContents, extractChapterUrls }
+module.exports = { checkOne, checkAll, applyHealth, detectStaticList, backoffHours, precheck, doSearch, fullChainCheck, resolveMediaType, classifyFailure, jsDomainFallback, fastScan, tcpProbe, STATUS_RANK, VERIFIED, COOL_DOWN_HOURS, isSwitchableFailure, contentProblem, tocProblem, distinctContents, extractChapterUrls, shadowCheckJsSource }
