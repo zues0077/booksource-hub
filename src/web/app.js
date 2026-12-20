@@ -917,18 +917,32 @@
   }
 
   // ===== 发布 / 我的订阅 =====
-  // 订阅入口白名单：只展示对"手机装进书源"真正有用的入口；站点/标签/题材/旧别名不再展示但链接继续有效
+  // 【不再展示 ≠ 不再生成】红线：本页只是展示层收敛。后端 publisher.js 的 70 个文件照常生成、
+  // /publish/* 路由一行不动、所有已发 URL 继续 200 可用——包括 sources-liubei.json（=adult）、
+  // sources-app-legado.json（=sources.json）、sources-site-* / sources-genre-* / /publish/tag/* 旧链接。
+  // 手机里存着这些旧链接的用户完全不受影响；"不做展示"只是不在本页罗列，绝不删产物/改路径。
+  // 首屏四组：文本已并入「全部书源」（用户拍板）；按内容挑只剩漫画/有声；女频移到下方次级区。
   const SUB_GROUPS = [
-    { title: '全部书源', hint: '一次导入，全库可搜；大多数人选这条', keys: ['sources.json'] },
-    { title: '按内容挑', hint: '只想看小说、漫画或听书？选一类', keys: ['sources-text.json', 'sources-comic.json', 'sources-audio.json'] },
-    { title: '按人群挑', hint: '普通 / 成人 / 女频', keys: ['__normal__', 'sources-adult.json', 'sources-female.json'] },
-    { title: '换对象类型', hint: '订阅源 / 替换规则 / 网络朗读', keys: ['rss.json', 'rules.json', 'tts.json'] }
+    { title: '全部书源', hint: '一次导入，全库可搜（含小说文本）；大多数人选这条就够了', keys: ['sources.json'] },
+    { title: '按内容挑', hint: '只想看漫画或听书？选一类；小说文本已含在「全部书源」里', keys: ['sources-comic.json', 'sources-audio.json'] },
+    { title: '按人群挑', hint: '普通 / 成人；女频在下方「更多订阅」里', keys: ['__normal__', 'sources-adult.json'] },
+    { title: '换对象类型', hint: '订阅源 / 替换规则 / 网络朗读，按 Legado 的对象类型导入', keys: ['rss.json', 'rules.json', 'tts.json'] }
+  ]
+  // 次级区：这三类确有少数用途，需明确点击才看到（不是把没用的东西折叠藏起来）。
+  // 女频=少数偏好；待验子类=运维/高级用户自己验证；仅发现=只能浏览不能搜全书，必须标清楚。
+  const SUB_MORE_GROUPS = [
+    { title: '女频书源', hint: '女频向的少量书源，可与其它分类重叠', keys: ['sources-female.json'] },
+    { title: '待测书源（需自己验证）', hint: '服务端没拿到确定结论：要登录或引擎没支持，手机 Legado 里自己试；主要给排查用', keys: ['sources-unverified.json', 'sources-needs-login.json', 'sources-unsupported.json'] },
+    { title: '仅发现书源', hint: '只能浏览、不能搜全书，特殊用途，别当普通书源订', keys: ['sources-discovery.json'] }
   ]
   const SUB_LABEL = {
     'sources.json': '全部书源',
-    'sources-text.json': '小说文本', 'sources-comic.json': '漫画', 'sources-audio.json': '有声书',
-    '__normal__': '普通书源', 'sources-adult.json': '成人书源', 'sources-female.json': '女频书源',
-    'rss.json': '订阅源', 'rules.json': '替换规则', 'tts.json': '网络朗读'
+    'sources-comic.json': '漫画', 'sources-audio.json': '有声书',
+    '__normal__': '普通书源', 'sources-adult.json': '成人书源',
+    'rss.json': '订阅源', 'rules.json': '替换规则', 'tts.json': '网络朗读',
+    'sources-female.json': '女频书源',
+    'sources-unverified.json': '待测书源全批', 'sources-needs-login.json': '需登录书源', 'sources-unsupported.json': '引擎未支持书源',
+    'sources-discovery.json': '仅发现书源'
   }
   function subEntry(label, url) {
     return `<div class="sub-entry"><div class="sub-entry-main"><b>${esc(label)}</b><code>${esc(url)}</code></div>
@@ -946,12 +960,28 @@
       if (urls && urls[k]) return urls[k].startsWith('http') ? urls[k] : host + '/publish/' + k
       return host + '/publish/' + k
     }
-    box.innerHTML = SUB_GROUPS.map((g, gi) => {
+    const groupHtml = (g, gi) => {
+      // 次级区条目可能尚未生成（如某子类 0 条），此时 urls 为空仍给固定路径，点了会由后端路由决定；保持二维码 URL 稳定
       const entries = g.keys.map(k => subEntry(SUB_LABEL[k] || k, resolve(k))).join('')
       return `<div class="card sub-group${gi === 0 ? ' sub-group-primary' : ''}">
         <div class="page-head" style="margin-bottom:8px"><div><h3 style="font-size:15px;margin:0">${esc(g.title)}</h3><div class="sub">${esc(g.hint)}</div></div></div>
         ${entries}</div>`
-    }).join('')
+    }
+    // 首屏四组常显
+    let html = SUB_GROUPS.map(groupHtml).join('')
+    // 次级区：默认收起，点标题才展开（明确点击，不是藏垃圾）
+    html += `<div class="sub-more" id="subMoreWrap">
+      <button class="sub-more-toggle" id="subMoreToggle" aria-expanded="false">更多订阅（女频 / 待测 / 仅发现） ▾</button>
+      <div class="sub-more-body" id="subMoreBody" style="display:none">${SUB_MORE_GROUPS.map(groupHtml).join('')}</div>
+    </div>`
+    box.innerHTML = html
+    const moreBtn = $('subMoreToggle'), moreBody = $('subMoreBody')
+    if (moreBtn && moreBody) moreBtn.onclick = () => {
+      const open = moreBody.style.display !== 'none'
+      moreBody.style.display = open ? 'none' : 'block'
+      moreBtn.setAttribute('aria-expanded', open ? 'false' : 'true')
+      moreBtn.textContent = open ? '更多订阅（女频 / 待测 / 仅发现） ▾' : '更多订阅（女频 / 待测 / 仅发现） ▴'
+    }
   }
   $('pubBtn').onclick = async e => {
     e.target.disabled = true

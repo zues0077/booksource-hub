@@ -173,6 +173,13 @@ tr:hover td { background: var(--bg); }
 .sub-scheme { background: var(--brand-soft); color: var(--brand); border-radius: 6px; }
 .subtle-card { opacity: .92; }
 
+/* 次级订阅区（女频/待测/仅发现）：需明确点击才展开，弱化但不藏垃圾 */
+.sub-more { margin-top: 14px; }
+.sub-more-toggle { background: transparent; border: 1px dashed var(--border); color: var(--muted); border-radius: 8px; padding: 9px 14px; cursor: pointer; font-size: 13px; width: 100%; text-align: left; }
+.sub-more-toggle:hover { border-color: var(--brand); color: var(--brand); }
+.sub-more-body { margin-top: 10px; }
+.sub-more-body .sub-group { opacity: .9; }
+
 /* 日志 */
 .logs { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.7; max-height: 60vh; overflow: auto; background: var(--bg); border-radius: 8px; padding: 12px; }
 .logs .lv-error { color: var(--fail); } .logs .lv-warn { color: var(--warn); } .logs .lv-info { color: var(--muted); }
