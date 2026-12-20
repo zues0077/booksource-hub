@@ -990,9 +990,19 @@
     else {
       const mf = r.manifest || {}
       const cnt = mf.files && mf.files['sources.json'] && mf.files['sources.json'].count || 0
-      $('pubResult').innerHTML = `发布成功：${esc((mf.release_id) || '')}　书源 ${cnt} 条。下方订阅链接已刷新。`
+      const guard = mf.guard || {}
+      if (mf.blocked === true || guard.triggered === true) {
+        // 发布安全门触发：整版未发布、保留上一版，绝不能显示"发布成功"
+        const reasonTxt = guard.reason === 'count_drop'
+          ? `入选 ${guard.currentCount != null ? guard.currentCount : cnt} 条，低于安全线 ${guard.minAllowed != null ? guard.minAllowed : '?'} 条（上一版 ${guard.prevCount != null ? guard.prevCount : '?'} 条的 50%）`
+          : (guard.reason || '入选源数异常')
+        $('pubResult').innerHTML = `<span class="badge fail">⚠️ 已拦截本次发布，保留上一版</span>　${esc(reasonTxt)}。订阅链接仍指向上一版，未刷新。`
+        toast('本次发布被安全门拦截，已保留上一版')
+      } else {
+        $('pubResult').innerHTML = `发布成功：${esc((mf.release_id) || '')}　书源 ${cnt} 条。下方订阅链接已刷新。`
+        toast('发布完成')
+      }
       renderPublishGroups(r.urls || {})
-      toast('发布完成')
     }
     e.target.disabled = false
   }

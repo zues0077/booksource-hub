@@ -441,6 +441,16 @@ async function doSearch(source, keyword, cfg, mediaType, ctx) {
 const SWITCHABLE_REASONS = new Set([
   'network', 'timeout', 'dns', 'tls', 'anti_bot', 'http_4xx', 'http_5xx', 'redirect_unfollowed', ''
 ])
+// flaky 复检：仅网络类失败（超时/fetch failed/ECONN/ENOTFOUND/socket/network/aborted）值得隔几秒同通道再测一次。
+// 与双通道的区别：双通道=换出口重试（成功直接判 ok）；flaky=同通道延时重试（成功只标"疑似可用"，不直接判 ok）。
+// 规则类失败（anti_bot/http_4xx/http_5xx/redirect）不入此列，避免规则失配反复重试。
+const FLAKY_REASONS = new Set(['network', 'timeout', 'dns', 'tls'])
+function isFlakyCandidate(r) {
+  if (!r || (r.status !== 'dead' && r.status !== 'blocked')) return false
+  const reason = (r.evidence && r.evidence.failureReason) || ''
+  if (r.evidence && r.evidence.blockReason === 'private_ip') return false
+  return FLAKY_REASONS.has(reason)
+}
 function isSwitchableFailure(r) {
   if (!r || (r.status !== 'dead' && r.status !== 'blocked')) return false
   const reason = (r.evidence && r.evidence.failureReason) || ''
@@ -740,7 +750,8 @@ async function shadowCheckJsSource(source, cfg, kwConfig) {
     const kw = ((kwConfig && kwConfig.generic) || ['重生'])[0] || '重生'
     // 注入 fetcher：可注入 seam 供单测；默认 shadowJs 内部已带 SSRF+限速
     const fetcher = (cfg && cfg._shadowFetcher) || null
-    const jsCtx = { key: kw, page: 1, baseUrl, timeoutMs }
+    // 注入整条 source：提供 variable/jsLib/getVariable 等，供 jsLib 自定义函数与 source.get() 使用
+    const jsCtx = { key: kw, page: 1, baseUrl, timeoutMs, source, jsLib: source.jsLib || '' }
     if (fetcher) jsCtx.fetcher = fetcher
 
     const r = await runShadowJs(searchUrl, jsCtx)
@@ -883,11 +894,13 @@ async function checkOne(source, cfg, kwConfig) {
   // 双通道测活（方案A）：主通道网络类失败时，换另一条通道复测1次（更短超时）。
   // 主通道：有全局代理=代理，无代理=直连；另一通道=强制直连/强制代理。
   // 只复测网络类失败；复测成功(ok/weak)用复测结果，失败保留原判定（不变差）。
+  let dualRechecked = false // 是否已做过换通道复测（成功覆盖判定）——用于与 flaky 复检错开，避免重复请求
   if (isSwitchableFailure(best) && !(cfg && cfg.dualChannel === false)) {
     const hasProxy = !!net.getProxy()
     const altChannel = hasProxy ? 'direct' : 'proxy'
     // 无代理又要强制代理时跳过（拿不到代理 URL）
     if (altChannel === 'direct' || hasProxy) {
+      dualRechecked = true // 双通道已执行复测（无论成败），flaky 不再重复请求
       const originalReason = (best.evidence && best.evidence.failureReason) || ''
       const altCtx = Object.assign({}, ctx, { channel: altChannel })
       const altTimeout = Math.max(3000, Math.floor((Number(cfg && cfg.timeoutMs) || 15000) / 2))
@@ -909,6 +922,31 @@ async function checkOne(source, cfg, kwConfig) {
         // 复测异常不影响原判定
         best.evidence = Object.assign({}, best.evidence || {}, { dualChecked: true, dualCheckError: sanitizeDetail(String(e.message || e).slice(0, 80)) })
       }
+    }
+  }
+
+  // flaky 复检（P4）：仅网络类失败、且双通道复测未成功覆盖时，隔约3秒同通道再测一次。
+  // 与双通道职责分开：双通道=换出口重试（成功直接判 ok）；flaky=同通道延时重试（成功只标 flaky/weak，
+  // 表示"疑似可用"，不直接判 ok，避免把偶发抖动当稳定可用）。规则类失败（4xx/5xx/反爬/规则失配）不复检。
+  // 默认开启，成本低；cfg.flakyRecheck===false 关闭，延迟 cfg.flakyRecheckDelayMs（默认3000）。
+  if (isFlakyCandidate(best) && !dualRechecked && cfg && cfg.flakyRecheck !== false) {
+    const delay = Math.max(0, Number(cfg.flakyRecheckDelayMs) || 3000)
+    if (delay) await new Promise(res => setTimeout(res, delay))
+    try {
+      const r3 = await doSearch(source, keywords[0], cfg, mediaType, ctx)
+      if (STATUS_RANK[r3.status] > STATUS_RANK[best.status] && (r3.status === 'ok' || r3.status === 'weak')) {
+        // 第二次同通道通过 → 标 flaky：疑似可用，但不直接判 ok（降为 weak），打分/展示可据此扣分。
+        r3.evidence = Object.assign({}, r3.evidence || {}, {
+          flaky: true, flakyRecheck: true, originalFailure: (best.evidence && best.evidence.failureReason) || ''
+        })
+        r3.status = 'weak'
+        r3.detail = '疑似可用（网络抖动后复检通过）' + (r3.detail ? '；' + r3.detail : '')
+        best = r3
+      } else {
+        best.evidence = Object.assign({}, best.evidence || {}, { flakyRechecked: true, flakyStillFailed: true })
+      }
+    } catch (e) {
+      best.evidence = Object.assign({}, best.evidence || {}, { flakyRechecked: true, flakyCheckError: sanitizeDetail(String(e.message || e).slice(0, 80)) })
     }
   }
 
@@ -1022,4 +1060,4 @@ async function checkAll(sources, cfg, kwConfig, onResult) {
   return results
 }
 
-module.exports = { checkOne, checkAll, applyHealth, detectStaticList, backoffHours, precheck, doSearch, fullChainCheck, resolveMediaType, classifyFailure, jsDomainFallback, fastScan, tcpProbe, STATUS_RANK, VERIFIED, COOL_DOWN_HOURS, isSwitchableFailure, contentProblem, tocProblem, distinctContents, extractChapterUrls, shadowCheckJsSource }
+module.exports = { checkOne, checkAll, applyHealth, detectStaticList, backoffHours, precheck, doSearch, fullChainCheck, resolveMediaType, classifyFailure, jsDomainFallback, fastScan, tcpProbe, STATUS_RANK, VERIFIED, COOL_DOWN_HOURS, isSwitchableFailure, isFlakyCandidate, FLAKY_REASONS, contentProblem, tocProblem, distinctContents, extractChapterUrls, shadowCheckJsSource }

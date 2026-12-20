@@ -942,6 +942,65 @@ t('publisher：待验源进 sources-unverified + 两个子类文件，不进主 
   }
 })
 
+t('发布安全门：入选数骤降(低于上一版比例)→不覆盖、保留上一版，manifest 带 guard 标记', () => {
+  const fs = require('node:fs'), path = require('node:path'), os = require('node:os')
+  const td = fs.mkdtempSync(path.join(os.tmpdir(), 'bsh-guard-'))
+  const oldDir = process.env.DATA_DIR
+  process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+  try {
+    const mk = (i, status) => ({ bookSourceUrl: 'https://g' + i + '.com', bookSourceName: 'G' + i, searchUrl: 's', ruleSearch: '[]', lastUpdateTime: Date.now(),
+      _meta: { health: { status }, mediaType: 'text' } })
+    const pubDir = store.dataPath('publish')
+    // 上一版 sources.json 有 100 条（模拟健康版本）
+    const prev = Array.from({ length: 100 }, (_, i) => ({ bookSourceUrl: 'https://g' + i + '.com', bookSourceName: 'G' + i, lastUpdateTime: 1 }))
+    store.atomicWriteJson(path.join(pubDir, 'sources.json'), prev)
+    const prevText = fs.readFileSync(path.join(pubDir, 'sources.json'), 'utf-8')
+    // 本次池里只有 20 条 ok → 远低于上一版一半
+    store.savePool('sources', Array.from({ length: 20 }, (_, i) => mk(i, 'ok')))
+    store.savePool('subscriptions', []); store.savePool('rules', []); store.savePool('tts', [])
+    const m = publisher.publishAll({ guard: { guardMinCount: 100, guardMinRatio: 0.5 } })
+    assert.equal(m.blocked, true, '安全门应拦截')
+    assert.equal(m.guard.triggered, true)
+    assert.equal(m.guard.prevCount, 100)
+    assert.equal(m.guard.currentCount, 20)
+    assert.equal(m.guard.minAllowed, 50)
+    assert.equal(fs.readFileSync(path.join(pubDir, 'sources.json'), 'utf-8'), prevText, '上一版 sources.json 不被覆盖')
+    assert.equal(fs.existsSync(path.join(pubDir, 'manifest.json')), false, '拦截时不写 manifest')
+    // 恢复正常：本次入选回升到 60 条（≥50）→ 正常发布
+    store.savePool('sources', Array.from({ length: 60 }, (_, i) => mk(i, 'ok')))
+    const m2 = publisher.publishAll({ guard: { guardMinCount: 100, guardMinRatio: 0.5 } })
+    assert.ok(!m2.blocked, '回升后应正常发布')
+    assert.equal(m2.guard.triggered, false)
+    assert.equal(m2.files['sources.json'].count, 60)
+    assert.equal(store.readJson(path.join(pubDir, 'sources.json'), []).length, 60, 'sources.json 被更新为 60 条')
+  } finally {
+    if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+    store.setDataDir(process.env.DATA_DIR || path.join(__dirname, '..', 'data'))
+  }
+})
+t('发布安全门：首次发布(无上一版)与小样本(上一版<guardMinCount)不拦截', () => {
+  const fs = require('node:fs'), path = require('node:path'), os = require('node:os')
+  const td = fs.mkdtempSync(path.join(os.tmpdir(), 'bsh-guard2-'))
+  const oldDir = process.env.DATA_DIR
+  process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+  try {
+    const mk = i => ({ bookSourceUrl: 'https://h' + i + '.com', bookSourceName: 'H' + i, searchUrl: 's', ruleSearch: '[]', lastUpdateTime: Date.now(), _meta: { health: { status: 'ok' }, mediaType: 'text' } })
+    // 首次发布：池里 1 条，无上一版 → 不拦截
+    store.savePool('sources', [mk(1)])
+    store.savePool('subscriptions', []); store.savePool('rules', []); store.savePool('tts', [])
+    const m = publisher.publishAll({ guard: { guardMinCount: 100, guardMinRatio: 0.5 } })
+    assert.ok(!m.blocked, '首次发布不拦截')
+    assert.equal(m.files['sources.json'].count, 1)
+    // 上一版只有 2 条（<guardMinCount=100），本次 1 条 → 比例门不启用，不拦截
+    store.atomicWriteJson(path.join(store.dataPath('publish'), 'sources.json'), [{ bookSourceUrl: 'https://h0.com', bookSourceName: 'H0' }, { bookSourceUrl: 'https://h1.com', bookSourceName: 'H1' }])
+    const m2 = publisher.publishAll({ guard: { guardMinCount: 100, guardMinRatio: 0.5 } })
+    assert.ok(!m2.blocked, '上一版低于 guardMinCount 不拦截')
+  } finally {
+    if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+    store.setDataDir(process.env.DATA_DIR || path.join(__dirname, '..', 'data'))
+  }
+})
+
 t('facets.isDiscoveryOnly：纯发现型识别（只用可信字段，不扫 ruleSearch 正文）', () => {
   // 正例：searchUrl 空 + exploreUrl + ruleExplore
   assert.equal(facets.isDiscoveryOnly({ searchUrl: '', exploreUrl: '首页::http://a.com/list-{{page}}', ruleExplore: { bookList: '.item' } }), true)
@@ -2366,6 +2425,53 @@ ta('双通道：结构性失败(no_url/js/private_ip)不触发复测', async () 
   assert.equal(checker.isSwitchableFailure({ status: 'js_error', evidence: { failureReason: 'js_engine_capability' } }), false)
   assert.equal(checker.isSwitchableFailure({ status: 'blocked', evidence: { failureReason: '', blockReason: 'private_ip' } }), false)
   assert.equal(checker.isSwitchableFailure({ status: 'ok', evidence: {} }), false, 'ok 不复测')
+})
+
+// P4 flaky 复检：仅网络类失败隔延迟同通道再测，第二次通过标 flaky/weak（不直接判 ok）；规则类不复检。
+ta('flaky 判据：仅网络类(network/timeout/dns/tls)候选，规则类(4xx/5xx/反爬)与结构性失败排除', () => {
+  assert.equal(checker.isFlakyCandidate({ status: 'dead', evidence: { failureReason: 'network' } }), true)
+  assert.equal(checker.isFlakyCandidate({ status: 'blocked', evidence: { failureReason: 'timeout' } }), true)
+  assert.equal(checker.isFlakyCandidate({ status: 'dead', evidence: { failureReason: 'dns' } }), true)
+  assert.equal(checker.isFlakyCandidate({ status: 'dead', evidence: { failureReason: 'tls' } }), true)
+  assert.equal(checker.isFlakyCandidate({ status: 'blocked', evidence: { failureReason: 'anti_bot' } }), false, '反爬不复检')
+  assert.equal(checker.isFlakyCandidate({ status: 'blocked', evidence: { failureReason: 'http_4xx' } }), false, '规则类不复检')
+  assert.equal(checker.isFlakyCandidate({ status: 'blocked', evidence: { failureReason: 'http_5xx' } }), false)
+  assert.equal(checker.isFlakyCandidate({ status: 'dead', evidence: { failureReason: 'no_url' } }), false, '结构性不复检')
+  assert.equal(checker.isFlakyCandidate({ status: 'blocked', evidence: { failureReason: 'network', blockReason: 'private_ip' } }), false)
+  assert.equal(checker.isFlakyCandidate({ status: 'ok', evidence: {} }), false)
+})
+ta('flaky：网络失败后同通道复检通过→flaky:true+status=weak（双通道关闭时兜底）', async () => {
+  const orig = { resolve: net.resolveHostIps, rl: net.rateLimitAcquire, fetch: net.fetchWithTimeout, read: net.readText }
+  net.resolveHostIps = async () => ({ ok: true, ips: ['8.8.8.8'] })
+  net.rateLimitAcquire = async () => {}
+  const page = JSON.stringify({ data: { books: [{ name: '重生之门', url: '/b/1' }] } })
+  let call = 0
+  net.fetchWithTimeout = async () => { call++; if (call === 1) { const e = new Error('connect ECONNRESET'); throw e } return { status: 200, ok: true } }
+  net.readText = async () => page
+  try {
+    const src = { bookSourceUrl: 'https://flaky.example.com', bookSourceName: 'F', searchUrl: 'https://flaky.example.com/s?q={{key}}',
+      ruleSearch: { bookList: '$.data.books', name: '$.name', bookUrl: '$.url' }, _meta: { sha256: 'H', mediaType: 'text' } }
+    const r = await checker.checkOne(src, { timeoutMs: 1000, fastScan: false, dualChannel: false, flakyRecheck: true, flakyRecheckDelayMs: 1 }, { generic: ['重生'] })
+    assert.equal(call, 2, '第一次网络失败+隔延迟第二次=2次')
+    assert.equal(r.evidence.flaky, true, '应标 flaky')
+    assert.equal(r.evidence.flakyRecheck, true)
+    assert.equal(r.status, 'weak', 'flaky 成功只标 weak，不直接 ok')
+    assert.ok(/疑似可用/.test(r.detail))
+  } finally { net.resolveHostIps = orig.resolve; net.rateLimitAcquire = orig.rl; net.fetchWithTimeout = orig.fetch; net.readText = orig.read }
+})
+ta('flaky：规则类失败(HTTP 404)不复检（调用次数=1，双通道也关）', async () => {
+  const orig = { resolve: net.resolveHostIps, rl: net.rateLimitAcquire, fetch: net.fetchWithTimeout }
+  net.resolveHostIps = async () => ({ ok: true, ips: ['8.8.8.8'] })
+  net.rateLimitAcquire = async () => {}
+  let call = 0
+  net.fetchWithTimeout = async () => { call++; return { status: 404, ok: false } }
+  try {
+    const src = { bookSourceUrl: 'https://rulefail.example.com', bookSourceName: 'R', searchUrl: 'https://rulefail.example.com/s?q={{key}}',
+      ruleSearch: { bookList: '$.data.books' }, _meta: { sha256: 'H', mediaType: 'text' } }
+    const r = await checker.checkOne(src, { timeoutMs: 1000, fastScan: false, dualChannel: false, flakyRecheck: true, flakyRecheckDelayMs: 1 }, { generic: ['重生'] })
+    assert.equal(call, 1, '规则类失败不应复检')
+    assert.ok(!r.evidence.flaky)
+  } finally { net.resolveHostIps = orig.resolve; net.rateLimitAcquire = orig.rl; net.fetchWithTimeout = orig.fetch }
 })
 
 // RSS规则解析崩溃修复（P0）：pickValue 参数错位 + 空值防护 + checkRssOne 兜底

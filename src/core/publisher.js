@@ -41,6 +41,31 @@ const SUBSCRIBABLE = new Set(['ok', 'weak', 'needs_interaction', 'unsupported', 
 
 function sha(s) { return crypto.createHash('sha256').update(String(s || '')).digest('hex') }
 
+/**
+ * 发布安全门配置：读 config.default.json 的 publish 段 + data/config.json 覆盖（轻量深合并）。
+ * guardMinCount：上一版入选数低于此值时不启用比例门（避免小样本/测试误触发）；guardMinRatio：本次/上一版的最低比例。
+ * 默认 100 / 0.5——生产上一版几千条时生效，防网络抖动把订阅清空。
+ */
+function loadPublishGuard() {
+  let def = {}
+  try {
+    const f = path.join(__dirname, '..', '..', 'config', 'config.default.json')
+    def = (JSON.parse(fs.readFileSync(f, 'utf-8')).publish) || {}
+  } catch (e) {}
+  let user = {}
+  try {
+    const uf = store.dataPath('config.json')
+    if (fs.existsSync(uf)) {
+      const pc = (JSON.parse(fs.readFileSync(uf, 'utf-8')).publish)
+      if (pc && typeof pc === 'object') user = pc
+    }
+  } catch (e) {}
+  return {
+    guardMinCount: Number(user.guardMinCount != null ? user.guardMinCount : def.guardMinCount) || 0,
+    guardMinRatio: Number(user.guardMinRatio != null ? user.guardMinRatio : def.guardMinRatio) || 0
+  }
+}
+
 /** 稳定序列化：对象键排序，避免等价内容因键顺序不同产生不同指纹 */
 function stableStringify(v) {
   if (v === null || typeof v !== 'object') return JSON.stringify(v)
@@ -290,7 +315,7 @@ function exportLegadoError(pool, ledger, dirty) {
 }
 
 /** 生成全部产物，返回 manifest */
-function publishAll() {
+function publishAll(opts) {
   store.ensureDirs()
   const pubDir = store.dataPath('publish')
   fs.mkdirSync(pubDir, { recursive: true })
@@ -299,6 +324,28 @@ function publishAll() {
   const dirty = new Set()
   const sourcePool = store.loadPool('sources')
   const allSources = exportSources(sourcePool, ledger, dirty)
+
+  // 发布安全门（P4）：本次入选数骤降时不覆盖上一版，防网络抖动把订阅清空。
+  // 仅当上一版 sources.json 存在且 count≥guardMinCount（默认100）时才比较比例；首次发布/小样本不拦截。
+  const guard = Object.assign(loadPublishGuard(), (opts && opts.guard) || {})
+  const prevFile = path.join(pubDir, 'sources.json')
+  let prevCount = 0
+  if (fs.existsSync(prevFile)) {
+    try { const prev = store.readJson(prevFile, []); prevCount = Array.isArray(prev) ? prev.length : 0 } catch (e) {}
+  }
+  if (guard.guardMinCount > 0 && prevCount >= guard.guardMinCount && guard.guardMinRatio > 0) {
+    const minAllowed = Math.floor(prevCount * guard.guardMinRatio)
+    if (allSources.length < minAllowed) {
+      const msg = `发布安全门触发：本次入选 ${allSources.length} < 上一版 ${prevCount} 的 ${Math.round(guard.guardMinRatio * 100)}%（${minAllowed}），保留上一版不发布`
+      pushLog({ module: '发布', level: 'warn', msg })
+      return {
+        schema_version: 2,
+        generated_at: new Date().toISOString(),
+        guard: { triggered: true, reason: 'count_drop', prevCount, currentCount: allSources.length, minAllowed, minRatio: guard.guardMinRatio },
+        files: {}, subscribe: {}, excluded: {}, blocked: true
+      }
+    }
+  }
   const allUnverified = exportUnverified(sourcePool, ledger, dirty)
   const allDiscovery = exportDiscovery(sourcePool, ledger, dirty)
   const allLegadoError = exportLegadoError(sourcePool, ledger, dirty)
@@ -464,7 +511,8 @@ function publishAll() {
     subscribe_note: '手机 Legado APP 网络导入/规则订阅这些 URL；内容更新后 lastUpdateTime 递增触发自动拉取。按类别订阅请选对应 URL。',
     files: fileMeta,
     subscribe: subscribe,
-    excluded: excluded
+    excluded: excluded,
+    guard: { triggered: false, prevCount, currentCount: allSources.length }
   }
   store.atomicWriteJson(path.join(pubDir, 'manifest.json'), manifest)
   pushLog({ module: '发布', level: 'info', msg: `发布完成：书源 ${fileMeta['sources.json'].count} / 订阅 ${fileMeta['rss.json'].count} / 规则 ${fileMeta['rules.json'].count} / TTS ${fileMeta['tts.json'].count} / 分类订阅 ${Object.keys(subscribe).length - 3} 个` })
