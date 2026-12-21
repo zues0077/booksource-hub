@@ -2499,6 +2499,93 @@ ta('代理失败细分：正常路径无代理失败标记', async () => {
   }
 })
 
+// 批次4：代理健康 + 通道健康分
+ta('批次4 代理健康：连续失败达阈值→禁用跳过代理走直连，成功清零', async () => {
+  const http = require('node:http')
+  const oHttp = http.request, oFetch = globalThis.fetch, oGet = net.getProxy
+  const px = 'http://proxy-health.example.invalid:8080'
+  net.resetProxyHealth()
+  let proxyCalls = 0, directCalls = 0
+  http.request = () => ({
+    on(ev, fn) { if (ev === 'connect') this._c = fn; return this },
+    end() { proxyCalls++; if (this._c) setImmediate(() => this._c({ statusCode: 403 }, {})) }
+  })
+  net.setProxy(px)
+  globalThis.fetch = async () => { directCalls++; return { status: 200, ok: true } }
+  try {
+    for (let i = 0; i < 3; i++) await net.fetchWithTimeout('https://target.example.com/s', {}, 1000)
+    const h = net.getProxyHealth()[px]
+    assert.ok(h && h.disabledUntil > Date.now(), '连续失败3次应禁用')
+    assert.equal(h.consecutiveFail, 3)
+    assert.equal(h.fail, 3)
+    // 禁用后再请求：跳过代理（proxyCalls 不增），直连仍可用（绝不禁止直连）
+    const before = proxyCalls
+    const res = await net.fetchWithTimeout('https://target.example.com/s', {}, 1000)
+    assert.equal(res.status, 200)
+    assert.equal(proxyCalls, before, '禁用后不应再走代理')
+    assert.ok(directCalls >= 4)
+  } finally {
+    globalThis.fetch = oFetch; net.setProxy(oGet()); http.request = oHttp; net.resetProxyHealth()
+  }
+})
+t('批次4 通道健康分：记分/最小样本20/迟滞10%/结构性失败不计', () => {
+  net.resetChannelStats()
+  // 最小样本不足：各记 10 次，偏好为 null
+  for (let i = 0; i < 10; i++) { net.noteChannelResult('proxy', true); net.noteChannelResult('direct', false) }
+  assert.equal(net.getPreferredChannel(), null, '样本<20 不启用动态选路')
+  // 补到 25 次：proxy 成功率高 → 偏好 proxy
+  for (let i = 0; i < 15; i++) { net.noteChannelResult('proxy', true); net.noteChannelResult('direct', false) }
+  assert.equal(net.getPreferredChannel(), 'proxy', '样本达标且差距>10% → proxy')
+  const st = net.getChannelStats()
+  assert.ok(st.proxy.rate > 0.9 && st.direct.rate < 0.1)
+  // 迟滞：两者成功率差<10% → 无偏好
+  net.resetChannelStats()
+  for (let i = 0; i < 50; i++) { net.noteChannelResult('proxy', i < 27); net.noteChannelResult('direct', i < 25) }
+  assert.equal(net.getPreferredChannel(), null, '成功率差<10% 保持无偏好')
+  // 结构性失败不计：isStructuralFailure 供 checker 过滤
+  assert.equal(net.isStructuralFailure('private_ip'), true)
+  assert.equal(net.isStructuralFailure('no_url'), true)
+  assert.equal(net.isStructuralFailure('unsupported'), true)
+  assert.equal(net.isStructuralFailure('network_timeout'), false)
+  net.resetChannelStats()
+})
+
+// 批次4：采集统计字段对齐
+ta('批次4 collectOne/collectAll：统计字段齐全 + summary 聚合 + skipped reasons 细分', async () => {
+  const oFetch = net.fetchWithTimeout, oRead = net.readText, oGet = net.getProxy
+  net.setProxy('')
+  // 2 条：1 条有效、1 条无 URL（归一丢弃→unsupportedFormat）
+  const body = JSON.stringify([
+    { bookSourceUrl: 'https://ok.example.com', bookSourceName: 'OK', bookSourceGroup: 'g', searchUrl: 'https://ok.example.com/s?q={{key}}' },
+    { bookSourceName: '无URL' }
+  ])
+  net.fetchWithTimeout = async () => ({ status: 200, ok: true, headers: { get: () => '' } })
+  net.readText = async () => body
+  const state = { cursors: {}, lastRun: {} }
+  try {
+    const r = await collector.collectOne({ id: 'u1', name: 'U1', type: 'json', url: 'https://upstream.example.com/list' }, { timeoutMs: 1000 }, state, { dryRun: true })
+    assert.equal(r.fetched, 2, 'fetched=归一前候选数')
+    assert.equal(r.items.length, 1)
+    assert.equal(r.skipped, 1)
+    assert.equal(r.skippedReasons.unsupportedFormat, 1)
+    assert.equal(r.failed, 0)
+    assert.equal(typeof r.added, 'number', 'added 字段存在（真入池数由 web 层填）')
+    assert.ok(r.failedReasons && typeof r.failedReasons.parse === 'number')
+    // collectAll 聚合 summary
+    const r2 = await collector.collectAll({ timeoutMs: 1000 }, [
+      { id: 'u1', name: 'U1', type: 'json', url: 'https://upstream.example.com/list', enabled: true },
+      { id: 'u2', name: 'U2', type: 'json', url: 'https://upstream2.example.com/list', enabled: true }
+    ], { cursors: {}, lastRun: {} }, { force: true })
+    assert.ok(r2.summary, 'collectAll 应返回 summary')
+    assert.equal(r2.summary.fetched, 4, '两个上游各2条 → fetched=4')
+    assert.equal(r2.summary.skipped, 2, '两个上游各丢弃1条 → skipped=2')
+    assert.equal(r2.summary.skippedReasons.unsupportedFormat, 2)
+    assert.equal(r2.results.length, 2)
+  } finally {
+    net.fetchWithTimeout = oFetch; net.readText = oRead; net.setProxy(oGet())
+  }
+})
+
 // 修301误判：proxyFetch 跟随重定向（全 mock，验证最终拿到 200 内容而非原始 302）
 ta('proxyFetch：302 跟随 Location 拿到最终200（不再把跳转判失败）', async () => {
   const http = require('node:http')
@@ -4457,6 +4544,58 @@ console.log('\n隐私防护:')
     } finally {
       net.resolveHostIps = origResolve; net.rateLimitAcquire = origRl; net.fetchWithTimeout = origFetch
     }
+  })
+
+  console.log('\n批次4 采集统计汇总（契约第一节）:')
+  t('summarizeCollect：多上游 fetched/added/updated/skipped/failed 各自求和，reasons 合并', () => {
+    const results = [
+      { ok: true, fetched: 10, skipped: { reasons: { duplicate: 2, filtered: 1 } }, failed: { count: 1, reason: 'parse' } },
+      { ok: true, fetched: 20, skipped: { reasons: { duplicate: 3 } }, failed: 2 },
+      { ok: false, error: 'timeout' },
+      { ok: true, skipped: 'interval' }
+    ]
+    const merged = { added: 5, updated: 4, skipped: { duplicate: 1, filtered: 2 }, failed: 0 }
+    const s = webAuth.summarizeCollect(results, merged)
+    assert.equal(s.fetched, 30, 'fetched 求和 10+20')
+    assert.equal(s.added, 5, 'added 以 mergeCollected 真入池为准')
+    assert.equal(s.updated, 4, 'updated 以 mergeCollected 为准')
+    assert.equal(s.skipped, 2 + 1 + 3 + 1 + 2, 'skipped 含上游 reasons + merge reasons')
+    assert.equal(s.skippedReasons.duplicate, 2 + 3 + 1, 'duplicate 合并')
+    assert.equal(s.skippedReasons.filtered, 1 + 2, 'filtered 合并')
+    assert.equal(s.failed, 1 + 2 + 1, 'failed = parse1 + 数字2 + 上游失败1')
+    assert.equal(s.failedReasons.parse, 1)
+    assert.equal(s.failedReasons.upstream, 1)
+  })
+  t('summarizeCollect：兼容 core 改造前旧字段（added/total/skippedUrls）', () => {
+    const results = [
+      { ok: true, added: 8, total: 12, skippedUrls: 3 },
+      { ok: true, added: 5 }
+    ]
+    const s = webAuth.summarizeCollect(results, { added: 2, updated: 1, skipped: {}, failed: 0 })
+    assert.equal(s.fetched, 17, '旧字段优先 total，否则 added')
+    assert.equal(s.skipped, 3)
+    assert.equal(s.skippedReasons.unsupportedFormat, 3, '链接清单归入 unsupportedFormat')
+    assert.equal(s.added, 2)
+  })
+  t('summarizeCollect：core 形态独立 skippedReasons/failedReasons 对象正确合并', () => {
+    const results = [
+      { fetched: 10, skipped: 3, skippedReasons: { duplicate: 2, filtered: 1, unchanged: 0 }, failed: 2, failedReasons: { parse: 1, network: 1 } },
+      { fetched: 5, skipped: 2, skippedReasons: { duplicate: 1, filtered: 0, emptyUrl: 1 }, failed: 1, failedReasons: { upstream: 1 } }
+    ]
+    const s = webAuth.summarizeCollect(results, { added: 3, updated: 1, skipped: {}, failed: 0 })
+    assert.equal(s.skipped, 5, 'skipped 总数仍按数字求和')
+    assert.equal(s.failed, 3, 'failed 总数按数字求和')
+    assert.equal(s.skippedReasons.duplicate, 3, 'duplicate 2+1 合并')
+    assert.equal(s.skippedReasons.filtered, 1, 'filtered 1+0（跳过 0）')
+    assert.equal(s.skippedReasons.emptyUrl, 1)
+    assert.equal(s.skippedReasons.unchanged, undefined, '0 值不写入')
+    assert.equal(s.failedReasons.parse, 1)
+    assert.equal(s.failedReasons.network, 1)
+    assert.equal(s.failedReasons.upstream, 1)
+  })
+  t('summarizeCollect：空结果全零不崩', () => {
+    const s = webAuth.summarizeCollect([], { added: 0, updated: 0, skipped: {}, failed: 0 })
+    assert.equal(s.fetched, 0); assert.equal(s.added, 0); assert.equal(s.skipped, 0); assert.equal(s.failed, 0)
   })
 
   console.log(`\n结果: ${pass} 通过 / ${fail} 失败`)

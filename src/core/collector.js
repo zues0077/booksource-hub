@@ -257,7 +257,7 @@ async function fetchYckSite(upstream, cfg, state, opts, deps) {
   state.lastRun[upstream.id] = Date.now()
   if (prev.sha256 === hash && !opts.dryRun) {
     pushLog({ module: '采集', level: 'info', msg: upstream.name + ' yck 无新增 id，跳过' })
-    return { ok: true, added: 0, updated: 0, failed: 0, items: [], sha256: hash, unchanged: true }
+    return withStats({ ok: true, items: [], sha256: hash, unchanged: true }, { skippedReason: 'unchanged' })
   }
 
   const items = []
@@ -272,7 +272,11 @@ async function fetchYckSite(upstream, cfg, state, opts, deps) {
     yckStats: stats.join(' | ')
   })
   pushLog({ module: '采集', level: 'info', msg: upstream.name + ' yck 采到 ' + rawItems.length + ' 条(' + stats.join(',') + ')，归一保留 ' + items.length + ' 条' })
-  return { ok: true, added: items.length, failed: 0, items, sha256: hash }
+  const retStats = emptyCollectStats()
+  retStats.fetched = rawItems.length
+  retStats.skippedReasons.unsupportedFormat = Math.max(0, rawItems.length - items.length)
+  retStats.skipped = retStats.skippedReasons.unsupportedFormat
+  return Object.assign(retStats, { ok: true, items, sha256: hash })
 }
 
 /**
@@ -342,7 +346,7 @@ async function fetchYioveSite(upstream, cfg, state, opts, deps) {
   state.lastRun[upstream.id] = Date.now()
   if (prev.sha256 === hash && !opts.dryRun) {
     pushLog({ module: '采集', level: 'info', msg: upstream.name + ' yiove 区间无变化，跳过' })
-    return { ok: true, added: 0, updated: 0, failed: 0, items: [], sha256: hash, unchanged: true }
+    return withStats({ ok: true, items: [], sha256: hash, unchanged: true }, { skippedReason: 'unchanged' })
   }
 
   const items = []
@@ -356,12 +360,37 @@ async function fetchYioveSite(upstream, cfg, state, opts, deps) {
     sha256: hash, fetchedAt: Date.now(), total: rawItems.length, kept: items.length, yioveTotal: total
   })
   pushLog({ module: '采集', level: 'info', msg: upstream.name + ' yiove 取 ' + rawItems.length + ' 条(共' + total + ')，归一保留 ' + items.length + ' 条' })
-  return { ok: true, added: items.length, failed: 0, items, sha256: hash }
+  const retStats = emptyCollectStats()
+  retStats.fetched = rawItems.length
+  retStats.skippedReasons.unsupportedFormat = Math.max(0, rawItems.length - items.length)
+  retStats.skipped = retStats.skippedReasons.unsupportedFormat
+  return Object.assign(retStats, { ok: true, items, sha256: hash })
+}
+
+/**
+ * 批次4 统一采集统计（契约第一节）：
+ * fetched=归一前原始候选数；added=真入池数（由 web 层 mergeCollected 填）；
+ * updated=原位更新数（web 层填）；skipped/failed=计数 + reasons 细分对象。
+ */
+function emptyCollectStats() {
+  return {
+    fetched: 0, added: 0, updated: 0,
+    skipped: 0, skippedReasons: { duplicate: 0, filtered: 0, unsupportedFormat: 0, emptyUrl: 0, unchanged: 0 },
+    failed: 0, failedReasons: { parse: 0, network: 0, upstream: 0 }
+  }
+}
+/** 把统计字段并入返回对象（业务字段优先，统计字段仅补缺失）——调用方用 reason 指明归类 */
+function withStats(ret, patch) {
+  const s = emptyCollectStats()
+  if (patch && patch.fetched) s.fetched = patch.fetched
+  if (patch && patch.skippedReason) { s.skippedReasons[patch.skippedReason] = (s.skippedReasons[patch.skippedReason] || 0) + 1; s.skipped++ }
+  if (patch && patch.failedReason) { s.failedReasons[patch.failedReason] = (s.failedReasons[patch.failedReason] || 0) + 1; s.failed++ }
+  return Object.assign(s, ret)
 }
 
 /**
  * 采集单个上游
- * @returns {Promise<{ok, added, updated, failed, items, error, sha256}>}
+ * @returns {Promise<{ok, fetched, added, updated, skipped, failed, items, error, sha256}>}
  */
 async function collectOne(upstream, cfg, state, opts) {
   const dryRun = !!(opts && opts.dryRun)
@@ -373,7 +402,7 @@ async function collectOne(upstream, cfg, state, opts) {
   }
   const url = String(upstream.url || '').trim()
   const isGitee = String(upstream.type || '').toLowerCase() === 'gitee'
-  if (!url && !isGitee) return { ok: false, error: '上游 URL 为空', items: [] }
+  if (!url && !isGitee) return withStats({ ok: false, error: '上游 URL 为空', items: [] }, { failedReason: 'upstream' })
   const headers = Object.assign({ 'User-Agent': net.UA, Accept: 'application/json,*/*' }, upstream.headers || {})
   // GitHub Token：仅对 GitHub 类上游/api 注入，提升 API 限额 60→5000/h
   const token = String((cfg && cfg.githubToken) || '')
@@ -388,7 +417,7 @@ async function collectOne(upstream, cfg, state, opts) {
 
   if (String(upstream.type || '').toLowerCase() === 'gitee') {
     const g = await fetchGiteeContent(upstream, headers, timeoutMs)
-    if (!g.ok) return { ok: false, error: g.error, items: [] }
+    if (!g.ok) return withStats({ ok: false, error: g.error, items: [] }, { failedReason: 'network' })
     text = g.text
   } else {
     await net.rateLimitAcquire(url)
@@ -405,17 +434,17 @@ async function collectOne(upstream, cfg, state, opts) {
       const blockReason = await assertSafeRequestUrl(url, reqUrl, cfg)
       if (blockReason) {
         pushLog({ module: '采集', level: 'warn', msg: upstream.name + ' SSRF 拦截：' + blockReason + '（' + reqUrl.slice(0, 80) + '）' })
-        return { ok: false, error: 'SSRF 拦截: ' + blockReason, items: [] }
+        return withStats({ ok: false, error: 'SSRF 拦截: ' + blockReason, items: [] }, { skippedReason: 'filtered' })
       }
       res = await net.fetchWithTimeout(reqUrl, { headers: condHeaders, redirect: 'follow' }, timeoutMs)
     } catch (e) {
-      return { ok: false, error: '网络失败: ' + String(e.message).slice(0, 80), items: [] }
+      return withStats({ ok: false, error: '网络失败: ' + String(e.message).slice(0, 80), items: [] }, { failedReason: 'network' })
     }
     if (res.status === 304) {
       pushLog({ module: '采集', level: 'info', msg: upstream.name + ' 304 未修改，跳过' })
-      return { ok: true, added: 0, failed: 0, items: [], sha256: prevCur.sha256 || '', unchanged: true, notModified: true }
+      return withStats({ ok: true, items: [], sha256: prevCur.sha256 || '', unchanged: true, notModified: true }, { skippedReason: 'unchanged' })
     }
-    if (!res.ok) return { ok: false, error: 'HTTP ' + res.status, items: [] }
+    if (!res.ok) return withStats({ ok: false, error: 'HTTP ' + res.status, items: [] }, { failedReason: 'network' })
     // 记录新的校验头，供下次条件请求（下面写 cursor 时一并落盘）
     respMeta = {
       etag: res.headers.get('etag') || '',
@@ -429,7 +458,7 @@ async function collectOne(upstream, cfg, state, opts) {
   const prev = (state.cursors && state.cursors[upstream.id]) || {}
   if (prev.sha256 === hash) {
     pushLog({ module: '采集', level: 'info', msg: upstream.name + ' 无变化，跳过' })
-    return { ok: true, added: 0, updated: 0, failed: 0, items: [], sha256: hash, unchanged: true }
+    return withStats({ ok: true, items: [], sha256: hash, unchanged: true }, { skippedReason: 'unchanged' })
   }
 
   // raw 快照落盘（dryRun 跳过；超限只存摘要防大包 OOM）
@@ -478,7 +507,16 @@ async function collectOne(upstream, cfg, state, opts) {
   state.lastRun[upstream.id] = Date.now()
 
   pushLog({ module: '采集', level: 'info', msg: upstream.name + ' 采到 ' + parsed.items.length + ' 条，归一保留 ' + items.length + ' 条' + (skippedUrls ? '；跳过链接清单 ' + skippedUrls + ' 个' : '') })
-  return { ok: true, added: items.length, failed: parsed.errors.length, items, sha256: hash, skippedUrls }
+  // 批次4：fetched=归一前候选；归一丢弃=unsupportedFormat；skippedUrls=链接清单(未逐个下载)归 filtered
+  const retStats = emptyCollectStats()
+  retStats.fetched = parsed.items.length
+  retStats.skippedReasons.unsupportedFormat = Math.max(0, parsed.items.length - items.length)
+  retStats.skipped = retStats.skippedReasons.unsupportedFormat
+  retStats.skippedReasons.filtered = skippedUrls
+  retStats.skipped += skippedUrls
+  retStats.failed = parsed.errors.length
+  retStats.failedReasons.parse = parsed.errors.length
+  return Object.assign(retStats, { ok: true, items, sha256: hash, skippedUrls })
 }
 
 /** 采集全部启用上游（串行） */
@@ -486,25 +524,34 @@ async function collectAll(cfg, upstreams, state, opts) {
   const results = []
   const allItems = []
   const force = !!(opts && opts.force)
+  const summary = emptyCollectStats() // 批次4：聚合每个上游结果，不再丢弃 failed/updated/unchanged
+  const addResult = (r) => {
+    results.push(r)
+    for (const k of ['fetched', 'added', 'updated', 'skipped', 'failed']) summary[k] += (Number(r[k]) || 0)
+    for (const k of Object.keys(summary.skippedReasons)) summary.skippedReasons[k] += (Number(r.skippedReasons && r.skippedReasons[k]) || 0)
+    for (const k of Object.keys(summary.failedReasons)) summary.failedReasons[k] += (Number(r.failedReasons && r.failedReasons[k]) || 0)
+  }
   for (const up of upstreams.filter(u => u.enabled !== false)) {
     // 单上游采集间隔：最近采集过且未到期则跳过（force 忽略）
     const ih = Number(up.intervalHours) || 0
     if (ih > 0 && !force) {
       const last = (state.lastRun && state.lastRun[up.id]) || 0
       if (last && Date.now() - last < ih * 3600 * 1000) {
-        results.push({ upstreamId: up.id, name: up.name, ok: true, added: 0, error: '', skipped: 'interval' })
+        const r = emptyCollectStats()
+        addResult(Object.assign(r, { upstreamId: up.id, name: up.name, ok: true, error: '', skipped: 'interval' }))
         continue
       }
     }
     try {
       const r = await collectOne(up, cfg, state)
-      results.push({ upstreamId: up.id, name: up.name, ok: r.ok, added: r.added || 0, error: r.error || '', skippedUrls: r.skippedUrls || 0 })
+      addResult(Object.assign({}, r, { upstreamId: up.id, name: up.name, error: r.error || '' }))
       if (r.items && r.items.length) allItems.push(...r.items.map(x => Object.assign({ _kind: up.kind || 'bookSource' }, x)))
     } catch (e) {
-      results.push({ upstreamId: up.id, name: up.name, ok: false, error: String(e.message).slice(0, 100) })
+      const r = withStats({ ok: false, error: String(e.message).slice(0, 100) }, { failedReason: 'upstream' })
+      addResult(Object.assign(r, { upstreamId: up.id, name: up.name }))
     }
   }
-  return { results, items: allItems }
+  return { results, items: allItems, summary }
 }
 
-module.exports = { collectOne, collectAll, sha256, fetchGiteeContent, decodeGiteeContent, giteeApiUrl, applyMirror, assertSafeRequestUrl, extractYckIds, buildYckBatchUrl, isBareIpUrl, fetchYckSite, fetchYioveSite }
+module.exports = { collectOne, collectAll, sha256, fetchGiteeContent, decodeGiteeContent, giteeApiUrl, applyMirror, assertSafeRequestUrl, extractYckIds, buildYckBatchUrl, isBareIpUrl, fetchYckSite, fetchYioveSite, emptyCollectStats }

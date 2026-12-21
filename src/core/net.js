@@ -49,6 +49,84 @@ function classifyProxyFailure(e) {
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)) }
 
+// ===== 批次4：代理健康（契约第三节）=====
+// Map<proxyUrl, {ok, fail, consecutiveFail, disabledUntil, lastCheck}>，纯内存，零 IO。
+const proxyHealth = new Map()
+const PROXY_FAIL_THRESHOLD = 3          // 连续失败达阈值 → 禁用
+const PROXY_DISABLE_MS = 10 * 60 * 1000 // 默认冷却 10min
+function proxyHealthOf(url) {
+  if (!url) return null
+  let h = proxyHealth.get(url)
+  if (!h) { h = { ok: 0, fail: 0, consecutiveFail: 0, disabledUntil: 0, lastCheck: 0 }; proxyHealth.set(url, h) }
+  return h
+}
+function recordProxySuccess(url) {
+  const h = proxyHealthOf(url); if (!h) return
+  h.ok++; h.consecutiveFail = 0; h.lastCheck = Date.now(); h.disabledUntil = 0
+}
+function recordProxyFailure(url) {
+  const h = proxyHealthOf(url); if (!h) return
+  h.fail++; h.consecutiveFail++; h.lastCheck = Date.now()
+  if (h.consecutiveFail >= PROXY_FAIL_THRESHOLD) h.disabledUntil = Date.now() + PROXY_DISABLE_MS
+}
+/** 代理当前是否可用：未禁用、或冷却已到期（半开放行一次） */
+function isProxyUsable(url) {
+  const h = proxyHealth.get(url)
+  if (!h || !h.disabledUntil) return true
+  if (Date.now() < h.disabledUntil) return false
+  return true // 冷却到期 → 半开：放行一次真实请求，成功由 recordProxySuccess 清禁用、失败由 recordProxyFailure 续冷却
+}
+/** 对外状态快照（供 web.js 替换假钩子与前端展示） */
+function getProxyHealth() {
+  const out = {}
+  for (const [url, h] of proxyHealth) out[url] = Object.assign({}, h, { usable: isProxyUsable(url) })
+  return out
+}
+
+// ===== 批次4：通道健康分（契约第四节）=====
+// 滑动窗口（最近 100 次）+ 最小样本 20 + 迟滞 10%；结构性失败不计入。
+const channelStats = { proxy: { ok: 0, fail: 0 }, direct: { ok: 0, fail: 0 } }
+const CHANNEL_WINDOW = 100
+const CHANNEL_MIN_SAMPLE = 20
+const CHANNEL_HYSTERESIS = 0.10
+const channelWindows = { proxy: [], direct: [] } // 每次结果布尔入队，超窗口丢弃
+/** 结构性失败原因（SSRF/无URL/不支持）不计入通道健康分 */
+const STRUCTURAL_FAILURES = /private_ip|no_url|unsupported|js_engine_capability|private_host/i
+function noteChannelResult(channel, success) {
+  if (channel !== 'proxy' && channel !== 'direct') return
+  // 结构性失败（private_ip/no_url/unsupported）由调用方在调用本函数前过滤，不传入
+  const q = channelWindows[channel]
+  q.push(!!success)
+  if (q.length > CHANNEL_WINDOW) q.shift()
+  channelStats[channel].ok = q.filter(Boolean).length
+  channelStats[channel].fail = q.length - channelStats[channel].ok
+}
+/** 取某通道成功率（无样本返回 null） */
+function channelRate(ch) {
+  const q = channelWindows[ch]
+  if (!q.length) return null
+  return q.filter(Boolean).length / q.length
+}
+/**
+ * 动态选路：样本都 >=20 才启用，成功率差 >=10% 才翻转，否则 null（无偏好，走现有默认）。
+ * 结构性失败不进统计（由调用方在 noteChannelResult 前过滤）。
+ */
+function getPreferredChannel() {
+  const rp = channelRate('proxy'), rd = channelRate('direct')
+  const sp = channelWindows.proxy.length, sd = channelWindows.direct.length
+  if (rp == null || rd == null || sp < CHANNEL_MIN_SAMPLE || sd < CHANNEL_MIN_SAMPLE) return null
+  if (Math.abs(rp - rd) < CHANNEL_HYSTERESIS) return null
+  return rp > rd ? 'proxy' : 'direct'
+}
+/** 对外通道统计快照 */
+function getChannelStats() {
+  return {
+    proxy: Object.assign({}, channelStats.proxy, { rate: channelRate('proxy') }),
+    direct: Object.assign({}, channelStats.direct, { rate: channelRate('direct') }),
+    preferred: getPreferredChannel()
+  }
+}
+
 /**
  * 清洗书源 header（可能来自浏览器抓包，含 HTTP/2 伪头 :authority/:method/... 或非法 token 键名）。
  * Node 的 setHeader / 原生 fetch 对这些会抛 ERR_INVALID_HTTP_TOKEN 导致进程崩溃，必须在传给
@@ -324,12 +402,20 @@ async function fetchWithTimeout(url, opts = {}, timeoutMs = 15000, channel) {
   // 强制直连：跳过代理，直接走 globalThis.fetch
   if (!forceDirect && (forceProxy || HTTP_PROXY_URL)) {
     const override = forceProxy ? HTTP_PROXY_URL : undefined
-    // 强制代理但全局无代理 URL：无法走代理，落到直连
-    if (!forceProxy || HTTP_PROXY_URL) {
-      try { return await proxyFetch(url, opts, timeoutMs, override) }
-      catch (e) {
-        // 代理失败时回退直连（保证内网/直连可达目标仍可用），但记下原因供诊断，不改判定
-        proxyFailure = classifyProxyFailure(e)
+    // 代理被健康逻辑禁用（未到冷却）→ 跳过代理走直连，绝不禁止直连
+    const proxyUrl = override || HTTP_PROXY_URL
+    const proxyOk = proxyUrl && isProxyUsable(proxyUrl)
+    if (!forceProxy || proxyUrl) {
+      if (proxyOk) {
+        try {
+          const res = await proxyFetch(url, opts, timeoutMs, override)
+          recordProxySuccess(proxyUrl)
+          return res
+        } catch (e) {
+          // 代理失败时回退直连（保证内网/直连可达目标仍可用），但记下原因供诊断，不改判定
+          recordProxyFailure(proxyUrl)
+          proxyFailure = classifyProxyFailure(e)
+        }
       }
     }
   }
@@ -434,5 +520,10 @@ module.exports = {
   fetchWithTimeout, readText, dohLookup, resolveHostIps, isPrivateIp,
   setProxy, getProxy, proxyFetch, testProxy,
   setRedirectResolver, setDnsLookup, DNS_TIMEOUT_MS,
-  getProxyFailure, classifyProxyFailure
+  getProxyFailure, classifyProxyFailure,
+  getProxyHealth, getChannelStats, getPreferredChannel, noteChannelResult, isProxyUsable,
+  isStructuralFailure: (reason) => !!reason && STRUCTURAL_FAILURES.test(String(reason)),
+  // 测试/运维用：重置内存统计（不影响 HTTP_PROXY_URL 本身）
+  resetProxyHealth: () => proxyHealth.clear(),
+  resetChannelStats: () => { for (const ch of ['proxy', 'direct']) { channelWindows[ch].length = 0; channelStats[ch].ok = 0; channelStats[ch].fail = 0 } }
 }

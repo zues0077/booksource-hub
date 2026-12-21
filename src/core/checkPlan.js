@@ -182,7 +182,11 @@ function selectCheckTargets(pool, cfg, now) {
   for (const k of ['expiredBlocked', 'expiredWeak', 'expiredOk']) take(groups[k], batchSize - picked.length)
   take(groups.pending, batchSize - picked.length)
   take(groups.tombstone, batchSize - picked.length) // 墓碑最后、低频扫
-  return picked.slice(0, batchSize)
+  const out = picked.slice(0, batchSize)
+  // 批次4：附带选目标统计（挂数组属性，保持返回类型兼容）
+  out.picked = out.length
+  out.checked = out.length // 契约别名：本轮将被测活的条数
+  return out
 }
 
 /**

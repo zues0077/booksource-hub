@@ -1279,11 +1279,16 @@ const routes = {
         const state = store.loadState()
         const r = await collector.collectAll(cfg.collect, ups, state, { force: !!body.force })
         const merged = mergeCollected(r.items)
+        const summary = summarizeCollect(r.results, merged)
+        // 兜底：若 core results 未带 reasons 细分而顶层 summary 带了，补齐（仅补 reasons，added/updated 仍以入池为准）
+        if (!Object.keys(summary.skippedReasons).length && r.summary && r.summary.skippedReasons) summary.skippedReasons = Object.assign({}, r.summary.skippedReasons)
+        if (!Object.keys(summary.failedReasons).length && r.summary && r.summary.failedReasons) summary.failedReasons = Object.assign({}, r.summary.failedReasons)
         state.lastCollect = Date.now()
         store.saveState(state)
-        log.pushLog({ module: '采集', level: 'info', msg: `采集完成，新增书源 ${merged.addedSources}，更新 ${merged.updatedSources || 0}，订阅 ${merged.addedSubscriptions}，规则 ${merged.addedRules}` })
-        taskEnd(`新增 ${merged.addedSources} / 更新 ${merged.updatedSources || 0}`)
-        return { ok: true, results: r.results, ...merged }
+        log.pushLog({ module: '采集', level: 'info', msg: `采集完成：抓到 ${summary.fetched}，新增 ${summary.added}，更新 ${summary.updated}，跳过 ${summary.skipped}，失败 ${summary.failed}` })
+        taskEnd(`新增 ${summary.added} / 更新 ${summary.updated}`)
+        // 契约第一节：summary 用 fetched/added/updated/skipped/failed；旧扁平字段保留兼容别名
+        return { ok: true, results: r.results, summary, ...merged }
       })
     } catch (e) {
       taskEnd('', e)
@@ -1303,8 +1308,8 @@ const routes = {
         if (body.limit) targets = targets.slice(0, Number(body.limit))
         const kwPath = path.join(CONFIG_DIR, 'keywords.json')
         const kwConfig = fs.existsSync(kwPath) ? JSON.parse(fs.readFileSync(kwPath, 'utf-8')) : {}
-        let checked = 0
-        const summary = {}
+        let checked = 0, changed = 0
+        const statuses = {}
         // force=强制重测（忽略当日已测与退避）
         const checkCfg = Object.assign({}, cfg.check, body.force ? { force: true } : {})
         if (body.ids && Array.isArray(body.ids)) {
@@ -1312,15 +1317,24 @@ const routes = {
           targets = targets.filter(s => idSet.has(s.bookSourceUrl))
         }
         taskState.detail = `共 ${targets.length} 条，已测 0`
-        await checker.checkAll(targets, checkCfg, kwConfig, (source, result, changed) => {
+        const coreSummary = await checker.checkAll(targets, checkCfg, kwConfig, (source, result, didChange) => {
           checked++
-          summary[result.status] = (summary[result.status] || 0) + 1
+          statuses[result.status] = (statuses[result.status] || 0) + 1
+          if (didChange) changed++
           if (checked % 20 === 0) taskState.detail = `共 ${targets.length} 条，已测 ${checked}`
         })
         // targets 里的对象引用就是 all 里的同一批对象，checkAll 已原地改好，保存完整 all
         store.savePool('sources', all)
         taskEnd(`已测 ${checked} 条`)
-        return { ok: true, checked, summary }
+        // 契约第二节：checked + statuses + changed；core 若已返回这些字段则以其为准
+        const out = (coreSummary && typeof coreSummary === 'object') ? coreSummary : {}
+        return {
+          ok: true,
+          checked: Number(out.checked != null ? out.checked : checked),
+          statuses: out.statuses && typeof out.statuses === 'object' ? out.statuses : statuses,
+          changed: Number(out.changed != null ? out.changed : changed),
+          summary: out.statuses && typeof out.statuses === 'object' ? out.statuses : statuses // 兼容别名
+        }
       })
     } catch (e) {
       taskEnd('', e)
@@ -1667,6 +1681,14 @@ const routes = {
   // 通用任务进度（只读）：采集/测活当前状态
   'GET /api/task/status': async () => taskSnapshot(),
 
+  // 代理/通道健康快照（只读）：契约第三、四节，供前端与排查用；core 未导出时优雅降级
+  'GET /api/proxy/health': async () => ({
+    ok: true,
+    proxies: typeof net.getProxyHealth === 'function' ? net.getProxyHealth() : {},
+    channels: typeof net.getChannelStats === 'function' ? net.getChannelStats() : null,
+    preferred: typeof net.getPreferredChannel === 'function' ? net.getPreferredChannel() : null
+  }),
+
   // 协作式取消：collectAll/checkAll 无中断钩子，当前只记录请求，不硬杀任务
   'POST /api/task/cancel': async () => {
     if (!taskState.running) return { ok: false, msg: '当前没有运行中的任务' }
@@ -1804,7 +1826,14 @@ function applyScheduler() {
     }
   } : {}
   if (!sch) {
-    sch = scheduler.createScheduler(store, cfg, { proxyHealthy: () => !!(net.getProxy && net.getProxy()), adaptive })
+    // 契约第三节：代理健康用 net 真数据（连续失败冷却/恢复），typeof 守卫做降级
+    const proxyHealthy = (typeof net.getProxyHealth === 'function')
+      ? () => {
+        const health = net.getProxyHealth() || {}
+        return Object.values(health).some(h => h && h.usable !== false)
+      }
+      : () => !!(net.getProxy && net.getProxy())
+    sch = scheduler.createScheduler(store, cfg, { proxyHealthy, adaptive })
     sch.start(buildSchedulerTasks(), buildSchedulerIntervals())
     log.pushLog({ module: '调度', level: 'info', msg: '定时调度已启用' })
   } else {
@@ -1815,7 +1844,7 @@ function applyScheduler() {
 /** 把采集结果按类型去重合并入三个池子（/api/collect 与定时采集共用） */
 function mergeCollected(items) {
   const pool = store.loadPool('sources')
-  let addedSources = 0, updatedSources = 0
+  let addedSources = 0, updatedSources = 0, skippedSource = 0
   const subItems = [], ruleItems = [], ttsItems = [], sourceItems = []
   let blockedByBlacklist = 0
   for (const it of items || []) {
@@ -1856,8 +1885,7 @@ function mergeCollected(items) {
         if (oldMeta && oldMeta.originNote && item._meta && !item._meta.originNote) item._meta.originNote = oldMeta.originNote
         pool[idx] = item
         updatedSources++
-      }
-      // 池里的更好 → 保留原样，什么都不做
+      } else skippedSource++ // 池里的更好 → 保留原样（契约 skipped.duplicate）
     }
   }
   store.savePool('sources', pool)
@@ -1879,7 +1907,54 @@ function mergeCollected(items) {
     for (const t of ttsItems) { if (!seen.has(t.key)) { cur.push(t); seen.add(t.key) } }
     store.savePool('tts', cur)
   }
-  return { addedSources, updatedSources, addedSubscriptions: subItems.length, addedRules: ruleItems.length, addedTts: ttsItems.length, blockedByBlacklist }
+  return { fetched: sourceItems.length + subItems.length + ruleItems.length + ttsItems.length, added: addedSources, updated: updatedSources, skipped: { duplicate: skippedSource, filtered: blockedByBlacklist }, failed: 0,
+    // 兼容别名：前端/旧调用方仍在读这些字段，平滑过渡
+    addedSources, updatedSources, addedSubscriptions: subItems.length, addedRules: ruleItems.length, addedTts: ttsItems.length, blockedByBlacklist }
+}
+
+/**
+ * 契约第一节：把 collectAll 的各上游 results 聚合成一个 summary。
+ * 兼容 core 改造前后两套字段（新 fetched/skipped/reasons，旧 added/total/skippedUrls），
+ * added/updated 以 mergeCollected 的真入池数为准（契约决策1）。
+ */
+function summarizeCollect(results, merged) {
+  const out = { fetched: 0, added: merged.added || 0, updated: merged.updated || 0, skipped: 0, failed: 0, skippedReasons: {}, failedReasons: {} }
+  const bump = (obj, key, n) => { if (key && n) obj[key] = (obj[key] || 0) + n }
+  for (const x of (results || [])) {
+    if (!x || x.ok === false && !x.fetched && !x.added) { if (x && x.error) { out.failed += 1; bump(out.failedReasons, 'upstream', 1) } continue }
+    const fetched = Number(x.fetched != null ? x.fetched : x.total != null ? x.total : x.added) || 0
+    out.fetched += fetched
+    // skipped：对象按 reasons 合并且加总；数字/字符串标记按契约不计条数（interval 等）
+    const sk = x.skipped
+    let reasonsFromSkippedObj = false
+    if (sk && typeof sk === 'object') {
+      reasonsFromSkippedObj = true
+      for (const [k, v] of Object.entries(sk.reasons || sk)) { if (typeof v === 'number') { out.skipped += v; bump(out.skippedReasons, k, v) } }
+    } else if (typeof sk === 'number') { out.skipped += sk }
+    // core 形态：skipped 是数字，细分数在独立 skippedReasons 对象里（collector.js:378）
+    if (!reasonsFromSkippedObj && x.skippedReasons && typeof x.skippedReasons === 'object') {
+      for (const [k, v] of Object.entries(x.skippedReasons)) bump(out.skippedReasons, k, Number(v) || 0)
+    }
+    if (x.skippedUrls) { out.skipped += x.skippedUrls; bump(out.skippedReasons, 'unsupportedFormat', x.skippedUrls) }
+    // failed：对象带 reason 则合并，数字直接加
+    const fl = x.failed
+    if (fl && typeof fl === 'object') {
+      const n = Number(fl.count) || 1
+      out.failed += n
+      bump(out.failedReasons, fl.reason || 'parse', n)
+    } else if (typeof fl === 'number') { out.failed += fl }
+    // core 形态：failedReasons 独立对象（collector.js:379）
+    if (x.failedReasons && typeof x.failedReasons === 'object') {
+      for (const [k, v] of Object.entries(x.failedReasons)) bump(out.failedReasons, k, Number(v) || 0)
+    }
+    // 上游整体失败按 1 次 upstream
+    if (x.ok === false && x.error) { out.failed += 1; bump(out.failedReasons, 'upstream', 1) }
+  }
+  // 合并 mergeCollected 的 skipped.reasons（duplicate/filtered 等）
+  for (const [k, v] of Object.entries((merged && merged.skipped && typeof merged.skipped === 'object') ? merged.skipped : {})) {
+    if (typeof v === 'number' && k !== 'reasons') { out.skipped += v; bump(out.skippedReasons, k, v) }
+  }
+  return out
 }
 
 // ---------- 服务器 ----------
@@ -2037,4 +2112,4 @@ if (!process.env.BSH_NO_LISTEN) server.listen(PORT, '0.0.0.0', () => {
 })
 
 // 导出纯函数供离线单测（鉴权分支），不影响生产运行
-module.exports = { safeEqual, checkBasicAuth, isPublicPath, routes }
+module.exports = { safeEqual, checkBasicAuth, isPublicPath, routes, summarizeCollect }

@@ -121,13 +121,71 @@
       }
     } catch (e) { $('ovUpstreamHealth').textContent = '上游健康加载失败' }
   }
+  // 统计展示适配批次4口径：新字段 fetched/added/updated/skipped.reasons/failed.reason；
+  // 后端未切过来时回退旧字段，实在没有就原样 JSON，保证不白屏。
+  function fmtReasons(obj, labelMap) {
+    if (!obj || typeof obj !== 'object') return ''
+    const parts = Object.entries(obj).filter(([, v]) => Number(v) > 0)
+      .map(([k, v]) => `${labelMap[k] || k} ${v}`)
+    return parts.length ? `（${parts.join(' / ')}）` : ''
+  }
+  const SKIP_LABEL = { duplicate: '重复', filtered: '过滤', unsupportedFormat: '格式不符', emptyUrl: '空URL', unchanged: '未变' }
+  const FAIL_LABEL = { parse: '解析', network: '网络', upstream: '上游' }
+  function formatCollectSummary(r) {
+    const s = (r && r.summary) || r || {}
+    const has = k => s[k] != null
+    const num = v => (typeof v === 'number' && isFinite(v)) ? v : null
+    // 新字段齐全时用新口径；否则回退旧字段
+    const fetched = num(s.fetched)
+    const added = num(s.added) != null ? num(s.added) : num(s.totalAdded)
+    const updated = num(s.updated)
+    const skippedRaw = s.skipped
+    const failedRaw = s.failed
+    const skippedCount = num(skippedRaw) != null ? num(skippedRaw) : (skippedRaw && num(skippedRaw.count))
+    const failedCount = num(failedRaw) != null ? num(failedRaw) : (failedRaw && num(failedRaw.count))
+    const reasons = (skippedRaw && typeof skippedRaw === 'object' && (skippedRaw.reasons || skippedRaw)) || s.skippedReasons || null
+    const failReasons = (failedRaw && typeof failedRaw === 'object' && (failedRaw.reason || failedRaw.reasons || failedRaw)) || s.failedReasons || null
+    const parts = []
+    if (fetched != null) parts.push(`抓到 ${fetched} 条`)
+    if (added != null) parts.push(`新入池 ${added} 条`)
+    if (updated != null) parts.push(`更新 ${updated} 条`)
+    if (skippedCount != null) parts.push(`跳过 ${skippedCount} 条${fmtReasons(reasons, SKIP_LABEL)}`)
+    if (failedCount != null) parts.push(`失败 ${failedCount} 条${fmtReasons(failReasons, FAIL_LABEL)}`)
+    if (parts.length) return parts.join('　·　')
+    // 没有新字段：回退旧字段（仍能看懂就别甩 JSON）
+    const legacy = []
+    if (num(s.ok) != null) legacy.push(`成功 ${s.ok} 条`)
+    if (num(s.total) != null) legacy.push(`共 ${s.total} 条`)
+    if (num(s.new) != null) legacy.push(`新增 ${s.new} 条`)
+    if (legacy.length) return legacy.join('　·　')
+    return JSON.stringify(r, null, 2).slice(0, 400)
+  }
+  const CHECK_STATUS_LABEL = { ok: '正常', weak: '迟缓', dead: '失效', invalid: '无效', blocked: '拦截', unsupported: '未支持', needs_interaction: '需交互', uncheckable: '测不了', pending: '未测', js_error: 'JS错误', static_suspect: '疑似静态' }
+  function formatCheckSummary(r) {
+    const s = (r && r.summary) || r || {}
+    const checked = (typeof s.checked === 'number' && isFinite(s.checked)) ? s.checked : null
+    const statuses = s.statuses && typeof s.statuses === 'object' ? s.statuses : null
+    if (checked != null || statuses) {
+      const dist = statuses ? Object.entries(statuses).filter(([, v]) => Number(v) > 0)
+        .map(([k, v]) => `${CHECK_STATUS_LABEL[k] || k} ${v}`).join(' / ') : ''
+      let txt = checked != null ? `本轮测了 ${checked} 条` : '本轮测活完成'
+      if (dist) txt += `；状态分布：${dist}`
+      if (typeof s.changed === 'number') txt += `；状态翻转 ${s.changed} 条`
+      return txt
+    }
+    // 回退旧字段：老 summary 直接是 {ok:n,weak:n,...}
+    const dist = Object.entries(s).filter(([k, v]) => (k in CHECK_STATUS_LABEL) && typeof v === 'number')
+      .map(([k, v]) => `${CHECK_STATUS_LABEL[k]} ${v}`).join(' / ')
+    if (dist) return `测活完成；状态分布：${dist}`
+    return JSON.stringify(r, null, 2).slice(0, 400)
+  }
   async function runAction(btn, fn, label) {
     btn.disabled = true; const old = btn.textContent; btn.textContent = '处理中…'
     $('actionResult').textContent = label + ' 进行中…'
     startTaskProgress(label === '采集' ? 'collect' : 'check', () => { loadOverview() })
     try {
       const r = await fn()
-      $('actionResult').textContent = r.ok ? JSON.stringify(r, null, 2).slice(0, 400) : ('失败：' + r.error)
+      $('actionResult').textContent = r.ok ? (label === '采集' ? formatCollectSummary(r) : formatCheckSummary(r)) : ('失败：' + r.error)
       toast(r.ok ? label + '完成' : label + '失败')
     } catch (e) { $('actionResult').textContent = '异常：' + e.message }
     btn.disabled = false; btn.textContent = old
@@ -558,7 +616,9 @@
     e.target.disabled = true; toast(`开始测活 ${n} 条书源…`)
     startTaskProgress('check', () => { loadSources(); loadOverview() })
     const r = await api.check({ limit: n })
-    toast(r.ok ? `测活完成：${JSON.stringify(r.summary || {})}` : ('失败：' + r.error))
+    const msg = r.ok ? formatCheckSummary(r) : ('失败：' + r.error)
+    const box = $('srcCheckResult'); if (box) box.textContent = msg
+    toast(r.ok ? '测活完成' : '测活失败')
     e.target.disabled = false
   }
 

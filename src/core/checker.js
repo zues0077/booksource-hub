@@ -907,6 +907,12 @@ async function checkOne(source, cfg, kwConfig) {
 
   // doSearch 上下文：JS 兜底用的 host/url + needs_interaction 收紧用的交互信号
   const ctx = { host: pre.host || '', url: source.bookSourceUrl || '', interactionSignal: !!pre.interactionSignal }
+  // 批次4：动态选主通道（契约第四节）——有偏好且对应通道可用时显式指定，否则沿用默认（有代理走代理）
+  const hasProxy = !!net.getProxy()
+  const preferred = net.getPreferredChannel()
+  let mainChannel = preferred || (hasProxy ? 'proxy' : 'direct')
+  if (mainChannel === 'proxy' && !hasProxy) mainChannel = 'direct'
+  if (preferred) ctx.channel = mainChannel
 
   // 关键词：优先站点专属，否则通用
   let keywords = []
@@ -923,6 +929,10 @@ async function checkOne(source, cfg, kwConfig) {
   for (const kw of keywords.slice(0, kwN)) {
     const r = await doSearch(source, kw, cfg, mediaType, ctx)
     if (!best || STATUS_RANK[r.status] > STATUS_RANK[best.status]) best = r
+    // 通道健康分：结构性失败（SSRF/无URL/不支持）不计入，其余按 ok/weak 成功计
+    if (!net.isStructuralFailure(r.evidence && r.evidence.failureReason)) {
+      net.noteChannelResult(mainChannel, r.status === 'ok' || r.status === 'weak')
+    }
     if (r.status === 'ok') break
   }
 
@@ -931,8 +941,7 @@ async function checkOne(source, cfg, kwConfig) {
   // 只复测网络类失败；复测成功(ok/weak)用复测结果，失败保留原判定（不变差）。
   let dualRechecked = false // 是否已做过换通道复测（成功覆盖判定）——用于与 flaky 复检错开，避免重复请求
   if (isSwitchableFailure(best) && !(cfg && cfg.dualChannel === false)) {
-    const hasProxy = !!net.getProxy()
-    const altChannel = hasProxy ? 'direct' : 'proxy'
+    const altChannel = mainChannel === 'proxy' ? 'direct' : 'proxy'
     // 无代理又要强制代理时跳过（拿不到代理 URL）
     if (altChannel === 'direct' || hasProxy) {
       dualRechecked = true // 双通道已执行复测（无论成败），flaky 不再重复请求
@@ -942,6 +951,10 @@ async function checkOne(source, cfg, kwConfig) {
       const altCfg = Object.assign({}, cfg, { timeoutMs: altTimeout })
       try {
         const r2 = await doSearch(source, keywords[0], altCfg, mediaType, altCtx)
+        // 通道健康分：结构性失败不计入
+        if (!net.isStructuralFailure(r2.evidence && r2.evidence.failureReason)) {
+          net.noteChannelResult(altChannel, r2.status === 'ok' || r2.status === 'weak')
+        }
         if (STATUS_RANK[r2.status] > STATUS_RANK[best.status]) {
           // 换通道后判定了（或更好）→ 用复测结果，记切换证据
           r2.evidence = Object.assign({}, r2.evidence || {}, {
@@ -950,7 +963,7 @@ async function checkOne(source, cfg, kwConfig) {
           best = r2
         } else {
           best.evidence = Object.assign({}, best.evidence || {}, {
-            dualChecked: true, finalChannel: hasProxy ? 'proxy' : 'direct', originalFailure: originalReason
+            dualChecked: true, finalChannel: mainChannel, originalFailure: originalReason
           })
         }
       } catch (e) {
@@ -1033,6 +1046,8 @@ async function checkAll(sources, cfg, kwConfig, onResult) {
   const force = !!(cfg && cfg.force)
   const done = force ? new Set() : store.loadedTodayIds()
   const results = []
+  const statuses = {} // 批次4 测活统计（契约第二节）：状态分布
+  let changedCount = 0 // 状态翻转条数
   const exclude = cfg.excludeSources || []
   const now = Date.now()
   const workers = Math.min(8, Math.max(1, Number(cfg && cfg.workers) || 1))
@@ -1073,9 +1088,11 @@ async function checkAll(sources, cfg, kwConfig, onResult) {
       }
     }
     results.push(result)
+    statuses[result.status] = (statuses[result.status] || 0) + 1
     store.appendHealthEvidence(result)
     if (onResult) {
       const changed = applyHealth(s, result, cfg)
+      if (changed) changedCount++
       onResult(s, result, changed)
     }
     // 源间抖动 + sleep，防风控
@@ -1092,6 +1109,10 @@ async function checkAll(sources, cfg, kwConfig, onResult) {
     }
     await Promise.all(runners)
   }
+  // 批次4：测活统计挂到数组上（保留 results 数组兼容性，web 层可直接读 .checked/.statuses/.changed）
+  results.checked = results.length
+  results.statuses = statuses
+  results.changed = changedCount
   return results
 }
 
