@@ -625,36 +625,65 @@
   // ===== 订阅源 =====
   const sub = { offset: 0, q: '' }
   const subState = { limit: 50 }
-  function loadSubs() {
-    const params = { kind: 'subscriptions', limit: subState.limit, offset: sub.offset }
-    if (sub.q) params.q = sub.q
-    return api.pool(params).then(r => {
-      if (!r.ok) { toast('订阅源加载失败：' + r.error); return }
-      const rows = (r.items || []).map(s => {
+  let subTimer = null
+  // 订阅源：有效前置排序。后端 /api/pool 只对 sources 支持 status 过滤，subscriptions 不支持，
+  // 且 limit<=500，所以一次性拉全量（带 q 时后端已过滤）→ 本地分桶排序 → 本地分页。
+  // 分桶：有效(ok/weak) → 待测/测不出(pending/uncheckable/blocked/unsupported/needs_interaction/js_error/static_suspect) → 无效(invalid/dead)
+  const SUB_RANK = { ok: 0, weak: 0, pending: 1, uncheckable: 1, blocked: 1, unsupported: 1, needs_interaction: 1, js_error: 1, static_suspect: 1, invalid: 2, dead: 2 }
+  const subRank = s => {
+    const st = ((s._meta || {}).rssHealth || {}).status || 'pending'
+    return SUB_RANK[st] != null ? SUB_RANK[st] : 1 // 未知状态归中间桶
+  }
+  let subAllCache = null // 全量订阅源（按 q 区分：查询变化时重建）
+  async function fetchAllSubs(q) {
+    const out = []
+    const limit = 500
+    for (let offset = 0; ; offset += limit) {
+      const params = { kind: 'subscriptions', limit, offset }
+      if (q) params.q = q
+      const r = await api.pool(params)
+      if (!r.ok) throw new Error(r.error || '加载失败')
+      out.push(...(r.items || []))
+      if (out.length >= r.total || !(r.items || []).length) break
+    }
+    // 稳定排序：同桶保持后端返回原顺序（现代 JS sort 稳定）
+    return out.map((s, i) => ({ s, i })).sort((a, b) => subRank(a.s) - subRank(b.s) || a.i - b.i).map(x => x.s)
+  }
+  function loadSubs(force) {
+    const render = () => {
+      const all = subAllCache || []
+      const start = sub.offset
+      const page = all.slice(start, start + subState.limit)
+      const rows = page.map(s => {
         const h = (s._meta || {}).rssHealth || {}
         return `<tr><td>${esc(s.sourceName || '')}</td><td><div class="url">${esc(s.sourceUrl || '')}</div></td>
           <td><span class="badge gray">${esc(s.sourceGroup || '-')}</span></td><td>${statusBadge(h.status || 'pending')}</td>
           <td>${govButtons('subscriptions', s.sourceUrl || '', s.enabled === false || !!(s._meta && s._meta.manual && s._meta.manual.disabled))}</td></tr>`
       }).join('')
       $('subBody').innerHTML = rows || '<tr><td colspan="5" class="empty">暂无订阅源</td></tr>'
-      bindGovButtons($('subBody'), r.items, loadSubs)
-      $('subCount').textContent = `共 ${r.total} 条`
-      const pages = Math.ceil(r.total / subState.limit) || 1
+      bindGovButtons($('subBody'), page, () => loadSubs(true))
+      $('subCount').textContent = `共 ${all.length} 条（有效在前）`
+      const pages = Math.ceil(all.length / subState.limit) || 1
       $('subPager').innerHTML = `<button class="ghost" id="subPrev" ${sub.offset <= 0 ? 'disabled' : ''}>上一页</button>
         <span>第 ${Math.floor(sub.offset / subState.limit) + 1} / ${pages} 页</span>
-        <button class="ghost" id="subNext" ${(sub.offset + subState.limit) >= r.total ? 'disabled' : ''}>下一页</button>`
-      $('subPrev').onclick = () => { sub.offset = Math.max(0, sub.offset - subState.limit); loadSubs() }
-      $('subNext').onclick = () => { sub.offset += subState.limit; loadSubs() }
-    })
+        <button class="ghost" id="subNext" ${(sub.offset + subState.limit) >= all.length ? 'disabled' : ''}>下一页</button>`
+      $('subPrev').onclick = () => { sub.offset = Math.max(0, sub.offset - subState.limit); render() }
+      $('subNext').onclick = () => { sub.offset += subState.limit; render() }
+    }
+    if (force || !subAllCache) {
+      return fetchAllSubs(sub.q).then(all => { subAllCache = all; render() })
+        .catch(e => { toast('订阅源加载失败：' + (e && e.message || e)) })
+    }
+    render()
+    return Promise.resolve()
   }
-  let subTimer = null
-  $('subSearch').oninput = e => { clearTimeout(subTimer); subTimer = setTimeout(() => { sub.q = e.target.value.trim(); sub.offset = 0; loadSubs() }, 300) }
+  $('subSearch').oninput = e => { clearTimeout(subTimer); subTimer = setTimeout(() => { sub.q = e.target.value.trim(); sub.offset = 0; subAllCache = null; loadSubs() }, 300) }
   $('subCheck').onclick = async e => {
     e.target.disabled = true; toast('开始测活订阅源…')
     const r = await api.checkRss({})
     if (r.skipped === 'inflight') toast('已有测活在跑，请稍后')
     else toast(r.ok ? `完成：${JSON.stringify(r.summary || {})}` : ('失败：' + r.error))
-    e.target.disabled = false; loadSubs()
+    e.target.disabled = false; loadSubs(true)
   }
 
   // ===== 规则 =====
