@@ -287,6 +287,24 @@ function applyHealth(source, result, cfg) {
 
   // 成功或确定性失败 → 正常写入，清失败计数
   const changed = cur.status !== result.status
+  // 重要状态翻转 → 发通知（fire-and-forget，非阻塞；webhook 失败绝不影响写入）
+  // 重要翻转 = ok→死态 或 任意→ok；其它翻转（如 weak→invalid）不打扰。
+  if (changed) {
+    const from = cur.status, to = result.status
+    const IMPORTANT = (from === 'ok' && (to === 'dead' || to === 'invalid' || to === 'blocked')) || to === 'ok'
+    if (IMPORTANT) {
+      try {
+        const notify = require('./notify')
+        notify.sendNotify(cfg, {
+          type: 'status_change',
+          name: source && source.bookSourceName,
+          url: source && source.bookSourceUrl,
+          from, to,
+          detail: sanitizeDetail(String(result.detail || '')).slice(0, 200)
+        })
+      } catch (e) { /* 通知异常绝不影响测活写入 */ }
+    }
+  }
   meta.health = {
     status: result.status,
     checkedAt: result.checkedAt || Date.now(),

@@ -158,8 +158,56 @@ function loadedTodayIds() {
   return ids
 }
 
+/**
+ * 列出 pool 目录下的备份文件（*.bak-*.json），按时间倒序。
+ * @returns {Array<{kind,stamp,tag,file,size,mtime}>}
+ */
+function listBackups() {
+  const poolDir = dataPath('pool')
+  if (!fs.existsSync(poolDir)) return []
+  const out = []
+  for (const f of fs.readdirSync(poolDir)) {
+    // 形如 sources.bak-2026-12-17T07-43-40-875Z-manual.json
+    // stamp 是固定 ISO 变体（含连字符），tag 可能也含连字符（如 before-restore），故按 stamp 精确切分
+    const m = f.match(/^([a-z]+)\.bak-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)-(.+)\.json$/)
+    if (!m) continue
+    try {
+      const st = fs.statSync(path.join(poolDir, f))
+      out.push({ kind: m[1], stamp: m[2], tag: m[3], file: f, size: st.size, mtime: st.mtimeMs })
+    } catch (e) {}
+  }
+  return out.sort((a, b) => b.mtime - a.mtime)
+}
+
+/**
+ * 从备份恢复对应 kind 的池。安全铁律：恢复前先 backupPool('before-restore')；
+ * file 必须在 pool 目录内且匹配 .bak- 格式（防路径穿越）；atomicWrite 覆盖。
+ * @returns {{ok:boolean, kind?:string, restored?:number, error?:string}}
+ */
+function restoreBackup(file) {
+  try {
+    const name = String(file || '')
+    // 只接受纯文件名（无路径分隔符/..），且匹配 kind.bak-*.json
+    if (!name || name !== path.basename(name) || /[\\/]/.test(name) || name.includes('..')) {
+      return { ok: false, error: '非法备份文件名' }
+    }
+    const m = name.match(/^([a-z]+)\.bak-(.+)\.json$/)
+    if (!m) return { ok: false, error: '备份文件名格式不符' }
+    const kind = m[1]
+    if (!['sources', 'subscriptions', 'rules', 'tts'].includes(kind)) return { ok: false, error: '未知池类型' }
+    const src = dataPath('pool', name)
+    if (!fs.existsSync(src)) return { ok: false, error: '备份文件不存在' }
+    const data = readJson(src, null)
+    if (!Array.isArray(data)) return { ok: false, error: '备份内容不是数组' }
+    // 恢复前先备份现状，防误操作可回滚
+    backupPool('before-restore')
+    savePool(kind, data)
+    return { ok: true, kind, restored: data.length }
+  } catch (e) { return { ok: false, error: String(e && e.message || e) } }
+}
+
 module.exports = {
   setDataDir, dataPath, ensureDirs, atomicWriteJson, readJson,
   loadPool, savePool, loadState, saveState, backupPool, rotateBackups, cleanupRaw, cleanupData,
-  appendHealthEvidence, loadedTodayIds
+  appendHealthEvidence, loadedTodayIds, listBackups, restoreBackup
 }

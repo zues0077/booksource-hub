@@ -57,7 +57,7 @@
   $('themeBtn').textContent = savedTheme === 'dark' ? '☀️ 切换主题' : '🌙 切换主题'
 
   // ---------- 导航（hash 路由） ----------
-  const VIEWS = ['overview', 'sources', 'subscriptions', 'rules', 'tts', 'upstreams', 'discover', 'governance', 'publish', 'settings', 'logs']
+  const VIEWS = ['overview', 'sources', 'subscriptions', 'rules', 'tts', 'trend', 'upstreams', 'discover', 'governance', 'publish', 'settings', 'logs']
   function switchView(v) {
     if (!VIEWS.includes(v)) v = 'overview'
     document.querySelectorAll('.nav-item').forEach(n => n.classList.toggle('active', n.dataset.view === v))
@@ -69,6 +69,7 @@
     if (v === 'subscriptions') loadSubs()
     if (v === 'rules') loadRules()
     if (v === 'tts') loadTts()
+    if (v === 'trend') loadTrend()
     if (v === 'upstreams') loadUpstreamsView()
     if (v === 'discover') { loadCandidates(); loadProviders() }
     if (v === 'governance') loadGovernance()
@@ -615,6 +616,58 @@
   }
   let ttsTimer = null
   $('ttsSearch').oninput = e => { clearTimeout(ttsTimer); ttsTimer = setTimeout(() => { tts.q = e.target.value.trim(); tts.offset = 0; loadTts() }, 300) }
+
+  // ===== 测活趋势看板 =====
+  async function loadTrend() {
+    const days = $('trendDays') ? Number($('trendDays').value) || 30 : 30
+    const box = $('trendBody')
+    if (!box) return
+    box.innerHTML = '<div class="sub">加载中…</div>'
+    const r = await api.trend({ days })
+    if (!r || r.ok === false) { box.innerHTML = '<div class="sub">趋势数据加载失败：' + esc((r && r.error) || '未知错误') + '</div>'; return }
+    const daily = Array.isArray(r.daily) ? r.daily : []
+    const summary = r.summary || {}
+    if (!daily.length && !summary.total) { box.innerHTML = '<div class="sub">暂无测活数据</div>'; return }
+    const byStatus = summary.byStatus || {}
+    const statusHtml = Object.entries(byStatus).sort((a, b) => b[1] - a[1])
+      .map(([k, v]) => `<span class="badge ${(STATUS_MAP[k] || ['', 'gray'])[1]}">${esc((STATUS_MAP[k] || [k])[0])} ${v}</span>`).join(' ') || '<span class="sub">无</span>'
+    // 摘要卡
+    let html = `<div class="stats" style="margin-bottom:12px">
+      <div class="stat"><div class="n">${summary.total || 0}</div><div class="l">总测活数</div></div>
+      <div class="stat"><div class="n">${daily.length}</div><div class="l">统计天数</div></div>
+    </div><div class="card" style="margin-bottom:12px"><h3>健康状态分布</h3><div>${statusHtml}</div></div>`
+    // 每日表格 + SVG 折线
+    const rows = daily.map(d => `<tr><td>${esc(d.date || '')}</td><td>${d.added || 0}</td><td>${d.lost || 0}</td></tr>`).join('')
+    html += `<div class="card" style="margin-bottom:12px"><h3>每日新增 / 失效</h3>
+      <table><thead><tr><th>日期</th><th>新增</th><th>失效</th></tr></thead><tbody>${rows || '<tr><td colspan="3" class="empty">无每日数据</td></tr>'}</tbody></table>
+      ${svgTrend(daily)}</div>`
+    // 域名耐用度 top
+    const tops = Array.isArray(summary.topDomains) ? summary.topDomains : []
+    html += `<div class="card"><h3>域名耐用度 Top</h3>${tops.length
+      ? tops.slice(0, 15).map((d, i) => `<div class="facet-row"><div class="facet-row-name">${i + 1}. ${esc(d.domain || d.site || d.name || '-')}</div><div class="facet-row-badges"><span class="badge gray">${d.count != null ? d.count : (d.total != null ? d.total : '')}</span></div></div>`).join('')
+      : '<div class="sub">无域名数据</div>'}</div>`
+    box.innerHTML = html
+  }
+  // 零依赖 SVG 折线：新增(绿)/失效(红)
+  function svgTrend(daily) {
+    if (!daily.length) return ''
+    const W = 640, H = 180, pad = 28
+    const vals = daily.flatMap(d => [d.added || 0, d.lost || 0])
+    const max = Math.max(1, ...vals)
+    const x = i => pad + (daily.length === 1 ? (W - 2 * pad) / 2 : i * (W - 2 * pad) / (daily.length - 1))
+    const y = v => H - pad - (v / max) * (H - 2 * pad)
+    const pts = key => daily.map((d, i) => `${x(i).toFixed(1)},${y(d[key] || 0).toFixed(1)}`).join(' ')
+    return `<div style="margin-top:12px;overflow:auto"><svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" style="max-width:100%">
+      <line x1="${pad}" y1="${H - pad}" x2="${W - pad}" y2="${H - pad}" stroke="var(--border)"/>
+      <line x1="${pad}" y1="${pad}" x2="${pad}" y2="${H - pad}" stroke="var(--border)"/>
+      <polyline fill="none" stroke="#3ba55d" stroke-width="2" points="${pts('added')}"/>
+      <polyline fill="none" stroke="#c66" stroke-width="2" points="${pts('lost')}"/>
+      <text x="${pad}" y="${pad - 8}" fill="var(--muted)" font-size="11">峰值 ${max}</text>
+      <text x="${pad + 70}" y="${H - 8}" fill="#3ba55d" font-size="11">新增</text>
+      <text x="${pad + 120}" y="${H - 8}" fill="#c66" font-size="11">失效</text>
+    </svg></div>`
+  }
+  if ($('trendDays')) $('trendDays').onchange = loadTrend
 
   // ===== 治理工作台 =====
   // 治理状态标签统一由 STATUS_MAP 派生，避免两处字典漂移（旧版含幽灵状态 cooldown）
@@ -1589,7 +1642,11 @@
       ['push.legado.keyword', 'Legado 校验关键词', 'text'],
       ['push.legado.deviceBaseUrl', '手机 legado 地址(http://IP:1122)', 'text'],
       ['push.legado.deviceToken', '手机 legado Token', 'password'],
-      ['push.legado.passedProtectDays', 'PASSED回填保护期(天)', 'number']
+      ['push.legado.passedProtectDays', 'PASSED回填保护期(天)', 'number'],
+      ['push.webhook.enabled', '启用失败告警', 'bool'],
+      ['push.webhook.type', '告警类型', 'select', { options: [['custom', '自定义 Webhook'], ['serverchan', 'Server 酱']] }],
+      ['push.webhook.url', '告警 URL', 'text'],
+      ['push.webhook.token', '告警 Token（Server酱用）', 'password', { act: 'notify', label: '测试推送', ghost: true, hint: '改完点保存再测试' }]
     ]},
     { g: '鉴权', items: [['auth.user', '管理用户名', 'text'], ['auth.password', '管理密码', 'password']] }
   ]
@@ -1604,6 +1661,7 @@
       let v = getPath(cfgCache, path)
       let input
       if (type === 'bool') input = `<select data-path="${path}"><option value="true" ${v ? 'selected' : ''}>开</option><option value="false" ${!v ? 'selected' : ''}>关</option></select>`
+      else if (type === 'select') input = `<select data-path="${path}">${(meta && meta.options || []).map(([val, lab]) => `<option value="${esc(val)}" ${String(v) === val ? 'selected' : ''}>${esc(lab)}</option>`).join('')}</select>`
       else if (type === 'json') input = `<textarea data-path="${path}" rows="2">${esc(JSON.stringify(v || []))}</textarea>`
       else input = `<input data-path="${path}" type="${type === 'password' ? 'text' : (type === 'number' ? 'number' : 'text')}" ${(meta && meta.step) ? 'step="' + meta.step + '"' : ''} value="${esc(v == null ? '' : v)}">`
       // 就地测试：设置项自带动作时，按钮 + 结果区紧跟输入框
@@ -1615,6 +1673,9 @@
       <div class="field"><label>备份清理</label>
         <div class="field-act"><button type="button" class="ghost" id="btnPreviewClean">预览</button><button type="button" class="ghost" id="btnDoClean">清理旧备份</button></div>
         <span class="act-result" id="cleanResult">仅保留最近 5 份 + 每天最后一份</span></div>
+      <div class="field"><label>备份管理</label>
+        <div class="field-act"><button type="button" class="ghost" id="btnBackupList">刷新备份列表</button><button type="button" class="ghost" id="btnBackupExport">整包导出</button></div>
+        <div id="backupList" class="sub" style="margin-top:6px">点「刷新备份列表」查看可恢复的备份</div></div>
     </div>`
     const act = (name) => $('cfgGrid').querySelector(`[data-act="${name}"]`)
     const actBox = (name) => $('act-' + name)
@@ -1647,6 +1708,21 @@
       box.innerHTML = r.results.map(x => `${esc(x.label)}：<b>${x.ok ? '可用' : '不可用'}</b>　${x.ms}ms　${x.items || 0} 条` + (x.error ? '（' + esc(x.error) + '）' : '')).join('<br>')
         + (r.fastest ? `<br>最快：<b>${esc(r.fastest)}</b>` : '')
     }
+    act('notify').onclick = async () => {
+      const box = actBox('notify'); box.textContent = '正在测试推送…'
+      // 先把当前填写的 webhook 字段保存，确保后端测的是刚改的配置（密码脱敏值跳过）
+      const patch = { push: { webhook: {} } }
+      const g = p => $('cfgGrid').querySelector(`[data-path="${p}"]`)
+      const en = g('push.webhook.enabled'), ty = g('push.webhook.type'), ur = g('push.webhook.url'), tk = g('push.webhook.token')
+      patch.push.webhook.enabled = en.value === 'true'
+      patch.push.webhook.type = ty.value
+      patch.push.webhook.url = ur.value.trim()
+      if (tk.value && tk.value !== '********') patch.push.webhook.token = tk.value
+      const s = await api.saveConfig(patch)
+      if (!s.ok) { box.textContent = '保存失败：' + esc(s.error); return }
+      const r = await api.notifyTest()
+      box.innerHTML = r.ok ? `测试推送<b>${r.detail ? '已发送' : '完成'}</b>${r.detail ? '：' + esc(String(r.detail)) : ''}` : `<span style="color:#c66">测试失败：${esc(r.error || r.detail || '未知错误')}</span>`
+    }
     const doClean = async (dryRun) => {
       const box = $('cleanResult'); box.textContent = dryRun ? '预览中…' : '清理中…'
       const r = await api.cleanupData({ dryRun })
@@ -1660,6 +1736,48 @@
     }
     $('btnPreviewClean').onclick = () => doClean(true)
     $('btnDoClean').onclick = () => doClean(false)
+    // 备份管理：列表 / 整包导出 / 恢复（恢复需二次确认）
+    const loadBackups = async () => {
+      const box = $('backupList'); box.textContent = '加载中…'
+      const r = await api.backupList()
+      if (!r.ok) { box.textContent = '备份列表加载失败：' + esc(r.error); return }
+      const list = r.backups || []
+      if (!list.length) { box.textContent = '暂无备份'; return }
+      box.innerHTML = list.map(b => `<div style="margin:4px 0;padding:6px 8px;border:1px solid var(--border);border-radius:7px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <span class="badge brand">${esc(b.kind || '-')}</span>
+        <span>${esc(b.stamp || b.mtime || '')}</span>
+        ${b.tag ? `<span class="badge gray">${esc(b.tag)}</span>` : ''}
+        <span class="sub">${b.size != null ? (Number(b.size) / 1024).toFixed(1) + ' KB' : ''}</span>
+        <button type="button" class="ghost" data-backup-file="${esc(b.file || '')}">恢复</button>
+      </div>`).join('')
+      box.querySelectorAll('[data-backup-file]').forEach(btn => btn.onclick = async () => {
+        const file = btn.dataset.backupFile
+        if (!file) { toast('该备份缺少文件名，无法恢复'); return }
+        if (!confirm(`确定恢复备份「${file}」？\n\n这会覆盖当前书源池等数据，覆盖后不可撤销。建议先「整包导出」留底。`)) return
+        btn.disabled = true; const old = btn.textContent; btn.textContent = '恢复中…'
+        const rr = await api.backupRestore(file)
+        btn.disabled = false; btn.textContent = old
+        toast(rr.ok ? `已恢复：${rr.kind || file}` : ('恢复失败：' + (rr.error || '未知错误')))
+        if (rr.ok) loadBackups()
+      })
+    }
+    $('btnBackupList').onclick = loadBackups
+    $('btnBackupExport').onclick = async () => {
+      const btn = $('btnBackupExport'); btn.disabled = true; const old = btn.textContent; btn.textContent = '导出中…'
+      try {
+        const r = await api.backupExport()
+        if (r && r.ok === false) { toast('导出失败：' + (r.error || '未知错误')); return }
+        const blob = new Blob([JSON.stringify(r, null, 2)], { type: 'application/json' })
+        const a = document.createElement('a')
+        a.href = URL.createObjectURL(blob)
+        a.download = 'booksource-hub-backup-' + new Date().toISOString().slice(0, 10) + '.json'
+        document.body.appendChild(a); a.click(); a.remove()
+        setTimeout(() => URL.revokeObjectURL(a.href), 1000)
+        toast('整包已导出')
+      } catch (e) { toast('导出失败：' + (e && e.message || e)) }
+      finally { btn.disabled = false; btn.textContent = old }
+    }
+    loadBackups()
   }
   $('saveCfg').onclick = async () => {
     const patch = {}

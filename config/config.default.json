@@ -95,7 +95,8 @@
       "deviceToken": "",
       "passedProtectDays": 7
     },
-    "publishBaseUrl": ""
+    "publishBaseUrl": "",
+    "webhook": { "enabled": false, "type": "custom", "url": "", "token": "" }
   },
   "auth": { "user": "admin", "password": "" }
 }

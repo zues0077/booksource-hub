@@ -21,6 +21,7 @@
     <div class="nav-item" data-view="discover">🔍 探寻</div>
     <div class="nav-group-title">处理与交付</div>
     <div class="nav-item" data-view="governance">🛡️ 治理</div>
+    <div class="nav-item" data-view="trend">📈 趋势</div>
     <div class="nav-item" data-view="publish">🚀 发布</div>
     <div class="nav-group-title">系统</div>
     <div class="nav-item" data-view="settings">⚙️ 设置</div>
@@ -237,6 +238,13 @@
     <div id="detailOverlay" class="drawer-overlay" style="display:none">
       <div class="drawer" id="detailDrawer"><div id="detailBody"></div></div>
     </div>
+
+    <!-- 测活趋势 -->
+    <section class="view" id="view-trend">
+      <div class="page-head"><div><h1>测活趋势</h1><div class="sub">每日新增 / 失效与健康状态分布，反映书源池随时间的变化</div></div>
+        <select id="trendDays"><option value="7">近 7 天</option><option value="30" selected>近 30 天</option><option value="90">近 90 天</option></select></div>
+      <div id="trendBody"><div class="sub">加载中…</div></div>
+    </section>
 
     <!-- 发布 -->
     <section class="view" id="view-publish">

@@ -26,6 +26,8 @@ const log = require('../src/core/log')
 const blacklist = require('../src/core/blacklist')
 const facets = require('../src/core/facets')
 const privacy = require('../src/core/privacy')
+const notify = require('../src/core/notify')
+const trend = require('../src/core/trend')
 const { withLock } = require('../src/core/lock')
 
 let pass = 0, fail = 0
@@ -628,6 +630,30 @@ ta('审核修复2：快扫端口取 searchUrl 的显式端口（非 bookSourceUr
   } finally {
     net.setProxy(''); net.resolveHostIps = orig.resolve; net.rateLimitAcquire = orig.rl; net.fetchWithTimeout = orig.fetch
   }
+})
+t('applyHealth 状态翻转触发 notify 且 webhook 异常不影响写入', () => {
+  const orig = notify.sendNotify
+  const calls = []
+  let throwOnce = true
+  notify.sendNotify = (cfg, ev) => {
+    calls.push({ cfg, ev })
+    // 模拟 webhook 内部异步抛错也不能影响 applyHealth（同步调用本身抛错也要被吞）
+    if (throwOnce) { throwOnce = false; throw new Error('webhook exploded') }
+  }
+  try {
+    const src = { bookSourceName: '翻转测试源', bookSourceUrl: 'https://flip.example.com', _meta: { health: { status: 'ok', revision: 'r1' } } }
+    const result = { status: 'dead', detail: '连接拒绝', checkedAt: 1, revision: '' }
+    const changed = checker.applyHealth(src, result, { push: { webhook: { enabled: true } } })
+    assert.equal(changed, true, '状态变了应返回 changed')
+    assert.equal(src._meta.health.status, 'dead', '写入照常完成，不受通知异常影响')
+    assert.equal(calls.length, 1, 'ok→dead 应触发一次通知')
+    assert.equal(calls[0].ev.from, 'ok')
+    assert.equal(calls[0].ev.to, 'dead')
+    // 非重要翻转（weak→invalid）不通知
+    const src2 = { bookSourceName: '弱转无效', bookSourceUrl: 'https://flip2.example.com', _meta: { health: { status: 'weak' } } }
+    checker.applyHealth(src2, { status: 'invalid', checkedAt: 2 }, { push: { webhook: { enabled: true } } })
+    assert.equal(calls.length, 1, 'weak→invalid 不应打扰')
+  } finally { notify.sendNotify = orig }
 })
 t('退避阶梯 1/6/24/72/168', () => {
   assert.deepEqual(checker.COOL_DOWN_HOURS, [1, 6, 24, 72, 168])
@@ -1369,6 +1395,130 @@ t('store.rotateBackups：同日多份只留最近+每日最后', () => {
     assert.ok(r.removed.length >= 5, '应删除旧备份')
     const left = fs.readdirSync(store.dataPath('pool')).filter(f => f.includes('.bak-'))
     assert.ok(left.length <= 4, '保留份数受控')
+  } finally {
+    if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+    store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))
+  }
+})
+
+// 批次2：通知 / 趋势 / 备份恢复
+ta('notify.testNotify：custom webhook POST {text}（mock http，不真联网）', async () => {
+  const http = require('node:http')
+  const orig = http.request
+  let seen = null
+  http.request = (opts, cb) => {
+    seen = { opts, body: '' }
+    const EE = require('node:events').EventEmitter
+    const req = new EE()
+    req.write = (b) => { seen.body += b }
+    req.end = () => {
+      const res = new EE()
+      res.setEncoding = () => {}
+      res.statusCode = 200
+      cb(res)
+      process.nextTick(() => { res.emit('data', '{"ok":1}'); res.emit('end') })
+    }
+    return req
+  }
+  try {
+    const r = await notify.testNotify({ push: { webhook: { enabled: true, type: 'custom', url: 'http://hook.example.com/send', token: '' } } })
+    assert.equal(r.ok, true)
+    assert.equal(seen.opts.method, 'POST')
+    const payload = JSON.parse(seen.body)
+    assert.ok(payload.text && payload.text.includes('测试'), 'custom 应发 {text}')
+  } finally { http.request = orig }
+})
+ta('notify.testNotify：serverchan GET sctapi，token 从 env（mock https）', async () => {
+  const https = require('node:https')
+  const orig = https.request
+  const origEnv = process.env.NOTIFY_TOKEN
+  let seen = null
+  https.request = (opts, cb) => {
+    seen = { opts }
+    const EE = require('node:events').EventEmitter
+    const req = new EE()
+    req.write = () => {}
+    req.end = () => {
+      const res = new EE(); res.setEncoding = () => {}; res.statusCode = 200; cb(res)
+      process.nextTick(() => { res.emit('data', '{"errno":0}'); res.emit('end') })
+    }
+    return req
+  }
+  try {
+    process.env.NOTIFY_TOKEN = 'FAKE_TOKEN_123'
+    const r = await notify.testNotify({ push: { webhook: { enabled: true, type: 'serverchan', url: '', token: '' } } })
+    assert.equal(r.ok, true)
+    assert.equal(seen.opts.method, 'GET')
+    assert.ok(seen.opts.path.includes('FAKE_TOKEN_123.send'), 'serverchan token 应进路径')
+  } finally { https.request = orig; if (origEnv === undefined) delete process.env.NOTIFY_TOKEN; else process.env.NOTIFY_TOKEN = origEnv }
+})
+t('notify.sendNotify：enabled=false 不发（fire-and-forget 静默）', () => {
+  const http = require('node:http')
+  const orig = http.request
+  let called = 0
+  http.request = () => { called++; return { on() {}, end() {} } }
+  try {
+    notify.sendNotify({ push: { webhook: { enabled: false, type: 'custom', url: 'http://hook.example.com' } } }, { type: 'collect_fail', msg: 'x' })
+    assert.equal(called, 0, '未启用不应发请求')
+  } finally { http.request = orig }
+})
+t('trend.getTrend：临时 health jsonl 聚合每日/状态分布/域名排行', () => {
+  const fs = require('node:fs'), p = require('node:path'), os = require('node:os')
+  const td = fs.mkdtempSync(p.join(os.tmpdir(), 'bsh-trend-'))
+  const oldDir = process.env.DATA_DIR
+  process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+  try {
+    const today = new Date().toISOString().slice(0, 10).replace(/-/g, '')
+    const rows = [
+      { id: 'https://a.example.com/s', status: 'ok', checkedAt: 1 },
+      { id: 'https://a.example.com/s', status: 'ok', checkedAt: 2 },
+      { id: 'https://b.example.com/s', status: 'dead', checkedAt: 3 },
+      { id: 'https://c.example.org/s', status: 'weak', checkedAt: 4 }
+    ]
+    fs.writeFileSync(store.dataPath('health', 'health-' + today + '.jsonl'), rows.map(r => JSON.stringify(r)).join('\n') + '\n')
+    const r = trend.getTrend(7)
+    assert.ok(r.daily.length >= 1, '应有当日记录')
+    assert.equal(r.daily[0].added, 3, '三个不同 id → 新增3')
+    assert.equal(r.summary.total, 3)
+    assert.equal(r.summary.byStatus.dead, 1)
+    const a = r.summary.topDomains.find(x => x.domain === 'a.example.com')
+    assert.ok(a && a.ok === 2 && a.durability === 1, 'a.example.com 两次 ok 耐用度1')
+  } finally {
+    if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+    store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))
+  }
+})
+t('trend.getTrend：读不到 health 目录返回空结构不抛', () => {
+  const fs = require('node:fs'), p = require('node:path'), os = require('node:os')
+  const td = fs.mkdtempSync(p.join(os.tmpdir(), 'bsh-trend-empty-'))
+  const oldDir = process.env.DATA_DIR
+  process.env.DATA_DIR = td; store.setDataDir(td) // 不 ensureDirs，health 目录不存在
+  try {
+    const r = trend.getTrend(7)
+    assert.deepEqual(r, { daily: [], summary: { total: 0, byStatus: {}, topDomains: [] } })
+  } finally {
+    if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+    store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))
+  }
+})
+t('store.listBackups + restoreBackup：列出、恢复、路径穿越被拒', () => {
+  const fs = require('node:fs'), p = require('node:path'), os = require('node:os')
+  const td = fs.mkdtempSync(p.join(os.tmpdir(), 'bsh-restore-'))
+  const oldDir = process.env.DATA_DIR
+  process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+  try {
+    store.savePool('sources', [{ bookSourceUrl: 'https://new.example.com' }])
+    const bak = 'sources.bak-2026-12-17T00-00-00-000Z-manual.json'
+    fs.writeFileSync(store.dataPath('pool', bak), JSON.stringify([{ bookSourceUrl: 'https://old.example.com' }]))
+    const list = store.listBackups()
+    assert.ok(list.some(x => x.file === bak && x.kind === 'sources'), 'listBackups 应列出备份')
+    const r = store.restoreBackup(bak)
+    assert.equal(r.ok, true)
+    assert.equal(r.restored, 1)
+    assert.equal(store.loadPool('sources')[0].bookSourceUrl, 'https://old.example.com', '应恢复旧池')
+    assert.ok(store.listBackups().some(x => x.tag === 'before-restore'), '恢复前应先备份现状')
+    const bad = store.restoreBackup('../outside.json')
+    assert.equal(bad.ok, false, '路径穿越应被拒')
   } finally {
     if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
     store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))

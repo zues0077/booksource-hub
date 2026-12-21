@@ -80,6 +80,11 @@
     suggestCategory: (id) => call('/api/classify/suggest', { method: 'POST', body: { id } }),
     setCategory: (id, manual) => call('/api/pool/category', { method: 'POST', body: { id, manual } }),
     cleanupData: (body) => call('/api/maintenance/cleanup', { method: 'POST', body: body || {} }),
+    notifyTest: () => call('/api/notify/test', { method: 'POST', body: {} }),
+    trend: (params) => call('/api/trend' + (params ? ('?' + new URLSearchParams(params)) : '')),
+    backupList: () => call('/api/backup/list'),
+    backupRestore: (file) => call('/api/backup/restore', { method: 'POST', body: { file } }),
+    backupExport: () => call('/api/backup/export'),
     events: function (onMsg) {
       const es = new EventSource('/api/events')
       es.onmessage = (e) => { try { onMsg(JSON.parse(e.data)) } catch (_) {} }

@@ -1521,6 +1521,65 @@ const routes = {
       return { ok: true, source: 'disk', disk: log.diskStatus(), items: log.readLogFiles({ n, level, days: Number(url.searchParams.get('days') || 1) }) }
     }
     return { ok: true, source: 'memory', disk: log.diskStatus(), items: log.listLogs(n, level) }
+  },
+
+  // 测试 webhook 推送（设置页"测试推送"按钮）。密钥不回传，detail 由 notify 内部脱敏。
+  'POST /api/notify/test': async () => {
+    let notify
+    try { notify = require('../core/notify') } catch (e) { return { ok: false, error: '通知模块不可用：' + String(e && e.message || e).slice(0, 80) } }
+    try {
+      const r = await notify.testNotify(cfg)
+      return { ok: !!(r && r.ok !== false), detail: (r && r.detail) || r }
+    } catch (e) {
+      return { ok: false, error: String(e && e.message || e).slice(0, 200) }
+    }
+  },
+
+  // 投稿/入库趋势聚合（只读）。days 默认 7，上限 90。
+  'GET /api/trend': async (req, url) => {
+    let trend
+    try { trend = require('../core/trend') } catch (e) { return { ok: false, error: '趋势模块不可用：' + String(e && e.message || e).slice(0, 80) } }
+    const days = Math.max(1, Math.min(90, Number(url.searchParams.get('days') || 7) || 7))
+    try { return Object.assign({ ok: true, days }, trend.getTrend(days)) }
+    catch (e) { return { ok: false, error: String(e && e.message || e).slice(0, 200) } }
+  },
+
+  // 备份列表（只读）
+  'GET /api/backup/list': async () => {
+    if (typeof store.listBackups !== 'function') return { ok: false, error: '备份模块不可用' }
+    try { return { ok: true, backups: store.listBackups() || [] } }
+    catch (e) { return { ok: false, error: String(e && e.message || e).slice(0, 200) } }
+  },
+
+  // 恢复备份（覆盖池子，高风险）：写锁 + 鉴权由统一入口保证
+  'POST /api/backup/restore': async (req) => {
+    if (typeof store.restoreBackup !== 'function') return { ok: false, error: '备份模块不可用' }
+    const body = await readBody(req).catch(() => ({}))
+    const file = body && body.file
+    if (!file || typeof file !== 'string') return { ok: false, error: '缺少 file 参数' }
+    return withLock('write:all', async () => {
+      try {
+        const r = store.restoreBackup(file)
+        return { ok: !!(r && r.ok !== false), kind: r && r.kind, restored: r && r.restored, error: r && r.error }
+      } catch (e) {
+        const msg = String(e && e.message || e)
+        // 路径穿越/文件不存在等明确拒绝；分发器统一返回 200 + ok:false，error 带原因供前端识别
+        return { ok: false, error: msg.slice(0, 200) }
+      }
+    })
+  },
+
+  // 整包导出四个池（浏览器下载）。sources 6000+ 条，响应较大，直接写流并带下载头。
+  'GET /api/backup/export': async (req, url, res) => {
+    const pools = {}
+    for (const k of ['sources', 'subscriptions', 'rules', 'tts']) pools[k] = store.loadPool(k)
+    const payload = JSON.stringify({ ok: true, exportedAt: Date.now(), pools })
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Disposition': 'attachment; filename="booksource-backup.json"',
+      'Access-Control-Allow-Origin': '*'
+    })
+    res.end(payload)
   }
 }
 
@@ -1754,7 +1813,8 @@ const server = http.createServer(async (req, res) => {
   const fn = routes[key]
   if (fn) {
     try {
-      const out = await fn(req, url)
+      const out = await fn(req, url, res)
+      if (res.headersSent) return // 路由已自行写响应（如整包导出的下载流）
       return send(res, 200, out)
     } catch (e) {
       log.pushLog({ module: 'API', level: 'error', msg: key + ' → ' + String(e.message).slice(0, 120) })
