@@ -90,6 +90,13 @@ async function jsDomainFallback(source, cfg, host, url) {
   const isHttps = /^https:\/\//i.test(siteUrl)
   const port = /:(\d+)$/.test(H) ? Number(H.match(/:(\d+)$/)[1]) : (isHttps ? 443 : 80)
   const cleanHost = H.replace(/:\d+$/, '')
+  // SSRF 复检（审核中危）：siteUrl 的 host 可能解析到私网/回环，裸 socket 直连会打到内网。
+  // 仅当明确解析出私网 IP 时拒绝（返回 undefined 让主链路走正常失败，绝不判死正常公网源）；
+  // DNS 解析失败/超时按保守逻辑不拦，继续现有 HTTP 探测，不引入新误伤。
+  try {
+    const resolved = await net.resolveHostIps(cleanHost)
+    if (resolved && resolved.ok && resolved.ips && resolved.ips.some(ip => net.isPrivateIp(String(ip)))) return undefined
+  } catch (e) { /* 解析异常按保守逻辑继续 */ }
   let alive = false
   try {
     const netmod = require('node:net')
@@ -854,12 +861,22 @@ async function checkOne(source, cfg, kwConfig) {
   // 快扫 socket 用 node:net 直连、不走代理：代理环境下必超时白等 2s 且 0 拦截，故跳过。
   // 直连环境仍跑快扫（有用）；cfg.fastScan=false 保留手动关闭开关。
   if (cfg && cfg.fastScan !== false && !net.getProxy() && pre.host && !pre.searchJs) {
-    const siteUrl = String(source.bookSourceUrl || '')
+    // 端口口径（审核中危-1）：优先取 searchUrl/exploreUrl 的显式端口（doSearch 实际请求它），
+    // 只有它没显式端口时才回退 bookSourceUrl，最后默认 443/80。避免"主页443拒绝但搜索走8080"被误杀。
+    // 快扫铁律不变：socket 不通仍有 HTTP 兜底，任何异常放行，绝不误伤。
     let port = 80
-    try {
-      const u = new URL(siteUrl.includes('://') ? siteUrl : 'https://' + siteUrl)
-      port = Number(u.port) || (u.protocol === 'https:' ? 443 : 80)
-    } catch (e) {}
+    const portOf = (u) => {
+      const raw = String(u || '').split(/[,{]/)[0].trim()
+      if (!raw) return null
+      try {
+        const x = new URL(raw.includes('://') ? raw : 'https://' + raw)
+        return x.port ? Number(x.port) : (x.protocol === 'https:' ? 443 : 80)
+      } catch (e) { return null }
+    }
+    const searchPort = portOf(source.searchUrl)
+    const explorePort = portOf(source.exploreUrl)
+    const basePort = portOf(source.bookSourceUrl)
+    port = searchPort != null ? searchPort : (explorePort != null ? explorePort : (basePort != null ? basePort : 80))
     const scanned = await fastScan(pre.host, port, source, cfg, (cfg && cfg._fastScanDeps) || null)
     if (scanned) {
       scanned.checkedAt = base.checkedAt

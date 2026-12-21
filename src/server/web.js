@@ -346,6 +346,7 @@ const routes = {
     const sources = store.loadPool('sources')
     const subs = store.loadPool('subscriptions')
     const rules = store.loadPool('rules')
+    const tts = store.loadPool('tts')
     const byStatus = {}
     const byMedia = {}
     const byAudience = {}
@@ -370,7 +371,7 @@ const routes = {
       if (!adult && !female) byCategory.normal++
       for (const g of (cls.genre || f.genre || [])) byGenre[g] = (byGenre[g] || 0) + 1
     }
-    return { ok: true, sources: sources.length, subscriptions: subs.length, rules: rules.length, byStatus, byMedia, byAudience, byCategory, byGenre, byTag }
+    return { ok: true, sources: sources.length, subscriptions: subs.length, rules: rules.length, tts: tts.length, byStatus, byMedia, byAudience, byCategory, byGenre, byTag }
   },
 
   'GET /api/governance/overview': async () => {
@@ -448,7 +449,7 @@ const routes = {
     const catFilter = (url.searchParams.get('category') || '').toLowerCase() // adult/female/normal（内容分类四选一）
     const genre = (url.searchParams.get('genre') || '')                     // 腐向BL/百合GL/同志Gay/言情BG
     let arr = store.loadPool(kind)
-    if (q) arr = arr.filter(s => (s.bookSourceName || s.sourceName || '').toLowerCase().includes(q) || (s.bookSourceUrl || s.sourceUrl || '').toLowerCase().includes(q))
+    if (q) arr = arr.filter(s => (s.bookSourceName || s.sourceName || s.name || '').toLowerCase().includes(q) || (s.bookSourceUrl || s.sourceUrl || s.url || '').toLowerCase().includes(q))
     if (kind === 'sources' && (type || tag || audience || status || contentKind || surface || site || catFilter || genre || excludeStatus.length)) {
       arr = arr.filter(s => {
         const cls = category.effectiveCategory(s)
@@ -489,16 +490,28 @@ const routes = {
     }
     const limit = Math.min(500, Number(url.searchParams.get('limit') || 100))
     const offset = Number(url.searchParams.get('offset') || 0)
+    // 列表瘦身后返回的字段白名单：主键 + 前端列表/治理按钮需要的展示字段。
+    // 规则正文/脚本等大字段（rule* / javaScript / jsLib / searchUrl 等）一律不进列表，
+    // 单条详情走 /api/pool/item 返回完整对象，编辑抽屉不受影响。
+    const LIST_FIELDS = {
+      sources: ['bookSourceUrl', 'bookSourceName', 'bookSourceGroup', 'bookSourceType', 'enabled', 'isEnabled', 'bookSourceComment', 'customOrder', 'weight', 'lastUpdateTime'],
+      subscriptions: ['sourceUrl', 'sourceName', 'sourceGroup', 'sourceIcon', 'enabled', 'isEnabled'],
+      rules: ['pattern', 'name', 'group', 'isEnabled', 'enabled'],
+      tts: ['key', 'name', 'url', 'contentType', 'enabled', 'isEnabled', 'lastUpdateTime']
+    }
+    const listFields = LIST_FIELDS[kind] || ['bookSourceUrl', 'bookSourceName', 'sourceUrl', 'sourceName', 'pattern', 'name', 'url', 'key', 'enabled', 'isEnabled']
     const items = arr.slice(offset, offset + limit).map(s => {
       // 三类统一投影：分类 + 治理字段，前端只读 _effective，不必各自挖 _meta.manual
       const gov = governance.governance(s)
-      return Object.assign({}, s, {
-        _effective: Object.assign({}, category.effectiveCategory(s), {
-          disabled: gov.disabled, blacklisted: gov.blacklisted, quality: gov.quality,
-          note: gov.note, approved: gov.approved, resolved: gov.resolved, markedAt: gov.markedAt,
-          enabled: s.enabled !== false && s.isEnabled !== false
-        })
+      const slim = {}
+      for (const k of listFields) if (k in s) slim[k] = s[k]
+      slim._meta = s._meta // 前端质量列/来源/健康/分类字段要用，整块保留
+      slim._effective = Object.assign({}, category.effectiveCategory(s), {
+        disabled: gov.disabled, blacklisted: gov.blacklisted, quality: gov.quality,
+        note: gov.note, approved: gov.approved, resolved: gov.resolved, markedAt: gov.markedAt,
+        enabled: s.enabled !== false && s.isEnabled !== false
       })
+      return slim
     })
     return { ok: true, total: arr.length, items }
   },
@@ -548,6 +561,7 @@ const routes = {
     // 只从池子实时算客观数据，判定建议由前端按规则推导（不放主观文字）。
     const pool = store.loadPool('sources')
     const subs = store.loadPool('subscriptions')
+    const ttsPool = store.loadPool('tts')
     const agg = new Map() // source -> {contrib, tested, ok, weak, invalid, dead, other, sites:Map<site,count>, lastCollected}
     const blank = () => ({ contrib: 0, tested: 0, ok: 0, weak: 0, invalid: 0, dead: 0, other: 0, sites: new Map(), lastCollected: 0 })
     const ensure = (id) => {
@@ -572,6 +586,15 @@ const routes = {
     for (const s of subs) {
       const src = s._meta && (s._meta.source || s._meta.origin)
       if (src) ensure(src).contrib++
+    }
+    // TTS 池：静态配置免测活（无 health），按 _meta.source 归因，只计贡献与站点覆盖
+    for (const t of ttsPool) {
+      const src = t._meta && t._meta.source
+      if (!src) continue
+      const a = ensure(src)
+      a.contrib++
+      const site = facets.siteKey(t) || (() => { try { return new URL(t.url).hostname } catch (e) { return '' } })()
+      if (site) a.sites.set(site, (a.sites.get(site) || 0) + 1)
     }
     const state = store.loadState()
     const lastRuns = (state && state.lastRun) || (state && state.lastCollectRuns) || {}

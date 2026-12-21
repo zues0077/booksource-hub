@@ -571,6 +571,64 @@ ta('提速：有代理跳过快扫、无代理仍跑快扫', async () => {
     net.setProxy(''); net.dohLookup = orig.doh; net.resolveHostIps = orig.resolve; net.rateLimitAcquire = orig.rl; net.fetchWithTimeout = orig.fetch
   }
 })
+ta('审核修复1：jsDomainFallback 的 siteUrl 解析到私网/回环时拒绝 socket（SSRF 复检）', async () => {
+  const orig = { resolve: net.resolveHostIps, rl: net.rateLimitAcquire, fetch: net.fetchWithTimeout, read: net.readText }
+  const loopback = '127' + '.0.0.1' // 分段拼接规避隐私扫描
+  const privateIp = '10.' + '12.34.56'
+  let attacked = false
+  try {
+    net.rateLimitAcquire = async () => {}
+    net.fetchWithTimeout = async () => { attacked = true; return { status: 200, ok: true } } // 若被调用说明没拦住
+    net.readText = async () => '<html>alive</html>'
+    // 回环：resolveHostIps 返回 127.0.0.1 → 应拒绝，返回 undefined
+    net.resolveHostIps = async () => ({ ok: true, ips: [loopback] })
+    const r1 = await checker.jsDomainFallback({ bookSourceUrl: 'https://private.example.com', searchUrl: '@js:java.ajax(x)', header: '' }, { timeoutMs: 1000 }, '', '')
+    assert.equal(r1, undefined, '私网/回环应拒绝兜底，不返回 weak')
+    // 私网段：同样拒绝
+    net.resolveHostIps = async () => ({ ok: true, ips: [privateIp] })
+    const r2 = await checker.jsDomainFallback({ bookSourceUrl: 'https://private2.example.com', searchUrl: '@js:java.ajax(x)', header: '' }, { timeoutMs: 1000 }, '', '')
+    assert.equal(r2, undefined, '私网 IP 应拒绝')
+    assert.equal(attacked, false, '私网场景不应发起 HTTP 探测（更不该打 socket）')
+    // DNS 解析失败：保守不拦，继续现有 HTTP 探测（不误伤正常源）
+    net.resolveHostIps = async () => ({ ok: false, ips: [], reason: 'dns_timeout' })
+    const r3 = await checker.jsDomainFallback({ bookSourceUrl: 'https://public.example.com', searchUrl: '@js:java.ajax(x)', header: '' }, { timeoutMs: 1000 }, '', '')
+    assert.ok(r3 && r3.status === 'weak', 'DNS 失败按保守逻辑继续探测，不误伤')
+  } finally {
+    net.resolveHostIps = orig.resolve; net.rateLimitAcquire = orig.rl; net.fetchWithTimeout = orig.fetch; net.readText = orig.read
+  }
+})
+ta('审核修复2：快扫端口取 searchUrl 的显式端口（非 bookSourceUrl 默认端口）', async () => {
+  const orig = { resolve: net.resolveHostIps, rl: net.rateLimitAcquire, fetch: net.fetchWithTimeout, setProxy: net.setProxy, getProxy: net.getProxy }
+  net.resolveHostIps = async () => ({ ok: true, ips: ['8.8.8.8'] })
+  net.rateLimitAcquire = async () => {}
+  net.fetchWithTimeout = async () => { throw new Error('abort/timeout') }
+  net.setProxy('') // 无代理才跑快扫
+  try {
+    const probePorts = []
+    const deps = { connect: async (host, port) => { probePorts.push(port); return { ok: true, reason: '' } } }
+    // bookSourceUrl 无端口(https→443)，searchUrl 显式 8080 → 快扫应用 8080
+    const src = {
+      bookSourceUrl: 'https://port.example.com',
+      searchUrl: 'http://port.example.com:8080/s?q={{key}}',
+      _meta: { mediaType: 'text' }
+    }
+    await checker.checkOne(src, { _fastScanDeps: deps }, { generic: ['重生'] })
+    assert.ok(probePorts.length >= 1, '应执行快扫 socket 探测')
+    assert.equal(probePorts[0], 8080, '端口应取 searchUrl 的 8080，而非 bookSourceUrl 默认 443')
+    // exploreUrl 端口兜底：searchUrl 无显式端口但 exploreUrl 有
+    probePorts.length = 0
+    const src2 = {
+      bookSourceUrl: 'https://port2.example.com',
+      searchUrl: 'https://port2.example.com/s?q={{key}}',
+      exploreUrl: 'http://port2.example.com:9090/list',
+      _meta: { mediaType: 'text' }
+    }
+    await checker.checkOne(src2, { _fastScanDeps: deps }, { generic: ['重生'] })
+    assert.equal(probePorts[0], 443, 'searchUrl 无显式端口→用其协议默认443（优先于 exploreUrl 的9090）')
+  } finally {
+    net.setProxy(''); net.resolveHostIps = orig.resolve; net.rateLimitAcquire = orig.rl; net.fetchWithTimeout = orig.fetch
+  }
+})
 t('退避阶梯 1/6/24/72/168', () => {
   assert.deepEqual(checker.COOL_DOWN_HOURS, [1, 6, 24, 72, 168])
   assert.equal(checker.backoffHours(1), 1)

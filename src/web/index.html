@@ -15,6 +15,7 @@
     <div class="nav-item" data-view="sources">📚 书源</div>
     <div class="nav-item" data-view="subscriptions">🔖 订阅源</div>
     <div class="nav-item" data-view="rules">🧹 规则</div>
+<div class="nav-item" data-view="tts">🎵 TTS</div>
     <div class="nav-group-title">内容来源</div>
     <div class="nav-item" data-view="upstreams">🔌 上游</div>
     <div class="nav-item" data-view="discover">🔍 探寻</div>
@@ -139,6 +140,19 @@
         </div>
         <table><thead><tr><th>名称</th><th>分组</th><th>正则</th><th>作用域</th><th>状态</th><th>操作</th></tr></thead><tbody id="ruleBody"></tbody></table>
         <div class="pager" id="rulePager"></div>
+      </div>
+    </section>
+
+    <!-- 网络 TTS 朗读源 -->
+    <section class="view" id="view-tts">
+      <div class="page-head"><div><h1>网络 TTS</h1><div class="sub">朗读源 · 给手机 Legado / 阅读 App 用的在线发音接口</div></div></div>
+      <div class="card">
+        <div class="toolbar">
+          <input type="search" id="ttsSearch" placeholder="搜索 TTS 名称或 URL…">
+          <span class="sub" id="ttsCount"></span>
+        </div>
+        <table><thead><tr><th>名称</th><th>URL</th><th>来源</th><th>操作</th></tr></thead><tbody id="ttsBody"></tbody></table>
+        <div class="pager" id="ttsPager"></div>
       </div>
     </section>
 

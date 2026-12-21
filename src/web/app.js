@@ -57,7 +57,7 @@
   $('themeBtn').textContent = savedTheme === 'dark' ? '☀️ 切换主题' : '🌙 切换主题'
 
   // ---------- 导航（hash 路由） ----------
-  const VIEWS = ['overview', 'sources', 'subscriptions', 'rules', 'upstreams', 'discover', 'governance', 'publish', 'settings', 'logs']
+  const VIEWS = ['overview', 'sources', 'subscriptions', 'rules', 'tts', 'upstreams', 'discover', 'governance', 'publish', 'settings', 'logs']
   function switchView(v) {
     if (!VIEWS.includes(v)) v = 'overview'
     document.querySelectorAll('.nav-item').forEach(n => n.classList.toggle('active', n.dataset.view === v))
@@ -68,6 +68,7 @@
     if (v === 'sources') loadSourcesView()
     if (v === 'subscriptions') loadSubs()
     if (v === 'rules') loadRules()
+    if (v === 'tts') loadTts()
     if (v === 'upstreams') loadUpstreamsView()
     if (v === 'discover') { loadCandidates(); loadProviders() }
     if (v === 'governance') loadGovernance()
@@ -89,7 +90,7 @@
     const r = await api.stats()
     if (!r.ok) { toast('统计加载失败：' + r.error); return }
     const cards = [
-      ['书源', r.sources], ['订阅源', r.subscriptions], ['规则', r.rules || 0],
+      ['书源', r.sources], ['订阅源', r.subscriptions], ['规则', r.rules || 0], ['TTS', r.tts || 0],
       ['正常源', (r.byStatus && r.byStatus.ok) || 0], ['待处理', (r.byStatus && r.byStatus.pending) || 0]
     ]
     $('ovStats').innerHTML = cards.map(([l, n]) => `<div class="stat"><div class="n">${n}</div><div class="l">${l}</div></div>`).join('')
@@ -412,7 +413,7 @@
   }
   function bindGovButtons(container, items, refresh) {
     const parse = v => { const i = v.indexOf('|'); return { kind: v.slice(0, i), id: v.slice(i + 1) } }
-    const find = (kind, id) => (items || []).find(x => String((x.bookSourceUrl || x.sourceUrl || x.pattern)) === String(id)) || {}
+    const find = (kind, id) => (items || []).find(x => String((x.bookSourceUrl || x.sourceUrl || x.pattern || x.url || x.key || '')) === String(id)) || {}
     const sync = async (r, okMsg) => { if (!r.ok) toast('失败：' + r.error); else { toast(okMsg || '已更新'); refresh && refresh() } }
     // 详情：打开三类共用的治理抽屉（单条治理的唯一完整入口）
     container.querySelectorAll('[data-gov-detail]').forEach(el => el.onclick = () => {
@@ -587,6 +588,33 @@
     toast(r.ok ? `完成：${JSON.stringify(r.summary || {})}` : ('失败：' + r.error))
     e.target.disabled = false; loadRules()
   }
+
+  // ===== 网络 TTS 朗读源 =====
+  const tts = { offset: 0, q: '' }
+  const ttsState = { limit: 50 }
+  function loadTts() {
+    const params = { kind: 'tts', limit: ttsState.limit, offset: tts.offset }
+    if (tts.q) params.q = tts.q
+    return api.pool(params).then(r => {
+      if (!r.ok) { toast('TTS 加载失败：' + r.error); return }
+      const rows = (r.items || []).map(x => {
+        return `<tr><td>${esc(x.name || x.key || '(未命名)')}</td><td><div class="url">${esc(x.url || '')}</div></td>
+          <td><span class="badge gray">${esc((x._meta && x._meta.source) || '-')}</span></td>
+          <td>${govButtons('tts', x.url || x.key || '', x.enabled === false || !!(x._meta && x._meta.manual && x._meta.manual.disabled))}</td></tr>`
+      }).join('')
+      $('ttsBody').innerHTML = rows || '<tr><td colspan="4" class="empty">暂无 TTS 朗读源</td></tr>'
+      bindGovButtons($('ttsBody'), r.items, loadTts)
+      $('ttsCount').textContent = `共 ${r.total} 条`
+      const pages = Math.ceil(r.total / ttsState.limit) || 1
+      $('ttsPager').innerHTML = `<button class="ghost" id="ttsPrev" ${tts.offset <= 0 ? 'disabled' : ''}>上一页</button>
+        <span>第 ${Math.floor(tts.offset / ttsState.limit) + 1} / ${pages} 页</span>
+        <button class="ghost" id="ttsNext" ${(tts.offset + ttsState.limit) >= r.total ? 'disabled' : ''}>下一页</button>`
+      $('ttsPrev').onclick = () => { tts.offset = Math.max(0, tts.offset - ttsState.limit); loadTts() }
+      $('ttsNext').onclick = () => { tts.offset += ttsState.limit; loadTts() }
+    })
+  }
+  let ttsTimer = null
+  $('ttsSearch').oninput = e => { clearTimeout(ttsTimer); ttsTimer = setTimeout(() => { tts.q = e.target.value.trim(); tts.offset = 0; loadTts() }, 300) }
 
   // ===== 治理工作台 =====
   // 治理状态标签统一由 STATUS_MAP 派生，避免两处字典漂移（旧版含幽灵状态 cooldown）
