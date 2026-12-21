@@ -240,6 +240,13 @@ function normalizeRssSource(raw, upstreamId = '') {
   if (!raw || typeof raw !== 'object') return null
   const url = String(raw.sourceUrl || '').trim()
   if (!url) return null
+  // 订阅源主键 sourceUrl 是抓列表地址，必须是合法 HTTP(S) URL。
+  // 挡住明确脏数据：data:/legado:///@js:/纯文本/控制字符等（参照 normalizeTts 风格，不过度防御）。
+  // 花括号是 Legado 合法语法（{{page}} 分页、,{"js":...} 选项），不能一刀切拒——生产实证 2716 条合法源里 207 条用它。
+  if (!/^https?:\/\//i.test(url)) return null
+  if (/[\r\n\t\u0000-\u001f]/.test(url)) return null
+  if (/@js:|<js>/i.test(url)) return null // 只挡明确注入前缀；花括号放行（由规则1/2/4 兜底挡脏数据）
+  try { if (!new URL(url).hostname) return null } catch (e) { return null }
   const out = {
     sourceUrl: url,
     sourceName: String(raw.sourceName || '未命名订阅').trim(),

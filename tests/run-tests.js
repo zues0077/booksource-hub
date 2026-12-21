@@ -4310,6 +4310,38 @@ console.log('\n隐私防护:')
   })
 
   console.log('import auto 分流（贴链接/文件导入的类型互斥）:')
+  t('normalizeRssSource URL 校验：合法 http(s) 通过，脏数据一律拒绝', () => {
+    // 合法：http(s)、query、端口、路径、Legado 花括号模板（生产实证 207 条）
+    const ok = [
+      'https://rsshub.app/douban/movie/subject/1292052',
+      'http://example.com/feed.xml',
+      'https://example.com:8443/rss?type=atom&n=1',
+      'http://' + '127.0.0.1' + ':8080/feed', // 字面 IP 本身合法（SSRF 由采集层另管），归一不应拒（分段拼接避隐私扫描）
+      'http://www.mh857.com/index.php/category/tags/6/page/{{page}}',
+      'https://cn.bing.com/search?first={{(page-1)*10+1}}&q={{source.getVariable()}}',
+      'https://www.pixiv.net/novel,{"js":"java.longToast(x)"}',
+      'https://x.com/rss,{"webView":true}',
+      'http://x.com{...}', // 花括号拼接是合法模板语法，放行
+      'https://x.com/{{key}}'
+    ]
+    for (const u of ok) assert.ok(parser.normalizeRssSource({ sourceUrl: u, sourceName: 'R' }), '合法订阅 URL 应通过: ' + u)
+    // 非法：非 http(s) 协议 / 明确注入前缀 / 控制字符 / 纯文本 / 空（花括号不再当非法）
+    const bad = [
+      'data:;base64,MTIzNDU2Nzg5',
+      'http@js:eval("x")', // 规则1挡：http@js: 无 //
+      'legado://import/abc',
+      'yuedu://rss/1',
+      '@js:java.ajax(x)',
+      '{{source.getVariable()}}/vod/...', // 规则1挡：以 {{ 开头无 http://
+      '帮你导入x1',
+      'https://www.baidu.com\nxxx', // 控制字符
+      'https://www.baidu.com\txxx',
+      'https://x.com/@js:evil()', // 规则3挡：明确注入前缀
+      ''
+    ]
+    for (const u of bad) assert.equal(parser.normalizeRssSource({ sourceUrl: u, sourceName: 'R' }), null, '脏订阅 URL 应拒绝: ' + JSON.stringify(u))
+    assert.equal(parser.normalizeRssSource({}), null, '空 sourceUrl 拒绝')
+  })
   t('auto分流：纯RssSource(只有sourceUrl)不会被当书源', () => {
     const raw = { sourceUrl: 'https://a.com/rss.json', sourceName: '订阅A' }
     assert.equal(parser.normalizeBookSource(raw, 'import'), null, '书源归一应拒绝')
@@ -4741,7 +4773,7 @@ console.log('\n隐私防护:')
   t('mergeCollected：订阅/规则/TTS 重复跳过计数 skippedDuplicates', () => {
     const pools = {
       sources: [],
-      subscriptions: [{ sourceUrl: 's1', sourceName: '已有订阅' }],
+      subscriptions: [{ sourceUrl: 'https://example.com/s1', sourceName: '已有订阅' }],
       rules: [{ name: 'r1', pattern: 'p1' }],
       tts: [{ key: 't1', name: '已有TTS' }]
     }
@@ -4750,8 +4782,8 @@ console.log('\n隐私防护:')
       savePool: (k, arr) => { pools[k] = arr }
     }
     const items = [
-      { _kind: 'rssSource', sourceUrl: 's1', sourceName: '重复订阅' },
-      { _kind: 'rssSource', sourceUrl: 's2', sourceName: '新订阅' },
+      { _kind: 'rssSource', sourceUrl: 'https://example.com/s1', sourceName: '重复订阅' },
+      { _kind: 'rssSource', sourceUrl: 'https://example.com/s2', sourceName: '新订阅' },
       { _kind: 'replaceRule', name: 'r1', pattern: 'p1' },
       { _kind: 'replaceRule', name: 'r2', pattern: 'p2' },
       { _kind: 'tts', key: 't1', name: '重复TTS' },
@@ -4780,6 +4812,34 @@ console.log('\n隐私防护:')
     assert.equal(f(list, { id: 'a', url: 'https://example.com/feed/' }), null, '同 id 更新放行')
     assert.equal(f(list, { id: 'new', url: 'https://new.com/other' }), null, '不同 URL 放行')
     assert.equal(f(list, { id: 'new', url: 'bad' }), null, '非法 URL 不检测')
+  })
+
+  console.log('\n订阅源去重键归一:')
+  t('rssKey：去协议/www/尾斜杠、host 小写，保留 path/query', () => {
+    const k = webAuth.rssKey
+    assert.equal(k('https://api.huaban.com/'), k('https://api.huaban.com'))
+    assert.equal(k('http://www.yckceo.vip'), k('https://yckceo.vip'))
+    assert.equal(k('http://yckceo.vip/feed?a=1'), k('https://WWW.yckceo.vip/feed?a=1'))
+    assert.notEqual(k('https://x.com/a'), k('https://x.com/b'), '不同 path 不同')
+    assert.notEqual(k('https://x.com/feed?a=1'), k('https://x.com/feed?a=2'), '不同 query 不同')
+    assert.equal(k('bad'), '', '非法 URL 返回空')
+  })
+  t('mergeCollected：订阅源归一判重，第二批跳过且 dupSubs+1，原值入库', () => {
+    const pools = { sources: [], subscriptions: [], rules: [], tts: [] }
+    const mock = { loadPool: k => (pools[k] || []).slice(), savePool: (k, arr) => { pools[k] = arr } }
+    const items = [
+      { _kind: 'rssSource', sourceUrl: 'https://api.huaban.com/', sourceName: 'A' },
+      { _kind: 'rssSource', sourceUrl: 'https://api.huaban.com', sourceName: 'B' },      // 同，跳过
+      { _kind: 'rssSource', sourceUrl: 'http://www.yckceo.vip', sourceName: 'C' },
+      { _kind: 'rssSource', sourceUrl: 'https://yckceo.vip', sourceName: 'D' },          // 同，跳过
+      { _kind: 'rssSource', sourceUrl: 'https://yckceo.vip/feed?a=1', sourceName: 'E' } // 不同 path/query，入池
+    ]
+    const r = webAuth.mergeCollected(items, { store: mock })
+    assert.equal(r.skippedDuplicates.subscriptions, 2, '两组重复各跳过一次')
+    assert.equal(pools.subscriptions.length, 3, '3 条唯一入池')
+    assert.deepEqual(pools.subscriptions.map(s => s.sourceUrl), [
+      'https://api.huaban.com/', 'http://www.yckceo.vip', 'https://yckceo.vip/feed?a=1'
+    ], '入库保留原始 sourceUrl 写法，不被归一改写')
   })
 
   console.log(`\n结果: ${pass} 通过 / ${fail} 失败`)

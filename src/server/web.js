@@ -1717,6 +1717,20 @@ function loadDefaultUpstreams() {
   try { return JSON.parse(fs.readFileSync(f, 'utf-8')).upstreams || [] }
   catch (e) { return [] }
 }
+/**
+ * 订阅源去重键：去协议头、去开头 www.、去尾部 /、host 小写，保留 path/query（RSS 的 rss 参数不能丢）。
+ * 只用于判重，不改写入库的 sourceUrl（与书源"归一判重、原值入库"一致）。非法/空返回 ''（兜底放行）。
+ */
+function rssKey(url) {
+  try {
+    if (!url || typeof url !== 'string') return ''
+    const x = new URL(url)
+    const host = x.hostname.toLowerCase().replace(/^www\./, '')
+    const path = x.pathname.replace(/\/+$/, '')
+    return host + path + x.search
+  } catch (e) { return '' }
+}
+
 /** 上游 URL 归一（前后端统一口径）：协议小写、host 去 www. 小写、path 去尾斜杠、忽略 query/hash、保留 port。非法/空返回 ''。 */
 function normalizeUpstreamUrl(u) {
   try {
@@ -1925,8 +1939,14 @@ function mergeCollected(items, ctx) {
   let dupSubs = 0, dupRules = 0, dupTts = 0
   if (subItems.length) {
     const cur = S.loadPool('subscriptions')
-    const seen = new Set(cur.map(x => x.sourceUrl))
-    for (const s of subItems) { if (seen.has(s.sourceUrl)) { dupSubs++; continue } cur.push(s); seen.add(s.sourceUrl) }
+    const seen = new Set()
+    for (const x of cur) { const k = rssKey(x.sourceUrl); if (k) seen.add(k) }
+    for (const s of subItems) {
+      const k = rssKey(s.sourceUrl)
+      if (k && seen.has(k)) { dupSubs++; continue }
+      cur.push(s) // 原值入库：归一只用于判重，不改 sourceUrl
+      if (k) seen.add(k)
+    }
     S.savePool('subscriptions', cur)
   }
   if (ruleItems.length) {
@@ -2196,4 +2216,4 @@ if (!process.env.BSH_NO_LISTEN) server.listen(PORT, '0.0.0.0', () => {
 })
 
 // 导出纯函数供离线单测（鉴权分支），不影响生产运行
-module.exports = { safeEqual, checkBasicAuth, isPublicPath, routes, summarizeCollect, computePublishPreview, normalizeUpstreamUrl, findDuplicateUpstream, mergeCollected }
+module.exports = { safeEqual, checkBasicAuth, isPublicPath, routes, summarizeCollect, computePublishPreview, normalizeUpstreamUrl, findDuplicateUpstream, rssKey, mergeCollected }
