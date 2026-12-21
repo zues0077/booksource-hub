@@ -1025,6 +1025,33 @@ t('publisher：待验源进 sources-unverified + 两个子类文件，不进主 
     store.setDataDir(process.env.DATA_DIR || path.join(__dirname, '..', 'data'))
   }
 })
+t('发布 manifest.subscribe：规则/有声/TTS 三项带 section=功能，其它项平铺', () => {
+  const fs = require('node:fs'), p = require('node:path'), os = require('node:os')
+  const td = fs.mkdtempSync(p.join(os.tmpdir(), 'bsh-section-'))
+  const oldDir = process.env.DATA_DIR
+  process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+  try {
+    const mk = (url, status, mediaType) => ({
+      bookSourceUrl: url, bookSourceName: 'x', bookSourceGroup: 'g', bookSourceType: 0, searchUrl: 's',
+      lastUpdateTime: Date.now(),
+      _meta: { health: { status }, mediaType: mediaType || 'text', audience: '', tags: [], facets: {} }
+    })
+    store.savePool('sources', [mk('http://a.example.com', 'ok', 'text'), mk('http://b.example.com', 'ok', 'audio')])
+    store.savePool('subscriptions', [])
+    store.savePool('rules', [{ id: 'r1', rule: 'x' }])
+    store.savePool('tts', [{ id: 't1', url: 'http://tts.example.com' }])
+    const m = publisher.publishAll()
+    assert.equal(m.subscribe['rules.json'].section, '功能', '替换规则应标 section')
+    assert.equal(m.subscribe['tts.json'].section, '功能', '网络TTS应标 section')
+    assert.equal(m.subscribe['sources-audio.json'].section, '功能', '有声书源应标 section')
+    assert.equal(m.subscribe['sources.json'].section, undefined, '全部书源平铺不加 section')
+    assert.equal(m.subscribe['rss.json'].section, undefined, '订阅源平铺不加 section')
+    assert.equal(m.subscribe['sources-text.json'].section, undefined, '文本书源平铺不加 section')
+  } finally {
+    if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+    store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))
+  }
+})
 
 t('发布安全门：入选数骤降(低于上一版比例)→不覆盖、保留上一版，manifest 带 guard 标记', () => {
   const fs = require('node:fs'), path = require('node:path'), os = require('node:os')

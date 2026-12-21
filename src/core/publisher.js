@@ -460,8 +460,8 @@ function publishAll(opts) {
   const subscribe = {
     'sources.json': { label: '全部书源', kind: 'sources', url: 'sources.json' },
     'rss.json': { label: '全部订阅', kind: 'rss', url: 'rss.json' },
-    'rules.json': { label: '替换规则', kind: 'rules', url: 'rules.json' },
-    'tts.json': { label: '网络TTS朗读源', kind: 'tts', url: 'tts.json' }
+    'rules.json': { label: '替换规则', kind: 'rules', url: 'rules.json', section: '功能' },
+    'tts.json': { label: '网络TTS朗读源', kind: 'tts', url: 'tts.json', section: '功能' }
   }
   // 待验订阅：整批 + 两个子类（需交互 / 引擎不支持），手机端可分别订阅自行验证。
   if (files['sources-unverified.json'] && files['sources-unverified.json'].length) {
@@ -482,7 +482,9 @@ function publishAll(opts) {
     subscribe['sources-legado-error.json'] = { label: 'legado报错书源', kind: 'sources', legadoError: true, url: 'sources-legado-error.json' }
   }
   for (const m of MEDIA) if (files[`sources-${m}.json`]) {
-    subscribe[`sources-${m}.json`] = { label: MEDIA_LABEL[m] + '书源', kind: 'sources', mediaType: m, audience: '', url: `sources-${m}.json` }
+    const item = { label: MEDIA_LABEL[m] + '书源', kind: 'sources', mediaType: m, audience: '', url: `sources-${m}.json` }
+    if (m === 'audio') item.section = '功能' // 有声书源归入"功能"分组（主题/字体不做，只标三类）
+    subscribe[`sources-${m}.json`] = item
   }
   for (const a of AUDS) if (files[`sources-${a}.json`]) {
     subscribe[`sources-${a}.json`] = { label: AUD_LABEL[a] + '书源', kind: 'sources', mediaType: '', audience: a, url: `sources-${a}.json` }

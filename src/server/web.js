@@ -128,6 +128,7 @@ function isPublicPath(url, method) {
   if (method === 'OPTIONS') return true
   if (url.pathname.startsWith('/publish/')) return true
   if (url.pathname === '/api/health') return true
+  if (url.pathname === '/import') return true // 免登录订阅导入落地页（只接受合法 http(s) 订阅地址）
   return false
 }
 
@@ -254,6 +255,71 @@ function pullStatusSnapshot() {
   }
 }
 const pullSleep = (ms) => new Promise(r => setTimeout(r, ms))
+
+// ---------- 通用任务进度（采集/测活）：只记状态，不改 withLock 并发逻辑 ----------
+const taskState = { module: '', running: false, startedAt: 0, finishedAt: 0, detail: '', done: false, error: '' }
+let taskCancelRequested = false
+function taskSnapshot() {
+  // 契约固定：{ok, task:{module,running,startedAt,detail}}；空闲 module=null、startedAt=0、detail=''
+  const running = !!taskState.running
+  return {
+    ok: true,
+    task: {
+      module: running ? (taskState.module || null) : null,
+      running,
+      startedAt: running ? (taskState.startedAt || 0) : 0,
+      detail: running ? (taskState.detail || '') : ''
+    }
+  }
+}
+function taskBegin(module, detail) {
+  Object.assign(taskState, { module, running: true, startedAt: Date.now(), finishedAt: 0, detail: detail || '', done: false, error: '' })
+  taskCancelRequested = false
+}
+function taskEnd(detail, err) {
+  taskState.running = false
+  taskState.finishedAt = Date.now()
+  taskState.done = !err
+  taskState.detail = detail || taskState.detail
+  taskState.error = err ? String(err && err.message || err).slice(0, 200) : ''
+}
+
+// ---------- 订阅访问统计：内存累加 + 定时落盘（避免每次订阅请求写盘） ----------
+const publishAccess = new Map()
+const publishAccessFile = store.dataPath('stats', 'publish-access.jsonl')
+let publishAccessDirty = false
+function recordPublishAccess(name) {
+  const k = String(name || 'unknown')
+  publishAccess.set(k, (publishAccess.get(k) || 0) + 1)
+  publishAccessDirty = true
+}
+function publishAccessSnapshot() {
+  // 契约固定：按次数倒序的 { "<url>": count } 对象（字符串键按插入序保序）
+  const out = {}
+  for (const [url, count] of Array.from(publishAccess.entries()).sort((a, b) => b[1] - a[1])) out[url] = count
+  return out
+}
+function flushPublishAccess() {
+  if (!publishAccessDirty) return
+  try {
+    fs.mkdirSync(path.dirname(publishAccessFile), { recursive: true })
+    const snap = publishAccessSnapshot()
+    const lines = Object.keys(snap).map(url => JSON.stringify({ at: Date.now(), url, count: snap[url] }))
+    fs.writeFileSync(publishAccessFile, lines.join('\n') + '\n')
+    publishAccessDirty = false
+  } catch (e) { /* 统计失败不影响订阅服务 */ }
+}
+// 启动时加载历史累计（取每个 url 最后一次记录的 count 作为基线）
+try {
+  if (fs.existsSync(publishAccessFile)) {
+    for (const line of fs.readFileSync(publishAccessFile, 'utf-8').split('\n')) {
+      if (!line.trim()) continue
+      try { const o = JSON.parse(line); if (o && o.url) publishAccess.set(o.url, Number(o.count) || 0) } catch (e) {}
+    }
+  }
+} catch (e) {}
+setInterval(flushPublishAccess, 30000).unref()
+process.on('exit', flushPublishAccess)
 
 async function runLegadoPullTask(opts) {
   const { baseUrl, password, keyword, timeoutMs, batchSize, noRecheck } = opts
@@ -1205,45 +1271,61 @@ const routes = {
 
   'POST /api/collect': async (req) => {
     const body = await readBody(req)
-    return withLock('write:all', async () => {
-      store.backupPool('before-collect', cfg.collect.keepBackups)
-      const ups = loadUpstreams().filter(u => !body.upstreamId || u.id === body.upstreamId)
-      const state = store.loadState()
-      const r = await collector.collectAll(cfg.collect, ups, state, { force: !!body.force })
-      const merged = mergeCollected(r.items)
-      state.lastCollect = Date.now()
-      store.saveState(state)
-      log.pushLog({ module: '采集', level: 'info', msg: `采集完成，新增书源 ${merged.addedSources}，更新 ${merged.updatedSources || 0}，订阅 ${merged.addedSubscriptions}，规则 ${merged.addedRules}` })
-      return { ok: true, results: r.results, ...merged }
-    })
+    taskBegin('collect', body && body.upstreamId ? ('上游 ' + body.upstreamId) : '全部上游')
+    try {
+      return await withLock('write:all', async () => {
+        store.backupPool('before-collect', cfg.collect.keepBackups)
+        const ups = loadUpstreams().filter(u => !body.upstreamId || u.id === body.upstreamId)
+        const state = store.loadState()
+        const r = await collector.collectAll(cfg.collect, ups, state, { force: !!body.force })
+        const merged = mergeCollected(r.items)
+        state.lastCollect = Date.now()
+        store.saveState(state)
+        log.pushLog({ module: '采集', level: 'info', msg: `采集完成，新增书源 ${merged.addedSources}，更新 ${merged.updatedSources || 0}，订阅 ${merged.addedSubscriptions}，规则 ${merged.addedRules}` })
+        taskEnd(`新增 ${merged.addedSources} / 更新 ${merged.updatedSources || 0}`)
+        return { ok: true, results: r.results, ...merged }
+      })
+    } catch (e) {
+      taskEnd('', e)
+      throw e
+    }
   },
 
   'POST /api/check': async (req) => {
     const body = await readBody(req)
-    return withLock('write:all', async () => {
-      const all = store.loadPool('sources')
-      // 只在选中的子集上测活，但回写必须落到完整池子（避免 limit 切片覆盖整池）
-      let targets = all
-      if (body.id) targets = targets.filter(s => s.bookSourceUrl === body.id)
-      if (body.limit) targets = targets.slice(0, Number(body.limit))
-      const kwPath = path.join(CONFIG_DIR, 'keywords.json')
-      const kwConfig = fs.existsSync(kwPath) ? JSON.parse(fs.readFileSync(kwPath, 'utf-8')) : {}
-      let checked = 0
-      const summary = {}
-      // force=强制重测（忽略当日已测与退避）
-      const checkCfg = Object.assign({}, cfg.check, body.force ? { force: true } : {})
-      if (body.ids && Array.isArray(body.ids)) {
-        const idSet = new Set(body.ids)
-        targets = targets.filter(s => idSet.has(s.bookSourceUrl))
-      }
-      await checker.checkAll(targets, checkCfg, kwConfig, (source, result, changed) => {
-        checked++
-        summary[result.status] = (summary[result.status] || 0) + 1
+    taskBegin('check', body.id ? ('单条 ' + body.id) : (body.limit ? ('前 ' + body.limit + ' 条') : '全部书源'))
+    try {
+      return await withLock('write:all', async () => {
+        const all = store.loadPool('sources')
+        // 只在选中的子集上测活，但回写必须落到完整池子（避免 limit 切片覆盖整池）
+        let targets = all
+        if (body.id) targets = targets.filter(s => s.bookSourceUrl === body.id)
+        if (body.limit) targets = targets.slice(0, Number(body.limit))
+        const kwPath = path.join(CONFIG_DIR, 'keywords.json')
+        const kwConfig = fs.existsSync(kwPath) ? JSON.parse(fs.readFileSync(kwPath, 'utf-8')) : {}
+        let checked = 0
+        const summary = {}
+        // force=强制重测（忽略当日已测与退避）
+        const checkCfg = Object.assign({}, cfg.check, body.force ? { force: true } : {})
+        if (body.ids && Array.isArray(body.ids)) {
+          const idSet = new Set(body.ids)
+          targets = targets.filter(s => idSet.has(s.bookSourceUrl))
+        }
+        taskState.detail = `共 ${targets.length} 条，已测 0`
+        await checker.checkAll(targets, checkCfg, kwConfig, (source, result, changed) => {
+          checked++
+          summary[result.status] = (summary[result.status] || 0) + 1
+          if (checked % 20 === 0) taskState.detail = `共 ${targets.length} 条，已测 ${checked}`
+        })
+        // targets 里的对象引用就是 all 里的同一批对象，checkAll 已原地改好，保存完整 all
+        store.savePool('sources', all)
+        taskEnd(`已测 ${checked} 条`)
+        return { ok: true, checked, summary }
       })
-      // targets 里的对象引用就是 all 里的同一批对象，checkAll 已原地改好，保存完整 all
-      store.savePool('sources', all)
-      return { ok: true, checked, summary }
-    })
+    } catch (e) {
+      taskEnd('', e)
+      throw e
+    }
   },
 
   'POST /api/check/rss': async (req) => {
@@ -1580,7 +1662,20 @@ const routes = {
       'Access-Control-Allow-Origin': '*'
     })
     res.end(payload)
-  }
+  },
+
+  // 通用任务进度（只读）：采集/测活当前状态
+  'GET /api/task/status': async () => taskSnapshot(),
+
+  // 协作式取消：collectAll/checkAll 无中断钩子，当前只记录请求，不硬杀任务
+  'POST /api/task/cancel': async () => {
+    if (!taskState.running) return { ok: false, msg: '当前没有运行中的任务' }
+    taskCancelRequested = true
+    return { ok: false, msg: '当前任务不支持中断' }
+  },
+
+  // 订阅访问统计（只读）：契约 {ok:true, stats:{url:count}}，按次数倒序
+  'GET /api/stats/publish-access': async () => ({ ok: true, stats: publishAccessSnapshot() })
 }
 
 /** 读取上游：config 默认（只读基线） + data/upstreams.json 覆盖层（按 id 合并，data 优先） */
@@ -1855,6 +1950,7 @@ const server = http.createServer(async (req, res) => {
       data = publisher.exportByTag(tag)
       tagSubCache.set(tag, { at: now, data })
     }
+    recordPublishAccess('tag/' + tag + '.json')
     return send(res, 200, JSON.stringify(data), 'application/json; charset=utf-8')
   }
   // 自定义筛选订阅 /publish/filter.json?<参数>（公开，手机 Legado 按条件订阅）
@@ -1876,6 +1972,7 @@ const server = http.createServer(async (req, res) => {
     } catch (e) {
       return send(res, 200, '[]', 'application/json; charset=utf-8') // 参数异常不影响订阅：返回空数组
     }
+    recordPublishAccess('filter.json' + (key ? '?' + key : ''))
     return send(res, 200, JSON.stringify(data), 'application/json; charset=utf-8')
   }
   // 标签订阅列表（供前端订阅入口展示可订阅标签）
@@ -1883,15 +1980,44 @@ const server = http.createServer(async (req, res) => {
     return send(res, 200, { ok: true, tags: publisher.listPublishedTags() })
   }
 
-  // 静态发布产物 /publish/*
+  // 静态发布产物 /publish/*（公开）：记录访问 + ETag/304（用 size+mtime 做弱校验，避免每次算全文 md5）
   if (req.method === 'GET' && url.pathname.startsWith('/publish/')) {
     const rel = url.pathname.slice('/publish/'.length)
     const file = path.join(store.dataPath('publish'), rel)
     if (!file.startsWith(store.dataPath('publish'))) return send(res, 403, { ok: false })
     if (fs.existsSync(file) && fs.statSync(file).isFile()) {
-      return send(res, 200, fs.readFileSync(file), 'application/json; charset=utf-8')
+      recordPublishAccess(rel)
+      const st = fs.statSync(file)
+      const etag = `"${st.size}-${st.mtimeMs}"`
+      if (req.headers['if-none-match'] === etag) {
+        res.writeHead(304, { 'ETag': etag, 'Cache-Control': 'no-cache', 'Access-Control-Allow-Origin': '*' })
+        return res.end()
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'ETag': etag, 'Cache-Control': 'no-cache', 'Access-Control-Allow-Origin': '*' })
+      return res.end(fs.readFileSync(file))
     }
     return send(res, 404, { ok: false, error: 'not found' })
+  }
+
+  // 免登录导入落地页：GET /import?url=<encodeURIComponent(订阅URL)>。只接受 http(s)，HTML 转义防 XSS。
+  if (req.method === 'GET' && url.pathname === '/import') {
+    const raw = url.searchParams.get('url') || ''
+    let valid = ''
+    try {
+      const u = new URL(raw)
+      if ((u.protocol === 'http:' || u.protocol === 'https:') && u.hostname) valid = u.toString()
+    } catch (e) { valid = '' }
+    const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
+    const safe = esc(valid)
+    const scheme = valid ? 'yuedu://import?url=' + encodeURIComponent(valid) : ''
+    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>导入书源订阅</title>
+<style>body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;max-width:560px;margin:8vh auto;padding:0 20px;color:#222;line-height:1.6}a.btn{display:inline-block;margin-top:18px;padding:12px 22px;background:#3b7;font-size:16px;color:#fff;text-decoration:none;border-radius:8px}.url{word-break:break-all;background:#f5f5f5;padding:8px 10px;border-radius:6px;font-size:13px;color:#555}</style></head><body>
+<h2>扫码成功</h2>${valid
+  ? `<p>请在手机上点击下方按钮，用 <b>阅读（Legado）</b> 打开并导入本订阅。</p><div class="url">${safe}</div><a class="btn" href="${esc(scheme)}">用阅读导入</a><p style="color:#888;font-size:13px;margin-top:16px">若点击无反应：请先安装阅读 App，然后复制上方地址，在「阅读 → 我的 → 导入书源 → 网络导入」中粘贴。</p>`
+  : `<p style="color:#c33">订阅地址无效或缺失。请从管理台重新生成导入链接。</p>`}
+</body></html>`
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' })
+    return res.end(html)
   }
 
   send(res, 404, { ok: false, error: 'no route: ' + key })

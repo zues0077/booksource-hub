@@ -124,12 +124,54 @@
   async function runAction(btn, fn, label) {
     btn.disabled = true; const old = btn.textContent; btn.textContent = '处理中…'
     $('actionResult').textContent = label + ' 进行中…'
+    startTaskProgress(label === '采集' ? 'collect' : 'check', () => { loadOverview() })
     try {
       const r = await fn()
       $('actionResult').textContent = r.ok ? JSON.stringify(r, null, 2).slice(0, 400) : ('失败：' + r.error)
       toast(r.ok ? label + '完成' : label + '失败')
     } catch (e) { $('actionResult').textContent = '异常：' + e.message }
     btn.disabled = false; btn.textContent = old
+  }
+  // 轻量任务进度：点采集/测活后轮询 /api/task/status，running 时显示已用秒数与 detail，空闲停止并刷新数据
+  let taskTimer = null
+  function startTaskProgress(kind, onDone) {
+    let bar = $('taskProgress')
+    if (!bar) {
+      bar = document.createElement('div')
+      bar.id = 'taskProgress'
+      bar.style.cssText = 'position:fixed;right:18px;bottom:18px;z-index:300;max-width:360px;background:var(--panel);border:1px solid var(--brand);border-radius:9px;padding:10px 12px;box-shadow:0 6px 24px rgba(0,0,0,.25);font-size:13px;display:none'
+      document.body.appendChild(bar)
+    }
+    const started = Date.now()
+    let grace = 3 // 任务可能延迟启动：前几次看到 running=false 不急着停
+    let seenRunning = false
+    const tick = async () => {
+      const r = await api.taskStatus()
+      const t = r && r.task
+      if (!t || !t.running) {
+        if (seenRunning || grace-- <= 0) {
+          clearInterval(taskTimer); taskTimer = null
+          bar.style.display = 'none'
+          if (onDone) onDone()
+        }
+        return
+      }
+      seenRunning = true
+      const sec = Math.max(0, Math.floor((Date.now() - (t.startedAt || started)) / 1000))
+      bar.innerHTML = `<b>${kind === 'collect' ? '正在采集' : '正在测活'}</b> · 已用 ${sec} 秒` +
+        (t.detail ? `<div class="sub" style="margin-top:4px">${esc(t.detail)}</div>` : '') +
+        `<button class="ghost" id="taskCancelBtn" style="margin-top:6px">取消</button>`
+      bar.style.display = 'block'
+      const cb = $('taskCancelBtn')
+      if (cb) cb.onclick = async () => {
+        const c = await api.taskCancel()
+        if (c && c.ok === false) toast(c.msg || '当前任务不支持中断')
+        else toast('已请求取消')
+      }
+    }
+    clearInterval(taskTimer)
+    taskTimer = setInterval(tick, 2500)
+    tick() // 立即显示一次，不必等第一个 2.5s
   }
   $('btnCollect').onclick = e => runAction(e.target, () => api.collect({}), '采集')
   // 总览不再重复做测活/发布：改成跳转到对应主页，功能在书源页/发布页完整保留
@@ -514,9 +556,10 @@
   $('srcCheck').onclick = async e => {
     const n = getCheckLimit()
     e.target.disabled = true; toast(`开始测活 ${n} 条书源…`)
+    startTaskProgress('check', () => { loadSources(); loadOverview() })
     const r = await api.check({ limit: n })
     toast(r.ok ? `测活完成：${JSON.stringify(r.summary || {})}` : ('失败：' + r.error))
-    e.target.disabled = false; loadSources(); loadOverview()
+    e.target.disabled = false
   }
 
   // ===== 订阅源 =====
@@ -1025,16 +1068,30 @@
     'sources-unverified.json': '待测书源全批', 'sources-needs-login.json': '需登录书源', 'sources-unsupported.json': '引擎未支持书源',
     'sources-discovery.json': '仅发现书源'
   }
-  function subEntry(label, url) {
-    return `<div class="sub-entry"><div class="sub-entry-main"><b>${esc(label)}</b><code>${esc(url)}</code></div>
+  let publishAccessStats = null // GET /api/stats/publish-access 结果（URL/文件名 → 次数），取不到则静默不显示
+  let publishSubscribe = null // 当前 manifest.subscribe（用于「功能」角标判定）
+  let lastPublishUrls = {} // 最近一次渲染用的 urls，供访问次数异步回填重渲染
+  function subEntry(label, url, key) {
+    const sec = (publishSubscribe && publishSubscribe[key] && publishSubscribe[key].section) || ''
+    const badge = sec === '功能' ? ' <span class="badge brand" style="font-size:11px">功能</span>' : ''
+    let hits = ''
+    if (publishAccessStats) {
+      const fname = (url || '').split('/').pop().split('?')[0]
+      const n = publishAccessStats[url] != null ? publishAccessStats[url] : publishAccessStats[fname]
+      if (n != null) hits = ` <span class="sub" style="font-size:11px">访问 ${n} 次</span>`
+    }
+    return `<div class="sub-entry"><div class="sub-entry-main"><b>${esc(label)}</b>${badge}${hits}<code>${esc(url)}</code></div>
       <div class="sub-entry-actions">
         <button class="ghost" data-copyurl="${esc(url)}" title="复制订阅链接">复制</button>
         <button class="ghost qr-btn" data-qrurl="${esc(url)}" data-qrlabel="${esc(label)}" title="显示二维码">二维码</button>
         <a class="ghost sub-scheme" href="yuedu://booksource/importonline?src=${encodeURIComponent(url)}" title="Legado 一键导入">一键导入</a>
       </div></div>`
   }
-  function renderPublishGroups(urls) {
+  function renderPublishGroups(urls, subscribe) {
+    if (subscribe !== undefined) publishSubscribe = subscribe
+    lastPublishUrls = urls || {}
     const box = $('subGroups'); if (!box) return
+    const wasMoreOpen = $('subMoreBody') && $('subMoreBody').style.display !== 'none'
     const host = location.origin
     const resolve = k => {
       if (k === '__normal__') return host + '/publish/filter.json?category=normal'
@@ -1043,7 +1100,7 @@
     }
     const groupHtml = (g, gi) => {
       // 次级区条目可能尚未生成（如某子类 0 条），此时 urls 为空仍给固定路径，点了会由后端路由决定；保持二维码 URL 稳定
-      const entries = g.keys.map(k => subEntry(SUB_LABEL[k] || k, resolve(k))).join('')
+      const entries = g.keys.map(k => subEntry(SUB_LABEL[k] || k, resolve(k), k)).join('')
       return `<div class="card sub-group${gi === 0 ? ' sub-group-primary' : ''}">
         <div class="page-head" style="margin-bottom:8px"><div><h3 style="font-size:15px;margin:0">${esc(g.title)}</h3><div class="sub">${esc(g.hint)}</div></div></div>
         ${entries}</div>`
@@ -1057,12 +1114,24 @@
     </div>`
     box.innerHTML = html
     const moreBtn = $('subMoreToggle'), moreBody = $('subMoreBody')
-    if (moreBtn && moreBody) moreBtn.onclick = () => {
-      const open = moreBody.style.display !== 'none'
-      moreBody.style.display = open ? 'none' : 'block'
-      moreBtn.setAttribute('aria-expanded', open ? 'false' : 'true')
-      moreBtn.textContent = open ? '更多订阅（女频 / 待测 / 仅发现） ▾' : '更多订阅（女频 / 待测 / 仅发现） ▴'
+    if (moreBtn && moreBody) {
+      if (wasMoreOpen) { moreBody.style.display = 'block'; moreBtn.setAttribute('aria-expanded', 'true'); moreBtn.textContent = '更多订阅（女频 / 待测 / 仅发现） ▴' }
+      moreBtn.onclick = () => {
+        const open = moreBody.style.display !== 'none'
+        moreBody.style.display = open ? 'none' : 'block'
+        moreBtn.setAttribute('aria-expanded', open ? 'false' : 'true')
+        moreBtn.textContent = open ? '更多订阅（女频 / 待测 / 仅发现） ▾' : '更多订阅（女频 / 待测 / 仅发现） ▴'
+      }
     }
+  }
+  // 访问次数：并行取一次，取到后重渲染（保留展开状态）；取不到静默不显示，不影响二维码/复制/导入
+  async function loadPublishAccess() {
+    try {
+      const r = await api.statsPublishAccess()
+      if (!r || r.ok === false || !r.stats) return
+      publishAccessStats = r.stats
+      renderPublishGroups(lastPublishUrls, publishSubscribe)
+    } catch (_) { /* 静默 */ }
   }
   $('pubBtn').onclick = async e => {
     e.target.disabled = true
@@ -1083,12 +1152,14 @@
         $('pubResult').innerHTML = `发布成功：${esc((mf.release_id) || '')}　书源 ${cnt} 条。下方订阅链接已刷新。`
         toast('发布完成')
       }
-      renderPublishGroups(r.urls || {})
+      renderPublishGroups(r.urls || {}, r.manifest && r.manifest.subscribe)
+      loadPublishAccess()
     }
     e.target.disabled = false
   }
   // 一进页面就用固定路径渲染（未发布时也能复制链接；发布后 urls 刷新）
   renderPublishGroups({})
+  loadPublishAccess()
 
   // ===== legado 报错回传：贴清单 → 标注+重测 → 待删清单 =====
   async function loadLegadoErrors() {
