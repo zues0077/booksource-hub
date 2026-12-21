@@ -4737,6 +4737,51 @@ console.log('\n隐私防护:')
     assert.ok(/exportSources/.test(r.error), '错误点名缺失函数')
   })
 
+  console.log('\n导入去重跳过数 + 上游URL去重:')
+  t('mergeCollected：订阅/规则/TTS 重复跳过计数 skippedDuplicates', () => {
+    const pools = {
+      sources: [],
+      subscriptions: [{ sourceUrl: 's1', sourceName: '已有订阅' }],
+      rules: [{ name: 'r1', pattern: 'p1' }],
+      tts: [{ key: 't1', name: '已有TTS' }]
+    }
+    const mock = {
+      loadPool: k => (pools[k] || []).slice(),
+      savePool: (k, arr) => { pools[k] = arr }
+    }
+    const items = [
+      { _kind: 'rssSource', sourceUrl: 's1', sourceName: '重复订阅' },
+      { _kind: 'rssSource', sourceUrl: 's2', sourceName: '新订阅' },
+      { _kind: 'replaceRule', name: 'r1', pattern: 'p1' },
+      { _kind: 'replaceRule', name: 'r2', pattern: 'p2' },
+      { _kind: 'tts', key: 't1', name: '重复TTS' },
+      { _kind: 'tts', key: 't2', name: '新TTS' }
+    ]
+    const r = webAuth.mergeCollected(items, { store: mock })
+    assert.deepEqual(r.skippedDuplicates, { sources: 0, subscriptions: 1, rules: 1, tts: 1 })
+    assert.equal(pools.subscriptions.length, 2, '新订阅入池')
+    assert.equal(pools.rules.length, 2, '新规则入池')
+    assert.equal(pools.tts.length, 2, '新TTS入池')
+  })
+  t('normalizeUpstreamUrl：协议小写/www/尾斜杠/query/hash 归一，port 保留', () => {
+    const n = webAuth.normalizeUpstreamUrl
+    assert.equal(n('https://WWW.Example.COM/a/b/?x=1#f'), 'https://example.com/a/b')
+    assert.equal(n('HTTPS://example.com/a/b'), 'https://example.com/a/b')
+    assert.equal(n('https://example.com:8443/a/'), 'https://example.com:8443/a')
+    assert.equal(n(''), ''); assert.equal(n('not a url'), '')
+  })
+  t('findDuplicateUpstream：同归一 URL 不同 id 被识别；同 id 放行；非法 URL 不检测', () => {
+    const f = webAuth.findDuplicateUpstream
+    const list = [
+      { id: 'a', url: 'https://www.example.com/feed/?x=1' },
+      { id: 'b', url: 'https://other.com/feed' }
+    ]
+    assert.equal(f(list, { id: 'new', url: 'https://example.com/feed/#top' }).id, 'a', '归一后同 URL 识别为 a')
+    assert.equal(f(list, { id: 'a', url: 'https://example.com/feed/' }), null, '同 id 更新放行')
+    assert.equal(f(list, { id: 'new', url: 'https://new.com/other' }), null, '不同 URL 放行')
+    assert.equal(f(list, { id: 'new', url: 'bad' }), null, '非法 URL 不检测')
+  })
+
   console.log(`\n结果: ${pass} 通过 / ${fail} 失败`)
   process.exit(fail ? 1 : 0)
 })()

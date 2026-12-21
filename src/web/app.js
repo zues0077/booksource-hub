@@ -1485,8 +1485,19 @@
       if (r.added || r.updated) seg.push(`书源 新增${r.added || 0}/更新${r.updated || 0}`)
       if (r.addedSubscriptions) seg.push(`订阅 新增${r.addedSubscriptions}`)
       if (r.addedRules) seg.push(`规则 新增${r.addedRules}`)
-      seg.push(`跳过重复 ${r.skipped || 0}`)
+      if (r.addedTts) seg.push(`TTS 新增${r.addedTts}`)
+      if (r.skipped) seg.push(`过滤无效 ${r.skipped}`)
       if (r.blocked) seg.push(`黑名单拦截 ${r.blocked}`)
+      // 各类型去重跳过数（后端新字段）：只显示有值的，取不到则静默不显示
+      const sd = r.skippedDuplicates
+      if (sd && typeof sd === 'object') {
+        const dparts = []
+        if (sd.sources) dparts.push(`书源 ${sd.sources}`)
+        if (sd.subscriptions) dparts.push(`订阅 ${sd.subscriptions}`)
+        if (sd.rules) dparts.push(`规则 ${sd.rules}`)
+        if (sd.tts) dparts.push(`TTS ${sd.tts}`)
+        if (dparts.length) seg.push(`跳过重复：${dparts.join(' / ')}`)
+      }
       importResult('导入完成：' + seg.join('；') + `。当前池共 ${r.total} 条。`)
       toast('导入完成')
       if (importReload) importReload()
@@ -1521,6 +1532,15 @@
   }
 
   // 上游：贴一个书源 JSON 地址 → 包装成通用 JSON 上游保存（type=json 走后端通用抓取分支，无需探测类型）
+  // 归一 URL（与后端口径一致）：protocol 小写、hostname 去 www.小写、pathname 去尾部 /、忽略 hash/search、port 保留
+  function normalizeUpstreamUrl(u) {
+    try {
+      const x = new URL(u)
+      const host = x.hostname.replace(/^www\./i, '').toLowerCase()
+      const path = x.pathname.replace(/\/+$/, '')
+      return `${x.protocol.toLowerCase()}//${host}${x.port ? ':' + x.port : ''}${path}`
+    } catch (_) { return String(u || '').trim().toLowerCase() }
+  }
   function upstreamIdFromUrl(url) {
     let host = ''
     try { host = new URL(url).hostname || '' } catch (_) { host = '' }
@@ -1535,6 +1555,14 @@
   async function submitUpstreamUrl(url) {
     let host = ''
     try { host = new URL(url).hostname || '' } catch (_) { importResult('失败：地址格式不对，请填完整 URL（含 http:// 或 https://）'); return }
+    // 同地址检测：归一后相等即视为已存在，不重复添加（检查放在生成 id 之前）
+    const want = normalizeUpstreamUrl(url)
+    const dup = (upstreamCache || []).find(u => normalizeUpstreamUrl(u.url || '') === want)
+    if (dup) {
+      importResult(`该地址已存在上游「${dup.id}」，未重复添加。如需修改请到列表编辑。`)
+      toast('该地址已存在上游，未重复添加')
+      return
+    }
     const u = {
       id: upstreamIdFromUrl(url), name: host.replace(/^www\./, '') || url.slice(0, 40),
       type: 'json', url, kind: 'bookSource', enabled: true, intervalHours: 24,

@@ -683,6 +683,9 @@ const routes = {
     if (!u || typeof u !== 'object' || !u.id || !String(u.id).trim()) return { ok: false, error: '缺少 id' }
     u.id = String(u.id).trim()
     return withLock('write:all', async () => {
+      // 后端兜底：同归一 URL 不同 id 视为重复，拒绝新增；同 id 更新放行。
+      const dup = findDuplicateUpstream(loadUpstreams(), u)
+      if (dup) return { ok: false, error: '已存在相同地址的上游「' + dup.id + '」，未重复添加' }
       const ovFile = store.dataPath('upstreams.json')
       const ov = fs.existsSync(ovFile) ? (store.readJson(ovFile, { upstreams: [] }).upstreams || []) : []
       const idx = ov.findIndex(x => x.id === u.id)
@@ -954,6 +957,7 @@ const routes = {
         addedRules: Math.max(0, store.loadPool('rules').length - before.rules),
         addedSources: Math.max(0, store.loadPool('sources').length - before.sources),
         skipped: Math.max(0, items.length - tagged.length),
+        skippedDuplicates: r.skippedDuplicates || { sources: 0, subscriptions: 0, rules: 0, tts: 0 },
         blocked: r.blockedByBlacklist, errors: parsed.errors || [],
         total: store.loadPool(poolKind).length
       }
@@ -1713,6 +1717,27 @@ function loadDefaultUpstreams() {
   try { return JSON.parse(fs.readFileSync(f, 'utf-8')).upstreams || [] }
   catch (e) { return [] }
 }
+/** 上游 URL 归一（前后端统一口径）：协议小写、host 去 www. 小写、path 去尾斜杠、忽略 query/hash、保留 port。非法/空返回 ''。 */
+function normalizeUpstreamUrl(u) {
+  try {
+    if (!u || typeof u !== 'string') return ''
+    const x = new URL(u)
+    const proto = x.protocol.toLowerCase()
+    const host = x.hostname.toLowerCase().replace(/^www\./, '')
+    const port = x.port ? ':' + x.port : ''
+    let path = x.pathname.replace(/\/+$/, '')
+    if (!path) path = ''
+    return proto + '//' + host + port + path
+  } catch (e) { return '' }
+}
+
+/** 上游重复检测（纯函数）：全集里找与 u 同归一 URL 且 id 不同的上游；归一后为空或非法 URL 返回 null。 */
+function findDuplicateUpstream(list, u) {
+  const norm = normalizeUpstreamUrl(u && u.url)
+  if (!norm) return null
+  return (list || []).find(x => x.id !== u.id && normalizeUpstreamUrl(x.url) === norm) || null
+}
+
 function loadUpstreams() {
   const base = loadDefaultUpstreams()
   const ovFile = store.dataPath('upstreams.json')
@@ -1849,8 +1874,9 @@ function applyScheduler() {
 }
 
 /** 把采集结果按类型去重合并入三个池子（/api/collect 与定时采集共用） */
-function mergeCollected(items) {
-  const pool = store.loadPool('sources')
+function mergeCollected(items, ctx) {
+  const S = (ctx && ctx.store) || store
+  const pool = S.loadPool('sources')
   let addedSources = 0, updatedSources = 0, skippedSource = 0
   const subItems = [], ruleItems = [], ttsItems = [], sourceItems = []
   let blockedByBlacklist = 0
@@ -1895,26 +1921,28 @@ function mergeCollected(items) {
       } else skippedSource++ // 池里的更好 → 保留原样（契约 skipped.duplicate）
     }
   }
-  store.savePool('sources', pool)
+  S.savePool('sources', pool)
+  let dupSubs = 0, dupRules = 0, dupTts = 0
   if (subItems.length) {
-    const cur = store.loadPool('subscriptions')
+    const cur = S.loadPool('subscriptions')
     const seen = new Set(cur.map(x => x.sourceUrl))
-    for (const s of subItems) if (!seen.has(s.sourceUrl)) { cur.push(s); seen.add(s.sourceUrl) }
-    store.savePool('subscriptions', cur)
+    for (const s of subItems) { if (seen.has(s.sourceUrl)) { dupSubs++; continue } cur.push(s); seen.add(s.sourceUrl) }
+    S.savePool('subscriptions', cur)
   }
   if (ruleItems.length) {
-    const cur = store.loadPool('rules')
+    const cur = S.loadPool('rules')
     const seen = new Set(cur.map(x => x.name + '|' + x.pattern))
-    for (const r of ruleItems) { const k = r.name + '|' + r.pattern; if (!seen.has(k)) { cur.push(r); seen.add(k) } }
-    store.savePool('rules', cur)
+    for (const r of ruleItems) { const k = r.name + '|' + r.pattern; if (seen.has(k)) { dupRules++; continue } cur.push(r); seen.add(k) }
+    S.savePool('rules', cur)
   }
   if (ttsItems.length) {
-    const cur = store.loadPool('tts')
+    const cur = S.loadPool('tts')
     const seen = new Set(cur.map(x => x.key))
-    for (const t of ttsItems) { if (!seen.has(t.key)) { cur.push(t); seen.add(t.key) } }
-    store.savePool('tts', cur)
+    for (const t of ttsItems) { if (seen.has(t.key)) { dupTts++; continue } cur.push(t); seen.add(t.key) }
+    S.savePool('tts', cur)
   }
-  return { fetched: sourceItems.length + subItems.length + ruleItems.length + ttsItems.length, added: addedSources, updated: updatedSources, skipped: { duplicate: skippedSource, filtered: blockedByBlacklist }, failed: 0,
+  const skippedDuplicates = { sources: skippedSource, subscriptions: dupSubs, rules: dupRules, tts: dupTts }
+  return { fetched: sourceItems.length + subItems.length + ruleItems.length + ttsItems.length, added: addedSources, updated: updatedSources, skipped: { duplicate: skippedSource, filtered: blockedByBlacklist }, failed: 0, skippedDuplicates,
     // 兼容别名：前端/旧调用方仍在读这些字段，平滑过渡
     addedSources, updatedSources, addedSubscriptions: subItems.length, addedRules: ruleItems.length, addedTts: ttsItems.length, blockedByBlacklist }
 }
@@ -2168,4 +2196,4 @@ if (!process.env.BSH_NO_LISTEN) server.listen(PORT, '0.0.0.0', () => {
 })
 
 // 导出纯函数供离线单测（鉴权分支），不影响生产运行
-module.exports = { safeEqual, checkBasicAuth, isPublicPath, routes, summarizeCollect, computePublishPreview }
+module.exports = { safeEqual, checkBasicAuth, isPublicPath, routes, summarizeCollect, computePublishPreview, normalizeUpstreamUrl, findDuplicateUpstream, mergeCollected }
