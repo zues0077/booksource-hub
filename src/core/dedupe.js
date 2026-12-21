@@ -128,11 +128,21 @@ function better(a, b) {
  * @returns {{kept:Array, duplicates:Array}}
  */
 /**
+ * 判重层 URL 归一：先走 parser.normalizeSourceUrl（去 #注释+尾斜杠，保留 #漫画版/#听书版 特例），
+ * 再去主机头的 www.（大小写不敏感，只去 ^(https?://)www. 不动路径里的 www）。
+ * 注意：仅用于判重/合并 key，绝不写回 bookSourceUrl——parser.normalizeSourceUrl 保持原样。
+ */
+function dedupeKey(url) {
+  const s = parser.normalizeSourceUrl(url)
+  return String(s || '').replace(/^(https?:\/\/)www\./i, '$1')
+}
+
+/**
  * 去重/合并归一键：归一化 URL + 内容类型。同 URL 但文本/漫画/听书是不同源，不能互相吞掉。
  * 导出供 web.js mergeCollected 复用，避免两处口径漂移。
  */
 function sourceKey(s) {
-  return parser.normalizeSourceUrl((s && s.bookSourceUrl) || '') + '\u0000' + facets.inferFacets(s).contentKind
+  return dedupeKey((s && s.bookSourceUrl) || '') + '\u0000' + facets.inferFacets(s).contentKind
 }
 
 function dedupeSources(list, existing = []) {
@@ -196,7 +206,7 @@ function autoDedupe(sources) {
   // 轮 1：URL 精确（去尾注释后比较）—— 但内容类型不同的不算重复
   const byUrl = new Map()
   list.forEach((s, i) => {
-    const k = parser.normalizeSourceUrl(s.bookSourceUrl || '')
+    const k = dedupeKey(s.bookSourceUrl || '')
     if (!k) return
     if (!byUrl.has(k)) byUrl.set(k, [])
     byUrl.get(k).push(i)

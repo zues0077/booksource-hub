@@ -1927,6 +1927,31 @@ t('dedupe.sourceKey：同 URL 不同 contentKind 得不同 key；#注释/尾斜�
   assert.equal(r.kept.length, 1, 'dedupeSources 复用 sourceKey，归一后视为同 URL')
 })
 
+t('判重层去www：入库归一不变，判重 key 去 www，#漫画版 特例保留', () => {
+  // 1) parser 入库归一行为不变：normalizeSourceUrl 仍保留 www
+  assert.equal(parser.normalizeSourceUrl('https://www.a.com'), 'https://www.a.com', '入库归一不动，www 保留')
+  // 2) 判重 key 去 www：同 contentKind 下 www/非 www 同 key
+  const withWww = { bookSourceUrl: 'https://www.a.com/s', bookSourceType: 0, searchUrl: 'x' }
+  const noWww = { bookSourceUrl: 'https://a.com/s', bookSourceType: 0, searchUrl: 'x' }
+  assert.equal(dedupe.sourceKey(withWww), dedupe.sourceKey(noWww), '仅 www 差异判重 key 相同')
+  // 大写 WWW 也去
+  const upper = { bookSourceUrl: 'https://WWW.a.com/s', bookSourceType: 0, searchUrl: 'x' }
+  assert.equal(dedupe.sourceKey(upper), dedupe.sourceKey(noWww), '大小写不敏感')
+  // 路径里的 www 不动
+  const pathWww = { bookSourceUrl: 'https://a.com/www/index', bookSourceType: 0, searchUrl: 'x' }
+  assert.notEqual(dedupe.sourceKey(pathWww), dedupe.sourceKey(noWww), '路径里的 www 不去')
+  // 3) 跨 contentKind 仍不同 key（回归上轮）
+  const comic = { bookSourceUrl: 'https://www.a.com/s', bookSourceType: 2, searchUrl: 'x' }
+  assert.notEqual(dedupe.sourceKey(withWww), dedupe.sourceKey(comic), '去 www 后仍按 contentKind 区分')
+  // 4) #漫画版 特例：normalizeSourceUrl 保留注释，dedupeKey 只去 www 不去注释
+  const cm = { bookSourceUrl: 'https://www.a.com/s#漫画版', searchUrl: 'x' }
+  const cmKey = dedupe.sourceKey(cm)
+  assert.ok(cmKey.includes('#漫画版'), '#漫画版 注释应保留在 key 中')
+  assert.ok(!cmKey.includes('https://www.'), '#漫画版 场景 www 仍被去掉')
+  const cmNoWww = { bookSourceUrl: 'https://a.com/s#漫画版', searchUrl: 'x' }
+  assert.equal(cmKey, dedupe.sourceKey(cmNoWww), '#漫画版 同源去 www 后同 key')
+})
+
 t('autoDedupe：灰区仅标记不删（header 差异/空规则写法）', () => {
   const base = (url, extra) => Object.assign({
     bookSourceUrl: url, bookSourceName: url, bookSourceGroup: '漫画', bookSourceType: 2,
