@@ -4206,6 +4206,34 @@ console.log('\n隐私防护:')
   })
 
   console.log('网络TTS朗读引擎(kind=tts):')
+  t('normalizeReplaceRule：写 _meta.source（上游质量列归因），不传参为空，不影响 pattern 主键', () => {
+    const raw = { name: '去广告', pattern: '广告正则', replacement: '', isRegex: false }
+    const a = parser.normalizeReplaceRule(raw, 'tickmao-purify')
+    assert.ok(a)
+    assert.equal(a._meta.source, 'tickmao-purify', '带上游 id 应写 _meta.source')
+    assert.ok(a._meta.sha256 && a._meta.fetchedAt)
+    const b = parser.normalizeReplaceRule(raw)
+    assert.equal(b._meta.source, '', '不传参 _meta.source 为空（手工/导入无上游）')
+    // 去重主键仍是 pattern：两条同 pattern 不同来源，pattern 相同，_meta 不参与主键
+    const c = parser.normalizeReplaceRule(Object.assign({}, raw, { name: '另一名' }), 'wuyun-purify')
+    assert.equal(a.pattern, c.pattern, 'pattern 主键不随 _meta 变化')
+    assert.notEqual(a._meta.source, c._meta.source)
+    // web.js 质量聚合归因逻辑（按 _meta.source 分组，无 source 跳过）
+    const agg = new Map()
+    for (const r of [a, b, c]) {
+      const src = r._meta && r._meta.source
+      if (!src) continue
+      agg.set(src, (agg.get(src) || 0) + 1)
+    }
+    assert.equal(agg.get('tickmao-purify'), 1)
+    assert.equal(agg.get('wuyun-purify'), 1)
+    assert.equal(agg.has(''), false, '空 source 不归因')
+    // 发布产物：exportRules 剔 _meta，不泄漏 source/sha256 到 rules.json
+    const exported = publisher.exportRules([a])
+    assert.equal(exported.length, 1)
+    assert.equal(exported[0]._meta, undefined, '发布 JSON 不含 _meta')
+    assert.equal(exported[0].pattern, '广告正则')
+  })
   t('normalizeTts：合法HttpTTS归一+key字段(name|url)', () => {
     const item = parser.normalizeTts({ name: '百度-女声', url: 'https://tts.baidu.com/text2audio?text={{speakText}}', contentType: 'audio/mpeg' }, 'co1dn1ght-tts')
     assert.ok(item)

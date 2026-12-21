@@ -492,7 +492,7 @@ async function collectOne(upstream, cfg, state, opts) {
   if (upstream.kind === 'rssSource') {
     items = parsed.items.map(x => parser.normalizeRssSource(x, upstream.id)).filter(Boolean)
   } else if (upstream.kind === 'replaceRule') {
-    items = parsed.items.map(x => parser.normalizeReplaceRule(x)).filter(Boolean)
+    items = parsed.items.map(x => parser.normalizeReplaceRule(x, upstream.id)).filter(Boolean)
   } else if (upstream.kind === 'tts') {
     items = parsed.items.map(x => parser.normalizeTts(x, upstream.id)).filter(Boolean)
   } else {

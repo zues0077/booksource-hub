@@ -113,8 +113,8 @@
           if (q.tested >= 50 && bad / q.tested > 0.5) advice = '<span class="badge warn">建议停用观察</span>'
           else if (q.tested === 0) advice = '<span class="badge gray">未测活</span>'
           return `<div class="facet-row" style="align-items:center">
-            <div class="facet-row-name"><b>${esc(u.id)}</b> · 贡献 ${q.contrib} · 已测 ${q.tested}/${q.contrib}</div>
-            <div class="facet-row-badges"><span class="badge ok">✅${q.ok || 0}</span> <span class="badge warn">⚠️${q.weak || 0}</span> <span class="badge fail">❌${bad}</span> <span class="badge gray">⏳${q.other || 0}</span> ${advice}</div>
+            <div class="facet-row-name"><b>${esc(u.id)}</b> · 入池 ${q.contrib} 条 · 已测活 ${q.tested || 0} 条</div>
+            <div class="facet-row-badges"><span class="badge ok" title="正常：测活通过、可直接使用">✅${q.ok || 0}</span> <span class="badge warn" title="迟缓：能访问但偏慢">⚠️${q.weak || 0}</span> <span class="badge fail" title="失效：测活未通过">❌${bad}</span> <span class="badge gray" title="其它：被拦截 / 需登录 / 引擎未支持等，不等于没测">⏳${q.other || 0}</span> ${advice}</div>
           </div>`
         })
         $('ovUpstreamHealth').innerHTML = rows.length ? rows.join('') : '暂无已入库的上游数据'
@@ -1575,8 +1575,8 @@
     const qualityCell = (q) => {
       if (!q || !q.contrib) return '<span class="sub">-</span>'
       const bad = (q.invalid || 0) + (q.dead || 0)
-      const html = `<span class="badge ok">✅${q.ok || 0}</span> <span class="badge warn">⚠️${q.weak || 0}</span> <span class="badge fail">❌${bad}</span> <span class="badge gray">⏳${q.other || 0}</span>`
-      return `<div>${html}</div><div class="sub">已测 ${q.tested || 0}/${q.contrib}</div>`
+      const html = `<span class="badge ok" title="正常：测活通过、可直接使用">✅${q.ok || 0}</span> <span class="badge warn" title="迟缓：能访问但偏慢">⚠️${q.weak || 0}</span> <span class="badge fail" title="失效：测活未通过">❌${bad}</span> <span class="badge gray" title="其它：被拦截 / 需登录 / 引擎未支持等，不等于没测">⏳${q.other || 0}</span>`
+      return `<div>${html}</div><div class="sub">入池 ${q.contrib} 条 · 已测活 ${q.tested || 0} 条</div>`
     }
     const siteCell = (q) => {
       if (!q || !q.siteCount) return '<span class="sub">-</span>'

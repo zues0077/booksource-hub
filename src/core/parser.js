@@ -262,7 +262,7 @@ function normalizeRssSource(raw, upstreamId = '') {
 }
 
 /** 归一替换规则（主键 pattern） */
-function normalizeReplaceRule(raw) {
+function normalizeReplaceRule(raw, upstreamId = '') {
   if (!raw || typeof raw !== 'object') return null
   const pattern = String(raw.pattern || '')
   if (!pattern) return null
@@ -270,7 +270,7 @@ function normalizeReplaceRule(raw) {
   if (isRegex) {
     try { new RegExp(pattern) } catch (e) { return null }
   }
-  return {
+  const out = {
     name: String(raw.name || ''),
     group: String(raw.group || raw.groupName || ''),
     pattern,
@@ -284,6 +284,8 @@ function normalizeReplaceRule(raw) {
     timeoutMillisecond: Number(raw.timeoutMillisecond || 3000),
     order: Number(raw.order || raw.sortOrder || 0)
   }
+  out._meta = { source: upstreamId, fetchedAt: Date.now(), sha256: crypto.createHash('sha256').update(JSON.stringify(raw)).digest('hex') }
+  return out
 }
 
 /** 归一网络 TTS 引擎（HttpTTS）。主键 name|url 落到稳定的 key 字段——上游 id 有重复(实测545条仅503唯一)，不能用。 */
