@@ -1652,8 +1652,17 @@
       if (!q || !q.siteCount) return '<span class="sub">-</span>'
       return `<span title="${esc((q.topSites || []).join('、'))}">${q.siteCount} 站</span>`
     }
+    const urlCell = (u) => {
+      if (!u.url) return '<span class="sub">-</span>'
+      let host = ''
+      try { host = new URL(u.url).hostname } catch (_) { host = String(u.url).slice(0, 40) }
+      let tip = u.url
+      const eps = u.endpoints || (u.config && u.config.endpoints)
+      if (Array.isArray(eps) && eps.length > 1) tip += `\n（${eps.length} 个端点）`
+      return `<span style="word-break:break-all" title="${esc(tip)}">${esc(host || '-')}</span>`
+    }
     $('upBody').innerHTML = upstreamCache.map((u, i) => `<tr>
-      <td><code>${esc(u.id)}</code></td><td>${esc(u.name || '')}</td><td>${esc(u.type || '')}</td>
+      <td><code>${esc(u.id)}</code></td><td>${esc(u.name || '')}</td><td>${urlCell(u)}</td><td>${esc(u.type || '')}</td>
       <td><input type="checkbox" data-up-en="${i}" ${u.enabled !== false ? 'checked' : ''}></td>
       <td>${u.intervalHours || 24}</td><td>${(u.quality && u.quality.contrib) || 0}</td>
       <td>${qualityCell(u.quality)}</td><td>${siteCell(u.quality)}</td>
