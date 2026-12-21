@@ -1952,6 +1952,34 @@ t('判重层去www：入库归一不变，判重 key 去 www，#漫画版 特例
   assert.equal(cmKey, dedupe.sourceKey(cmNoWww), '#漫画版 同源去 www 后同 key')
 })
 
+t('better() health 择优：测活数据参与去重，避免留坏删好', () => {
+  const mk = (url, status, extra) => Object.assign({ bookSourceUrl: url, enabled: true, bookSourceGroup: '', lastUpdateTime: 1 },
+    status ? { _meta: { health: { status } } } : {}, extra || {})
+  // weak 优于 dead（即使 dead 注释多、更新新——原规则会误选 dead）
+  const weak = mk('https://w.example.com', 'weak')
+  const dead = mk('https://d.example.com', 'dead', { bookSourceGroup: '#好#注释', lastUpdateTime: 999999 })
+  assert.equal(dedupe.better(weak, dead), weak, 'weak 应胜过 dead')
+  assert.equal(dedupe.better(dead, weak), weak, '参数顺序无关，weak 仍胜出')
+  // ok 优于 weak
+  const ok = mk('https://o.example.com', 'ok')
+  assert.equal(dedupe.better(ok, weak), ok, 'ok 优于 weak')
+  assert.equal(dedupe.better(weak, ok), ok)
+  // dead 最低：即使 enabled/注释/更新都更优，也输给 pending
+  const pending = mk('https://p.example.com', undefined) // 无 health = pending
+  const deadStrong = mk('https://d2.example.com', 'dead', { bookSourceGroup: '#a#b#c', lastUpdateTime: 99999999 })
+  assert.equal(dedupe.better(deadStrong, pending), pending, 'dead 即使其它维度最优也输给 pending')
+  // needs_interaction > blocked > pending 的层级
+  assert.equal(dedupe.better(mk('https://n.example.com', 'needs_interaction'), mk('https://b.example.com', 'blocked')).bookSourceUrl, 'https://n.example.com')
+  // health 相同时仍按原有规则：enabled 优先（回归兼容）
+  const disSame = mk('https://x.example.com', 'ok', { enabled: false })
+  const enSame = mk('https://y.example.com', 'ok', { enabled: true })
+  assert.equal(dedupe.better(disSame, enSame), enSame, 'health 相同时 enabled 优先')
+  // 维度顺序：enabled(第1) 优先于 health(第2)——disabled 的 ok 仍输给 enabled 的 weak
+  const disOk = mk('https://x2.example.com', 'ok', { enabled: false })
+  const enWeak = mk('https://y2.example.com', 'weak', { enabled: true })
+  assert.equal(dedupe.better(disOk, enWeak), enWeak, 'enabled 是第1维度，优先于 health')
+})
+
 t('autoDedupe：灰区仅标记不删（header 差异/空规则写法）', () => {
   const base = (url, extra) => Object.assign({
     bookSourceUrl: url, bookSourceName: url, bookSourceGroup: '漫画', bookSourceType: 2,

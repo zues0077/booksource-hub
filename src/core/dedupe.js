@@ -103,20 +103,37 @@ function annotationScore(src) {
   return (group.match(/#/g) || []).length
 }
 
+/**
+ * 健康态优先级：已测活池子去重必须看 health，避免"留坏删好"（如保留 weak 删了 ok、保留 dead 删了 pending）。
+ * ok > weak > needs_interaction > blocked > pending(无health) > invalid/dead/js_error。
+ * 明确测死(dead/invalid/js_error)排最低；pending 未测排其上（至少有机会）；only rank 不同才据此决定。
+ */
+const HEALTH_RANK = {
+  ok: 5, weak: 4, needs_interaction: 3, blocked: 2,
+  pending: 1, invalid: 0, dead: 0, js_error: 0
+}
+function healthRank(s) {
+  const st = (s && s._meta && s._meta.health && s._meta.health.status) || 'pending'
+  return HEALTH_RANK[st] != null ? HEALTH_RANK[st] : 1 // 未知状态按 pending 处理
+}
+
 /** 比较新旧，返回更该保留的一方 */
 function better(a, b) {
   if (!a) return b
   if (!b) return a
   // 1) 启用优先
   if (a.enabled !== b.enabled) return a.enabled ? a : b
-  // 2) 注释完整
+  // 2) 健康态优先（rank 高者保留；相同才继续看注释等维度）
+  const ha = healthRank(a), hb = healthRank(b)
+  if (ha !== hb) return ha > hb ? a : b
+  // 3) 注释完整
   const aa = annotationScore(a), ba = annotationScore(b)
   if (aa !== ba) return aa > ba ? a : b
-  // 3) 分组多
+  // 4) 分组多
   const ag = String(a.bookSourceGroup || '').split(/[,，]/).filter(Boolean).length
   const bg = String(b.bookSourceGroup || '').split(/[,，]/).filter(Boolean).length
   if (ag !== bg) return ag > bg ? a : b
-  // 4) 更新时间新
+  // 5) 更新时间新
   if ((a.lastUpdateTime || 0) !== (b.lastUpdateTime || 0)) return (a.lastUpdateTime || 0) > (b.lastUpdateTime || 0) ? a : b
   return a
 }
