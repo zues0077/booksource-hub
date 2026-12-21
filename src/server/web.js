@@ -1420,6 +1420,13 @@ const routes = {
     })
   },
 
+  // 发布前 diff 预览（只读，不落盘、不进写锁）：契约批次5第二节
+  'POST /api/publish/preview': async () => {
+    if (typeof computePublishPreview !== 'function') return { ok: false, error: '预览功能不可用' }
+    try { return computePublishPreview() }
+    catch (e) { return { ok: false, error: String(e && e.message || e).slice(0, 200) } }
+  },
+
   'POST /api/reload-config': async () => {
     cfg = loadConfig()
     applyScheduler()
@@ -1957,6 +1964,55 @@ function summarizeCollect(results, merged) {
   return out
 }
 
+// ---------- 发布前 diff 预览（契约批次5第二节）：只读，绝不落盘/不碰账本 ----------
+// 与 dedupe.js:91 BENIGN_DIFF 同口径：仅这些字段不同视为噪声，不列进 changed.fields
+const PREVIEW_BENIGN_DIFF = new Set(['header', 'cookie', 'userAgent', 'searchUrl', 'exploreUrl'])
+
+/**
+ * 算出"若现在发布"与"当前已发布"的差异。只读：
+ * - export 传空 ledger{} + 空 dirty Set，allocateUpdateTime 只改这个临时对象，不读/写真实账本与文件
+ * - 不写任何池、不调 publishAll、不进 write:all 锁
+ */
+function computePublishPreview(ctx) {
+  const c = ctx || {}
+  const S = c.store || store
+  const P = c.publisher || publisher
+  const D = c.dedupe || dedupe
+  const fsMod = c.fs || fs
+  // 四类主发布文件：kind 标签、池名、导出函数、对比 key、url/name 取值
+  const specs = [
+    { file: 'sources.json', kind: 'bookSource', pool: 'sources', exp: 'exportSources', key: s => s.bookSourceUrl, name: s => s.bookSourceName || s.name || '' },
+    { file: 'rss.json', kind: 'rssSource', pool: 'subscriptions', exp: 'exportRss', key: s => s.sourceUrl || s.bookSourceUrl, name: s => s.sourceName || s.name || '' },
+    { file: 'rules.json', kind: 'replaceRule', pool: 'rules', exp: 'exportRules', key: s => s.pattern || (s.name + '|' + s.pattern), name: s => s.name || '' },
+    { file: 'tts.json', kind: 'tts', pool: 'tts', exp: 'exportTts', key: s => s.key || s.url, name: s => s.name || '' }
+  ]
+  const pubDir = c.pubDir || S.dataPath('publish')
+  const added = [], removed = [], changed = []
+  for (const sp of specs) {
+    if (typeof P[sp.exp] !== 'function') return { ok: false, error: 'publisher 缺少 ' + sp.exp + '，无法预览' }
+    // 目标态：空账本隔离，allocateUpdateTime 只改这个临时对象，不读/写真实账本与文件
+    const target = P[sp.exp](S.loadPool(sp.pool), {}, new Set()) || []
+    // 当前已发布态：读文件，缺失当作空
+    let current = []
+    const f = path.join(pubDir, sp.file)
+    try { if (fsMod.existsSync(f)) current = S.readJson(f, []) || [] } catch (e) { current = [] }
+    const curMap = new Map(), tgtMap = new Map()
+    for (const o of current) { const k = sp.key(o); if (k) curMap.set(k, o) }
+    for (const o of target) { const k = sp.key(o); if (k) tgtMap.set(k, o) }
+    const item = (o, k) => ({ url: k, name: sp.name(o) || '', kind: sp.kind })
+    for (const [k, o] of tgtMap) if (!curMap.has(k)) added.push(item(o, k))
+    for (const [k, o] of curMap) if (!tgtMap.has(k)) removed.push(item(o, k))
+    for (const [k, o] of tgtMap) {
+      const prev = curMap.get(k)
+      if (!prev) continue
+      const fields = (typeof D.diffFields === 'function' ? D.diffFields(prev, o) : []).filter(x => !PREVIEW_BENIGN_DIFF.has(x))
+      if (fields.length) changed.push(Object.assign(item(o, k), { fields }))
+    }
+  }
+  const summary = { added: added.length, removed: removed.length, changed: changed.length, total: added.length + removed.length + changed.length }
+  return { ok: true, preview: true, added, removed, changed, summary }
+}
+
 // ---------- 服务器 ----------
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost')
@@ -2112,4 +2168,4 @@ if (!process.env.BSH_NO_LISTEN) server.listen(PORT, '0.0.0.0', () => {
 })
 
 // 导出纯函数供离线单测（鉴权分支），不影响生产运行
-module.exports = { safeEqual, checkBasicAuth, isPublicPath, routes, summarizeCollect }
+module.exports = { safeEqual, checkBasicAuth, isPublicPath, routes, summarizeCollect, computePublishPreview }

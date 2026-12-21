@@ -81,6 +81,7 @@
     setCategory: (id, manual) => call('/api/pool/category', { method: 'POST', body: { id, manual } }),
     cleanupData: (body) => call('/api/maintenance/cleanup', { method: 'POST', body: body || {} }),
     notifyTest: () => call('/api/notify/test', { method: 'POST', body: {} }),
+    publishPreview: () => call('/api/publish/preview', { method: 'POST', body: {} }),
     taskStatus: () => call('/api/task/status'),
     taskCancel: () => call('/api/task/cancel', { method: 'POST', body: {} }),
     statsPublishAccess: () => call('/api/stats/publish-access'),

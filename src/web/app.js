@@ -1221,6 +1221,48 @@
   renderPublishGroups({})
   loadPublishAccess()
 
+  // ===== 发布前变更预览（只读，不强制发布） =====
+  const PREVIEW_KIND = { bookSource: '书源', rssSource: '订阅', replaceRule: '规则', tts: '朗读', sources: '书源', rss: '订阅', rules: '规则' }
+  const PREVIEW_FIELD = { rule: '规则', rules: '规则', group: '分组', bookSourceGroup: '分组', status: '状态', health: '状态', name: '名称', bookSourceName: '名称', url: '地址', bookSourceUrl: '地址', weight: '权重', content: '正文', ruleContent: '正文', searchUrl: '搜索地址', enabled: '启用' }
+  const previewItem = (it, showFields) => {
+    const kind = it.kind ? `<span class="badge gray">${esc(PREVIEW_KIND[it.kind] || it.kind)}</span>` : ''
+    const fields = showFields && Array.isArray(it.fields) && it.fields.length
+      ? `<div class="sub" style="font-size:11px">差异字段：${it.fields.map(f => esc(PREVIEW_FIELD[f] || f)).join('、')}</div>` : ''
+    return `<div style="padding:6px 0;border-bottom:1px solid var(--border)"><div style="word-break:break-all"><b>${esc(it.name || '(未命名)')}</b> ${kind}</div><div class="url" style="font-size:11px">${esc(it.url || '')}</div>${fields}</div>`
+  }
+  const previewGroup = (title, items, cls, showFields) => {
+    const head = `<summary style="cursor:pointer;padding:6px 0;font-weight:600"><span class="badge ${cls}">${title}</span> ${items.length} 条</summary>`
+    const body = items.map(it => previewItem(it, showFields)).join('') || '<div class="sub">无</div>'
+    return `<details style="margin:6px 0">${head}<div style="padding-left:8px">${body}</div></details>`
+  }
+  async function openPublishPreview() {
+    const overlay = $('previewOverlay'), body = $('previewBody')
+    if (!overlay || !body) return
+    body.innerHTML = '<div class="sub">正在计算变更…</div>'
+    overlay.style.display = 'flex'
+    try {
+      const r = await api.publishPreview()
+      if (!r || r.ok === false || !r.preview) { body.innerHTML = `<div class="sub">预览失败：${esc((r && r.error) || '接口未返回预览数据')}</div>`; return }
+      const added = Array.isArray(r.added) ? r.added : []
+      const removed = Array.isArray(r.removed) ? r.removed : []
+      const changed = Array.isArray(r.changed) ? r.changed : []
+      const s = r.summary || {}
+      if (!added.length && !removed.length && !changed.length) {
+        body.innerHTML = '<div class="sub">本次发布无变化。</div>'
+        return
+      }
+      body.innerHTML = `<div class="sub" style="margin-bottom:8px">相对当前已发布产物：新增 ${s.added != null ? s.added : added.length} · 删除 ${s.removed != null ? s.removed : removed.length} · 修改 ${s.changed != null ? s.changed : changed.length}。预览只读，看完自行决定是否重新发布。</div>`
+        + previewGroup('新增', added, 'ok', false)
+        + previewGroup('删除', removed, 'fail', false)
+        + previewGroup('修改', changed, 'warn', true)
+    } catch (e) { body.innerHTML = '<div class="sub">预览失败：' + esc(String(e && e.message || e)) + '</div>' }
+  }
+  function closePreview() { const o = $('previewOverlay'); if (o) o.style.display = 'none' }
+  if ($('pubPreviewBtn')) $('pubPreviewBtn').onclick = openPublishPreview
+  if ($('previewClose')) $('previewClose').onclick = closePreview
+  if ($('previewOverlay')) $('previewOverlay').onclick = e => { if (e.target === $('previewOverlay')) closePreview() }
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') closePreview() })
+
   // ===== legado 报错回传：贴清单 → 标注+重测 → 待删清单 =====
   async function loadLegadoErrors() {
     const box = $('legadoErrorList'); if (!box) return

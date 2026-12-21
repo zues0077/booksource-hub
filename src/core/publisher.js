@@ -445,10 +445,18 @@ function publishAll(opts) {
   if (dirty.size) store.atomicWriteJson(path.join(pubDir, 'update-ledger.json'), ledger)
   const generatedAt = new Date().toISOString()
   const fileMeta = {}
+  // 紧凑 JSON：text 是唯一文本源——原子写它、sha256/size 也从它算，三者显式同一文本，杜绝 manifest 校验失败。
+  // 不动 store.atomicWriteJson（indent2，服务池/配置）；这里仿其 tmp+rename 原子性写紧凑文本。
+  const atomicWriteText = (file, text) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    const tmp = file + '.tmp'
+    fs.writeFileSync(tmp, text, 'utf-8')
+    fs.renameSync(tmp, file)
+  }
   for (const [name, data] of Object.entries(files)) {
-    const text = JSON.stringify(data, null, 2)
-    store.atomicWriteJson(path.join(pubDir, name), data)
-    fileMeta[name] = { sha256: sha(text), size: Buffer.byteLength(text), count: data.length }
+    const text = JSON.stringify(data)
+    atomicWriteText(path.join(pubDir, name), text)
+    fileMeta[name] = { sha256: sha(text), size: Buffer.byteLength(text, 'utf-8'), count: data.length }
   }
   const MEDIA_LABEL = { text: '文本', audio: '有声', comic: '漫画', video: '视频', file: '文件' }
   const MEDIA = ['text', 'audio', 'comic', 'video', 'file']

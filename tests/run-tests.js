@@ -1908,6 +1908,42 @@ t('publisher：停用/拉黑源被排除，approved 源排在前面', () => {
     store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))
   }
 })
+t('批次5 紧凑JSON：每个发布文件 sha256/size 与磁盘内容一致，且紧凑无缩进、语义不变', () => {
+  const fs = require('node:fs'), p = require('node:path'), os = require('node:os'), crypto = require('node:crypto')
+  const td = fs.mkdtempSync(p.join(os.tmpdir(), 'bsh-compact-'))
+  const oldDir = process.env.DATA_DIR
+  process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+  try {
+    const mk = (url, extra) => Object.assign({
+      bookSourceUrl: url, bookSourceName: 'x', bookSourceGroup: 'g', bookSourceType: 0, searchUrl: 's',
+      lastUpdateTime: Date.now(), _meta: { health: { status: 'ok' }, mediaType: 'text', audience: '', tags: [], facets: {} }
+    }, extra || {})
+    store.savePool('sources', [mk('https://a.example.com'), mk('https://b.example.com')])
+    store.savePool('subscriptions', [{ sourceUrl: 'https://rss.example.com', sourceName: 'R' }])
+    store.savePool('rules', [{ name: '规则', pattern: 'p', replacement: '', isRegex: false }])
+    store.savePool('tts', [{ name: 'TTS', url: 'https://tts.example.com/t?t={{speakText}}' }])
+    const m = publisher.publishAll()
+    const manifest = JSON.parse(fs.readFileSync(store.dataPath('publish', 'manifest.json'), 'utf8'))
+    assert.ok(Object.keys(manifest.files).length >= 4, '应有多个发布文件')
+    for (const [fn, meta] of Object.entries(manifest.files)) {
+      const disk = fs.readFileSync(store.dataPath('publish', fn), 'utf8')
+      // 三者同一文本：sha256/size 必须与磁盘内容严格一致（防 manifest 校验失败的核心用例）
+      assert.equal(crypto.createHash('sha256').update(disk).digest('hex'), meta.sha256, fn + ' sha256 应等于磁盘内容哈希')
+      assert.equal(Buffer.byteLength(disk, 'utf-8'), meta.size, fn + ' size 应等于磁盘字节数')
+      // 紧凑：无换行缩进
+      assert.equal(disk.includes('\n  '), false, fn + ' 不应有缩进（紧凑 JSON）')
+      // 语义不变：JSON.parse 后条数 == manifest count
+      assert.equal(JSON.parse(disk).length, meta.count, fn + ' 解析后条数应等于 count')
+    }
+    // 完全相同的数据，indent2 与紧凑解析后语义等价
+    const compactText = fs.readFileSync(store.dataPath('publish', 'sources.json'), 'utf8')
+    const prettyText = JSON.stringify(JSON.parse(compactText), null, 2)
+    assert.deepEqual(JSON.parse(compactText), JSON.parse(prettyText), '紧凑与 indent2 解析后语义一致')
+  } finally {
+    if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+    store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))
+  }
+})
 
 t('governance 双字段：mark 停用写 manual.disabled + 顶层 enabled/规则 isEnabled，unmark 对称', () => {
   const fs = require('node:fs'), p = require('node:path'), os = require('node:os')
@@ -4624,6 +4660,81 @@ console.log('\n隐私防护:')
   t('summarizeCollect：空结果全零不崩', () => {
     const s = webAuth.summarizeCollect([], { added: 0, updated: 0, skipped: {}, failed: 0 })
     assert.equal(s.fetched, 0); assert.equal(s.added, 0); assert.equal(s.skipped, 0); assert.equal(s.failed, 0)
+  })
+
+  console.log('\n批次5 发布预览（契约第二节）:')
+  t('computePublishPreview：added/removed/changed 正确，fields 列差异并过滤良性字段', () => {
+    const dedupe = require('../src/core/dedupe')
+    const currentSources = [
+      { bookSourceUrl: 'u0', bookSourceName: '源0', ruleSearch: 'old' },
+      { bookSourceUrl: 'u1', bookSourceName: '源1', ruleSearch: 'old', header: 'x' }
+    ]
+    const targetSources = [
+      { bookSourceUrl: 'u1', bookSourceName: '源1', ruleSearch: 'new', header: 'y' }, // changed: ruleSearch（header 良性被过滤）
+      { bookSourceUrl: 'u2', bookSourceName: '源2', ruleSearch: 'z' }                  // added
+    ]
+    const ctx = {
+      pubDir: '/fake/publish',
+      store: {
+        loadPool: k => k === 'sources' ? targetSources : [],
+        readJson: (f) => String(f).includes('sources.json') ? currentSources : [],
+        dataPath: () => '/fake/publish'
+      },
+      publisher: {
+        exportSources: (pool, ledger, dirty) => pool,
+        exportRss: () => [], exportRules: () => [], exportTts: () => []
+      },
+      fs: { existsSync: () => true },
+      dedupe
+    }
+    const r = webAuth.computePublishPreview(ctx)
+    assert.equal(r.ok, true); assert.equal(r.preview, true)
+    assert.deepEqual(r.added.map(x => x.url), ['u2'])
+    assert.deepEqual(r.removed.map(x => x.url), ['u0'])
+    assert.equal(r.changed.length, 1)
+    assert.equal(r.changed[0].url, 'u1')
+    assert.equal(r.changed[0].kind, 'bookSource')
+    assert.deepEqual(r.changed[0].fields, ['ruleSearch'], 'header 良性差异被过滤')
+    assert.deepEqual(r.summary, { added: 1, removed: 1, changed: 1, total: 3 })
+  })
+  t('computePublishPreview：无副作用——传空账本/空 dirty，不改池、不调 publishAll、不写文件', () => {
+    const dedupe = require('../src/core/dedupe')
+    const pool = [{ bookSourceUrl: 'u1', bookSourceName: '源1', ruleSearch: 'r' }]
+    const poolBefore = JSON.stringify(pool)
+    let publishAllCalled = false, writes = 0
+    const seenLedger = [], seenDirty = []
+    const ctx = {
+      pubDir: '/fake/publish',
+      store: {
+        loadPool: k => k === 'sources' ? pool : [],
+        readJson: () => [],
+        dataPath: () => '/fake/publish',
+        atomicWriteJson: () => { writes++ },
+        savePool: () => { writes++ }
+      },
+      publisher: {
+        exportSources: (p, ledger, dirty) => { seenLedger.push(ledger); seenDirty.push(dirty); return p },
+        exportRss: () => [], exportRules: () => [], exportTts: () => [],
+        publishAll: () => { publishAllCalled = true }
+      },
+      fs: { existsSync: () => false },
+      dedupe
+    }
+    webAuth.computePublishPreview(ctx)
+    assert.equal(JSON.stringify(pool), poolBefore, '池对象未被改动')
+    assert.equal(publishAllCalled, false, '不触发真实发布')
+    assert.equal(writes, 0, '不写任何文件')
+    assert.equal(seenLedger.length, 1, 'exportSources 传一次空账本')
+    assert.deepEqual(seenLedger[0], {}, '账本是空对象，不读真实账本')
+    assert.equal(seenDirty[0].size, 0, 'dirty 是空 Set')
+  })
+  t('computePublishPreview：publisher 缺函数时优雅降级返回明确错误', () => {
+    const r = webAuth.computePublishPreview({
+      store: { loadPool: () => [], dataPath: () => '/x' },
+      publisher: {}, fs: { existsSync: () => false }
+    })
+    assert.equal(r.ok, false)
+    assert.ok(/exportSources/.test(r.error), '错误点名缺失函数')
   })
 
   console.log(`\n结果: ${pass} 通过 / ${fail} 失败`)

@@ -254,6 +254,7 @@
       <div class="card subtle-card" style="margin-top:14px">
         <div class="page-head" style="margin-bottom:8px"><div><h3 style="font-size:14px;margin:0">发布产物管理</h3><div class="sub">重新生成全部订阅文件；一般无需手动操作</div></div></div>
         <button id="pubBtn" class="ghost">重新生成发布产物</button>
+        <button id="pubPreviewBtn" class="ghost">预览变更</button>
         <div id="pubResult" class="sub" style="margin-top:10px">尚未发布。</div>
       </div>
       <div class="card subtle-card" style="margin-top:14px">
@@ -297,6 +298,16 @@
           <div class="sub" style="margin-bottom:4px">或点此直接唤起阅读 App 导入</div>
           <a id="subLinkScheme" class="sub-link-scheme" href="#">yuedu:// 打开阅读导入</a>
           <div class="sub" style="margin-top:12px;font-size:11px">说明：订阅含所选的可用/待验证源；不可用源不进订阅。订阅链接公开免密码。</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 发布前变更预览弹层（只读展示，不强制发布） -->
+    <div id="previewOverlay" class="qr-overlay" style="display:none" role="dialog" aria-modal="true" aria-label="发布前变更预览">
+      <div class="qr-modal" style="width:min(620px,94vw)">
+        <div class="qr-modal-head"><span>发布前变更预览</span><button class="qr-close" id="previewClose" aria-label="关闭">×</button></div>
+        <div class="qr-modal-body" style="text-align:left;max-height:70vh;overflow:auto" id="previewBody">
+          <div class="sub">正在计算变更…</div>
         </div>
       </div>
     </div>
