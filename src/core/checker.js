@@ -1144,6 +1144,7 @@ async function checkAll(sources, cfg, kwConfig, onResult) {
     }
     await Promise.all(runners)
   }
+  store.flushHealthEvidence() // 批次：本轮测活结束即刷盘健康证据，不等定时/退出
   // 批次4：测活统计挂到数组上（保留 results 数组兼容性，web 层可直接读 .checked/.statuses/.changed）
   results.checked = results.length
   results.statuses = statuses

@@ -5086,6 +5086,56 @@ console.log('\n隐私防护:')
     assert.equal(r.items[0].failureReason, reason, 'items.failureReason 已脱敏')
   })
 
+  // 第一批：health 批量落盘 + js_error 轮测
+  t('store.appendHealthEvidence 批量落盘：攒50条刷盘、loadedTodayIds 合并内存、内容与逐条写一致', () => {
+    const fs = require('node:fs'), p = require('node:path'), os = require('node:os')
+    const td = fs.mkdtempSync(p.join(os.tmpdir(), 'bsh-hbuf-'))
+    const oldDir = process.env.DATA_DIR
+    const today = new Date().toISOString().slice(0, 10).replace(/-/g, '')
+    const file = p.join(td, 'health', 'health-' + today + '.jsonl')
+    process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+    try {
+      const rows = Array.from({ length: 49 }, (_, i) => ({ id: 'https://h' + i + '.example.com', status: 'ok', checkedAt: i }))
+      for (const r of rows) store.appendHealthEvidence(r)
+      assert.ok(!fs.existsSync(file), '未满50条不应刷盘（在缓冲中）')
+      const ids = store.loadedTodayIds()
+      assert.equal(ids.size, 49, 'loadedTodayIds 应合并内存未 flush 的 id')
+      assert.ok(ids.has('https://h0.example.com'))
+      // 第50条触发刷盘
+      store.appendHealthEvidence({ id: 'https://h49.example.com', status: 'ok', checkedAt: 49 })
+      assert.ok(fs.existsSync(file), '满50条应自动刷盘')
+      const lines = fs.readFileSync(file, 'utf-8').trim().split('\n')
+      assert.equal(lines.length, 50, '应写入50行')
+      const expected = rows.concat([{ id: 'https://h49.example.com', status: 'ok', checkedAt: 49 }]).map(r => JSON.stringify(r)).join('\n') + '\n'
+      assert.equal(fs.readFileSync(file, 'utf-8'), expected, '批量写入内容应与逐条写完全一致')
+      assert.equal(store.flushHealthEvidence(), 0, '缓冲空后 flush 返回0')
+    } finally {
+      store.flushHealthEvidence()
+      if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+      store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))
+    }
+  })
+  t('store.flushHealthEvidence 写失败保留缓冲，恢复后重试不丢数据', () => {
+    const fs = require('node:fs'), p = require('node:path'), os = require('node:os')
+    const td = fs.mkdtempSync(p.join(os.tmpdir(), 'bsh-hfail-'))
+    const oldDir = process.env.DATA_DIR
+    process.env.DATA_DIR = td; store.setDataDir(td); store.ensureDirs()
+    const origAppend = fs.appendFileSync
+    try {
+      store.appendHealthEvidence({ id: 'https://retry.example.com', status: 'ok' })
+      fs.appendFileSync = () => { throw new Error('disk full') }
+      assert.equal(store.flushHealthEvidence(), 0, '写失败应返回0且保留缓冲')
+      assert.ok(store.loadedTodayIds().has('https://retry.example.com'), '写失败后 id 仍在内存缓冲，不丢')
+      fs.appendFileSync = origAppend
+      assert.equal(store.flushHealthEvidence(), 1, '恢复后重试应成功写入1条')
+      assert.ok(store.loadedTodayIds().has('https://retry.example.com'))
+    } finally {
+      fs.appendFileSync = origAppend
+      store.flushHealthEvidence()
+      if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+      store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))
+    }
+  })
   console.log(`\n结果: ${pass} 通过 / ${fail} 失败`)
   process.exit(fail ? 1 : 0)
 })()

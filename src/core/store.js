@@ -9,6 +9,13 @@ const path = require('node:path')
 
 let DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', '..', 'data')
 
+// 健康证据批量落盘（仿 web.js publishAccess）：内存缓冲 + 定时/定量刷盘，避免每条 open/write/close。
+const HEALTH_BATCH_MAX = 50
+const HEALTH_FLUSH_MS = 5000
+let healthBuf = []
+let healthBufDay = ''
+let healthTimer = null
+
 function setDataDir(dir) { DATA_DIR = dir }
 function dataPath(...parts) { return path.join(DATA_DIR, ...parts) }
 
@@ -158,23 +165,52 @@ function cleanupData(opts = {}) {
   return report
 }
 
-/** 追加健康证据 jsonl（断点续跑依据） */
+/** 追加健康证据 jsonl（断点续跑依据）：攒缓冲，定量/定时/退出时批量落盘 */
 function appendHealthEvidence(result) {
-  ensureDirs()
   const day = new Date().toISOString().slice(0, 10).replace(/-/g, '')
-  const file = dataPath('health', 'health-' + day + '.jsonl')
-  fs.appendFileSync(file, JSON.stringify(result) + '\n', 'utf-8')
+  // 跨天：先把旧日的缓冲落盘，再切到新日
+  if (healthBufDay && healthBufDay !== day) flushHealthEvidence()
+  healthBufDay = day
+  healthBuf.push(result)
+  if (healthBuf.length >= HEALTH_BATCH_MAX) flushHealthEvidence()
+  else if (!healthTimer) {
+    healthTimer = setInterval(flushHealthEvidence, HEALTH_FLUSH_MS)
+    if (healthTimer.unref) healthTimer.unref() // 记忆铁律：不 unref 会拖住进程退出
+  }
 }
 
-/** 读取今日已测 id（断点续跑） */
+/** 把缓冲里的健康证据一次性写入当日 jsonl；写失败保留缓冲下次重试，绝不吞掉丢数据 */
+function flushHealthEvidence() {
+  if (!healthBuf.length) return 0
+  const day = healthBufDay || new Date().toISOString().slice(0, 10).replace(/-/g, '')
+  const batch = healthBuf
+  const text = batch.map(r => JSON.stringify(r)).join('\n') + '\n'
+  try {
+    ensureDirs()
+    fs.appendFileSync(dataPath('health', 'health-' + day + '.jsonl'), text, 'utf-8')
+  } catch (e) {
+    return 0 // 写失败：保留 healthBuf/healthBufDay，下次 flush 重试（不 clearInterval）
+  }
+  // 写成功才清空，且只清除已写入的这批（期间若有新 push 进来，保留）
+  healthBuf = healthBuf.slice(batch.length)
+  if (healthTimer) { clearInterval(healthTimer); healthTimer = null }
+  return batch.length
+}
+
+/** 读取今日已测 id（断点续跑）：磁盘今日文件 + 内存未 flush 的同日缓冲，返回并集 */
 function loadedTodayIds() {
   const day = new Date().toISOString().slice(0, 10).replace(/-/g, '')
   const file = dataPath('health', 'health-' + day + '.jsonl')
-  if (!fs.existsSync(file)) return new Set()
   const ids = new Set()
-  for (const line of fs.readFileSync(file, 'utf-8').split('\n')) {
-    if (!line.trim()) continue
-    try { ids.add(JSON.parse(line).id) } catch (e) {}
+  if (fs.existsSync(file)) {
+    for (const line of fs.readFileSync(file, 'utf-8').split('\n')) {
+      if (!line.trim()) continue
+      try { ids.add(JSON.parse(line).id) } catch (e) {}
+    }
+  }
+  // 合并内存缓冲（同日未落盘的 id），避免批量写期间断点续跑漏判
+  if (healthBufDay === day) {
+    for (const r of healthBuf) { if (r && r.id != null) ids.add(r.id) }
   }
   return ids
 }
@@ -230,5 +266,12 @@ function restoreBackup(file) {
 module.exports = {
   setDataDir, dataPath, ensureDirs, atomicWriteJson, readJson,
   loadPool, savePool, loadState, saveState, backupPool, rotateBackups, cleanupRaw, cleanupData,
-  appendHealthEvidence, loadedTodayIds, listBackups, restoreBackup, pruneHealthFiles
+  appendHealthEvidence, flushHealthEvidence, loadedTodayIds, listBackups, restoreBackup, pruneHealthFiles
+}
+
+// 进程退出前把残留缓冲落盘（放 store.js 模块级、全进程唯一，避免 web.js 重复注册）。
+// 'exit' 覆盖正常退出；SIGTERM/SIGINT 默认会跳过 exit 事件，故显式 flush 后再退出。
+process.on('exit', flushHealthEvidence)
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  try { process.on(sig, () => { flushHealthEvidence(); process.exit(0) }) } catch (e) {}
 }
