@@ -364,6 +364,83 @@ function proxyHealthStatus(proxies) {
   return vals.length === 0 ? 'none' : (vals.some(h => h && h.usable !== false) ? 'ok' : 'cooldown')
 }
 
+// ---------- 档3 测活证据（只读）：从 health jsonl 取失败/异常行，全部文本经 sanitizeDetail 脱敏 ----------
+const EVIDENCE_FAIL_STATUS = new Set(['dead', 'invalid', 'blocked', 'needs_interaction', 'js_error', 'unsupported'])
+const EVIDENCE_REASON_LABEL = {
+  network: '网络错误', timeout: '请求超时', anti_bot: '反爬拦截', http_5xx: '服务端错误',
+  empty_result: '未提取到书单', js_engine_capability: '需 JS 引擎（本机测不了）',
+  dns: '域名解析失败', dns_fail: '域名解析失败', private_ip: '私网地址（已拒绝）',
+  private_host: '私网地址（已拒绝）', no_url: '无搜索地址', no_rule: '无有效规则',
+  read_error: '响应读取失败', redirect_unfollowed: '重定向未跟随', content_empty: '正文为空',
+  content_garbled: '正文乱码', content_duplicate: '正文重复', toc_duplicate: '目录重复'
+}
+/** 递归脱敏：把对象里所有字符串值过 sanitizeDetail（snippet 未脱敏，必须处理） */
+function sanitizeEvidenceValue(v) {
+  if (typeof v === 'string') return sanitizeDetail(v)
+  if (Array.isArray(v)) return v.map(sanitizeEvidenceValue)
+  if (v && typeof v === 'object') {
+    const out = {}
+    for (const k of Object.keys(v)) out[k] = sanitizeEvidenceValue(v[k])
+    return out
+  }
+  return v
+}
+
+/**
+ * 只读聚合测活证据。返回 {ok,days,total,byReason,byStatus,items,kind:'bookSource'}。
+ * 默认只返回失败/异常行（status∈FAIL 或 evidence.failureReason 非空），不含 ok/weak。
+ */
+function computeHealthEvidence(ctx) {
+  const c = ctx || {}
+  const S = c.store || store
+  const F = c.fs || fs
+  const P = c.path || path
+  const days = Math.max(1, Math.min(90, Number(c.days || 7) || 7))
+  const out = { ok: true, days, kind: 'bookSource', total: 0, byReason: [], byStatus: {}, items: [] }
+  try {
+    const dir = S.dataPath('health')
+    if (!F.existsSync(dir)) return out
+    const cutoff = new Date(Date.now() - (days - 1) * 86400000).toISOString().slice(0, 10).replace(/-/g, '')
+    let files = F.readdirSync(dir).filter(f => /^health-\d{8}\.jsonl$/.test(f)).sort()
+    files = files.filter(f => f.slice(7, 15) >= cutoff)
+    const rows = []
+    const reasonCount = new Map()
+    for (const f of files) {
+      let text = ''
+      try { text = F.readFileSync(P.join(dir, f), 'utf8') } catch (e) { continue }
+      for (const line of text.split(/\r?\n/)) {
+        if (!line.trim()) continue
+        let r
+        try { r = JSON.parse(line) } catch (e) { continue }
+        if (!r || typeof r !== 'object') continue
+        const status = String(r.status || '')
+        const reason = sanitizeDetail(String((r.evidence && r.evidence.failureReason) || ''))
+        // 默认只看失败/异常：状态在失败集合，或带 failureReason
+        if (!EVIDENCE_FAIL_STATUS.has(status) && !reason) continue
+        rows.push(r)
+        out.byStatus[status] = (out.byStatus[status] || 0) + 1
+        if (reason) reasonCount.set(reason, (reasonCount.get(reason) || 0) + 1)
+      }
+    }
+    out.total = rows.length
+    out.byReason = Array.from(reasonCount.entries())
+      .map(([reason, count]) => ({ reason, label: EVIDENCE_REASON_LABEL[reason] || reason, count }))
+      .sort((a, b) => b.count - a.count)
+    rows.sort((a, b) => (Number(b.checkedAt) || 0) - (Number(a.checkedAt) || 0))
+    out.items = rows.slice(0, 200).map(r => ({
+      id: sanitizeDetail(String(r.id || r.url || '')),
+      name: sanitizeDetail(String(r.name || '')),
+      status: String(r.status || ''),
+      checkedAt: Number(r.checkedAt) || 0,
+      latencyMs: Number(r.latencyMs) || 0,
+      detail: sanitizeDetail(String(r.detail || '')),
+      failureReason: sanitizeDetail(String((r.evidence && r.evidence.failureReason) || '')),
+      evidence: sanitizeEvidenceValue(r.evidence || null)
+    }))
+  } catch (e) { out.error = sanitizeDetail(String(e && e.message || e).slice(0, 120)) }
+  return out
+}
+
 // ---------- 订阅访问统计：内存累加 + 定时落盘（避免每次订阅请求写盘） ----------
 const publishAccess = new Map()
 const publishAccessFile = store.dataPath('stats', 'publish-access.jsonl')
@@ -1778,6 +1855,13 @@ const routes = {
     catch (e) { return { ok: false, error: String(e && e.message || e).slice(0, 200) } }
   },
 
+  // 档3 测活证据（只读）：供日志页折叠区展示；默认只返回失败/异常行，文本全脱敏
+  'GET /api/health/evidence': async (req, url) => {
+    const days = Math.max(1, Math.min(90, Number(url.searchParams.get('days') || 7) || 7))
+    try { return computeHealthEvidence({ days }) }
+    catch (e) { return { ok: false, error: String(e && e.message || e).slice(0, 200) } }
+  },
+
   // 代理/通道健康快照（只读）：契约第三、四节，供前端与排查用；core 未导出时优雅降级
   'GET /api/proxy/health': async () => {
     const proxies = typeof net.getProxyHealth === 'function' ? net.getProxyHealth() : {}
@@ -2303,4 +2387,4 @@ if (!process.env.BSH_NO_LISTEN) server.listen(PORT, '0.0.0.0', () => {
 })
 
 // 导出纯函数供离线单测（鉴权分支），不影响生产运行
-module.exports = { safeEqual, checkBasicAuth, isPublicPath, routes, summarizeCollect, computePublishPreview, normalizeUpstreamUrl, findDuplicateUpstream, rssKey, mergeCollected, computeChangesSummary, proxyHealthStatus }
+module.exports = { safeEqual, checkBasicAuth, isPublicPath, routes, summarizeCollect, computePublishPreview, normalizeUpstreamUrl, findDuplicateUpstream, rssKey, mergeCollected, computeChangesSummary, proxyHealthStatus, computeHealthEvidence }

@@ -382,7 +382,7 @@
         <td>${appBadge}<span class="badge ${MEDIA_BADGE[media] || 'gray'}">${esc(FC_KIND[media] || MEDIA[media] || media)}</span> ${catBadges}${genreBadges}${manual}${leBadge}</td>
         <td>${tags || '<span class="sub">-</span>'}</td>
         <td>${statusBadge(st)}</td><td class="sub">${lat ? lat + 'ms' : '-'}</td><td class="sub">${esc((s._meta && s._meta.source) || '')}</td>
-        <td><button class="ghost" data-src-cat="${esc(s.bookSourceUrl || '')}">改分类</button> ${govButtons('sources', s.bookSourceUrl || '', !!(s.enabled === false || (s._meta && s._meta.manual && s._meta.manual.disabled)))}</td></tr>`
+        <td><button class="ghost" data-src-cat="${esc(s.bookSourceUrl || '')}">改分类</button> ${govButtons('sources', s.bookSourceUrl || '', govDisabled(s, s.enabled === false || (s._meta && s._meta.manual && s._meta.manual.disabled)))}</td></tr>`
     }).join('')
     // 组合筛选无结果时给明确提示，避免误以为筛选坏了
     const isAllView = src.avails.includes('all') || src.avails.length === 3
@@ -550,6 +550,10 @@
   if ($('srcViewSite')) $('srcViewSite').onclick = () => setViewMode('site')
 
   // ---- 治理操作按钮（三类通用）----
+  // 初态口径与 bindGovButtons 一致：优先用后端 _effective.disabled，缺省时回退旧字段判定
+  function govDisabled(x, fallback) {
+    return (x._effective && x._effective.disabled != null) ? !!x._effective.disabled : !!fallback
+  }
   function govButtons(kind, id, isDisabled) {
     const label = isDisabled ? '启用' : '停用'
     return `<button class="ghost" data-gov-detail="${kind}|${esc(id)}">详情</button>` +
@@ -558,7 +562,9 @@
   }
   function bindGovButtons(container, items, refresh) {
     const parse = v => { const i = v.indexOf('|'); return { kind: v.slice(0, i), id: v.slice(i + 1) } }
-    const find = (kind, id) => (items || []).find(x => String((x.bookSourceUrl || x.sourceUrl || x.pattern || x.url || x.key || '')) === String(id)) || {}
+    const find = (kind, id) => (items || []).find(x => String(kind === 'tts'
+      ? (x.key || x.url || '')
+      : (x.bookSourceUrl || x.sourceUrl || x.pattern || x.url || x.key || '')) === String(id)) || {}
     const sync = async (r, okMsg) => { if (!r.ok) toast('失败：' + r.error); else { toast(okMsg || '已更新'); refresh && refresh() } }
     // 详情：打开三类共用的治理抽屉（单条治理的唯一完整入口）
     container.querySelectorAll('[data-gov-detail]').forEach(el => el.onclick = () => {
@@ -662,7 +668,7 @@
     const r = await api.check({ limit: n })
     const msg = r.ok ? formatCheckSummary(r) : ('失败：' + r.error)
     const box = $('srcCheckResult'); if (box) box.textContent = msg
-    toast(r.ok ? '测活完成' : '测活失败')
+    toast(msg)
     e.target.disabled = false
   }
 
@@ -702,7 +708,7 @@
         const h = (s._meta || {}).rssHealth || {}
         return `<tr><td>${esc(s.sourceName || '')}</td><td><div class="url">${esc(s.sourceUrl || '')}</div></td>
           <td><span class="badge gray">${esc(s.sourceGroup || '-')}</span></td><td>${statusBadge(h.status || 'pending')}</td>
-          <td>${govButtons('subscriptions', s.sourceUrl || '', s.enabled === false || !!(s._meta && s._meta.manual && s._meta.manual.disabled))}</td></tr>`
+          <td>${govButtons('subscriptions', s.sourceUrl || '', govDisabled(s, s.enabled === false || !!(s._meta && s._meta.manual && s._meta.manual.disabled)))}</td></tr>`
       }).join('')
       $('subBody').innerHTML = rows || '<tr><td colspan="5" class="empty">暂无订阅源</td></tr>'
       bindGovButtons($('subBody'), page, () => loadSubs(true))
@@ -726,7 +732,7 @@
     e.target.disabled = true; toast('开始测活订阅源…')
     const r = await api.checkRss({})
     if (r.skipped === 'inflight') toast('已有测活在跑，请稍后')
-    else toast(r.ok ? `完成：${JSON.stringify(r.summary || {})}` : ('失败：' + r.error))
+    else toast(r.ok ? formatCheckSummary(r) : ('失败：' + r.error))
     e.target.disabled = false; loadSubs(true)
   }
 
@@ -744,7 +750,7 @@
         return `<tr><td>${esc(x.name || '(未命名)')}</td><td><span class="badge gray">${esc(x.group || '-')}</span></td>
           <td>${x.isRegex ? '<span class="badge brand">正则</span>' : '<span class="badge gray">文本</span>'}</td>
           <td class="sub">${scope}</td><td>${statusBadge(h.status || 'pending')}</td>
-          <td>${govButtons('rules', x.pattern || '', x.isEnabled === false || !!(x._meta && x._meta.manual && x._meta.manual.disabled))}</td></tr>`
+          <td>${govButtons('rules', x.pattern || '', govDisabled(x, x.isEnabled === false || !!(x._meta && x._meta.manual && x._meta.manual.disabled)))}</td></tr>`
       }).join('')
       $('ruleBody').innerHTML = rows || '<tr><td colspan="6" class="empty">暂无规则</td></tr>'
       bindGovButtons($('ruleBody'), r.items, loadRules)
@@ -762,7 +768,7 @@
   $('ruleCheck').onclick = async e => {
     e.target.disabled = true; toast('开始检测规则（语法校验）…')
     const r = await api.checkRules({})
-    toast(r.ok ? `完成：${JSON.stringify(r.summary || {})}` : ('失败：' + r.error))
+    toast(r.ok ? formatCheckSummary(r) : ('失败：' + r.error))
     e.target.disabled = false; loadRules()
   }
 
@@ -777,7 +783,7 @@
       const rows = (r.items || []).map(x => {
         return `<tr><td>${esc(x.name || x.key || '(未命名)')}</td><td><div class="url">${esc(x.url || '')}</div></td>
           <td><span class="badge gray">${esc((x._meta && x._meta.source) || '-')}</span></td>
-          <td>${govButtons('tts', x.url || x.key || '', x.enabled === false || !!(x._meta && x._meta.manual && x._meta.manual.disabled))}</td></tr>`
+          <td>${govButtons('tts', x.key || x.url || '', govDisabled(x, x.enabled === false || !!(x._meta && x._meta.manual && x._meta.manual.disabled)))}</td></tr>`
       }).join('')
       $('ttsBody').innerHTML = rows || '<tr><td colspan="4" class="empty">暂无 TTS 朗读源</td></tr>'
       bindGovButtons($('ttsBody'), r.items, loadTts)
@@ -936,12 +942,41 @@
     }
     renderDetail(kind, item)
   }
+  function fmtCheckedAt(v) {
+    const n = Number(v); if (!n) return '-'
+    const d = new Date(n < 1e12 ? n * 1000 : n)
+    return isNaN(d.getTime()) ? '-' : d.toLocaleString()
+  }
+  // 轻量前端脱敏：把私网/回环 IP 换成 <internal-ip>，与后端 sanitize 口径一致（零依赖）
+  function maskInternalIps(s) {
+    return String(s == null ? '' : s)
+      .replace(/\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|127\.0\.0\.1)\b/g, '<internal-ip>')
+  }
+  // 只读「最近一次测活依据」：直接消费 _meta.health / _meta.rssHealth，所有文本 esc() 转义并截断 snippet
+  function healthEvidenceHtml(h) {
+    if (!h || typeof h !== 'object') return '<div class="sub">暂无测活记录</div>'
+    const ev = h.evidence || {}
+    const safe = (v, max) => esc(maskInternalIps(String(v)).slice(0, max || 200))
+    const rows = []
+    if (h.checkedAt) rows.push(`测活时间：${esc(fmtCheckedAt(h.checkedAt))}`)
+    if (h.latencyMs != null && h.latencyMs !== '') rows.push(`耗时：${esc(String(h.latencyMs))} ms`)
+    if (h.detail) rows.push(`详情：${safe(h.detail, 200)}`)
+    if (ev.failureReason) rows.push(`失败原因：${safe(ev.failureReason)}`)
+    if (ev.httpStatus != null) rows.push(`HTTP 状态：${esc(String(ev.httpStatus))}`)
+    if (ev.finalChannel) rows.push(`最终通道：${safe(ev.finalChannel)}`)
+    if (ev.originalFailure) rows.push(`原失败原因：${safe(ev.originalFailure)}`)
+    if (ev.dualChecked) rows.push(`双通道复核：是`)
+    if (ev.snippet) rows.push(`响应片段：${safe(ev.snippet, 120)}`)
+    if (!rows.length) return '<div class="sub">暂无测活记录</div>'
+    return rows.map(r => `<div class="sub" style="margin-top:4px">${r}</div>`).join('')
+  }
   function renderDetail(kind, item) {
     const e = item._effective || {}
     const name = item.bookSourceName || item.sourceName || item.name || item.pattern || '(未命名)'
     const url = item.bookSourceUrl || item.sourceUrl || item.pattern || ''
     const st = (item._meta && item._meta.health && item._meta.health.status) || (item._meta && item._meta.rssHealth && item._meta.rssHealth.status) || 'pending'
     const id = url
+    const h = (item._meta && (item._meta.health || item._meta.rssHealth)) || null
     $('detailBody').innerHTML = `
       <div class="drawer-head"><div><h3 style="margin:0">${esc(name)}</h3><div class="gov-row-sub">${esc(url)}</div></div><button class="ghost" id="dtClose">关闭</button></div>
       <div class="drawer-section"><h4>当前状态</h4>
@@ -954,6 +989,10 @@
         </div>
         ${e.markedAt ? `<div class="sub" style="margin-top:6px">最近人工改动：${new Date(e.markedAt).toLocaleString()}</div>` : ''}
         <div class="sub" style="margin-top:4px">分类：${esc(e.mediaType || 'text')} / ${esc(e.audience || 'general')}${e.tags && e.tags.length ? ' · ' + esc(e.tags.join(',')) : ''}</div>
+      </div>
+      <div class="drawer-section"><h4>最近一次测活依据</h4>
+        <div>${h && h.status ? statusPill(h.status) : ''}</div>
+        ${healthEvidenceHtml(h)}
       </div>
       ${kind === 'sources' ? `<div class="drawer-section"><h4>人工分类</h4>
         <div class="field"><label>内容形态</label><select id="dtMedia">${['text','audio','comic','video','file'].map(v => `<option value="${v}" ${((e.facets && e.facets.contentKind) || e.mediaType || 'text') === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
@@ -979,7 +1018,12 @@
         <div class="sub" style="margin-top:6px">停用/单条拉黑只影响发布，源仍在池里会被重采；删除进回收站也会被重采复活。<b>永久拉黑</b>会拦住采集与探寻入库，用于彻底清除失效源。</div>
       </div>`
     $('dtClose').onclick = () => { $('detailOverlay').style.display = 'none' }
-    const refresh = () => openDetail(kind, id)
+    const refresh = () => {
+      openDetail(kind, id)
+      // 抽屉写操作后同步刷新背后列表（与按钮所在视图一致），不重排/不改名
+      const reload = { sources: loadSources, subscriptions: loadSubs, rules: loadRules, tts: loadTts }[kind]
+      if (reload) reload()
+    }
     $('dtMark').onclick = async () => {
       const r = await api.poolMark({ kind, id, patch: { quality: $('dtQuality').value, note: $('dtNote').value.slice(0, 500) } })
       toast(r.ok ? '标注已保存' : ('失败：' + r.error)); if (r.ok) refresh()
@@ -1001,13 +1045,13 @@
       : '确认永久拉黑该网址并移除？该网址将无法再通过采集/探寻入库，可在黑名单管理里解除。', async () => {
         const r = await api.poolBlacklistRemove({ kind, id, scope })
         toast(r.ok ? ('已永久拉黑并移除：' + r.rule) : ('失败：' + r.error))
-        $('detailOverlay').style.display = 'none'; loadTrash(); loadGovOverview()
+        if (r.ok) { $('detailOverlay').style.display = 'none'; loadTrash(); loadGovOverview() }
       })
     if ($('dtPermHost')) $('dtPermHost').onclick = () => permHandler('host')
     if ($('dtPermUrl')) $('dtPermUrl').onclick = () => permHandler('url')
     $('dtDelete').onclick = () => govConfirm('确认删除「' + esc(name) + '」？会进回收站，可恢复；但注意下一轮重采可能把它抓回来，彻底清除请用「永久拉黑」。', async () => {
       const r = await api.poolDelete({ kind, id }); toast(r.ok ? '已删除，可在回收站恢复' : ('失败：' + r.error))
-      $('detailOverlay').style.display = 'none'; loadTrash(); loadGovOverview()
+      if (r.ok) { $('detailOverlay').style.display = 'none'; loadTrash(); loadGovOverview() }
     })
     if (kind === 'sources') {
       // 与「改分类」弹窗同口径：收集新分面 manual，直接传给 setCategory（bridge 会包一层 body.manual）
@@ -2105,6 +2149,37 @@
   }
   $('logReload').onclick = loadLogs
   $('logLevel').onchange = loadLogs
+  // 日志页「逐条测活证据」折叠区：默认收起，展开才拉接口；全只读、全 esc 转义
+  ;(() => {
+    const btn = $('logEvidenceToggle'), body = $('logEvidenceBody')
+    if (!btn || !body) return
+    let loaded = false
+    btn.onclick = async () => {
+      const open = body.style.display !== 'none'
+      body.style.display = open ? 'none' : 'block'
+      btn.setAttribute('aria-expanded', open ? 'false' : 'true')
+      btn.textContent = open ? '逐条测活证据 ▾' : '逐条测活证据 ▴'
+      if (open || loaded) return
+      loaded = true
+      body.innerHTML = '加载中…'
+      try {
+        const r = await api.healthEvidence()
+        if (!r || r.ok === false || !Array.isArray(r.items)) { body.innerHTML = '<div class="sub">暂无证据</div>'; return }
+        const byReason = (Array.isArray(r.byReason) ? r.byReason : []).filter(x => x && Number(x.count) > 0)
+        const reasonHtml = byReason.length
+          ? `<div class="sub" style="margin-bottom:8px">死因聚合：${byReason.map(x => `${esc(x.label || x.reason || '-')} ${Number(x.count) || 0}`).join(' · ')}</div>` : ''
+        const items = r.items.slice(0, 100).map(it => {
+          const head = `${esc(it.name || it.id || '(未命名)')} · <span class="badge gray">${esc(it.status || '-')}</span>`
+          const bits = []
+          if (it.failureReason) bits.push(`原因 ${esc(String(it.failureReason))}`)
+          if (it.checkedAt) bits.push(esc(fmtCheckedAt(it.checkedAt)))
+          if (it.detail) bits.push(esc(String(it.detail).slice(0, 160)))
+          return `<div style="padding:6px 0;border-bottom:1px solid var(--border)"><div>${head}</div><div class="sub" style="font-size:11px">${bits.join(' · ')}</div></div>`
+        }).join('')
+        body.innerHTML = reasonHtml + (items || '<div class="sub">暂无证据</div>')
+      } catch (_) { body.innerHTML = '<div class="sub">暂无证据</div>' }
+    }
+  })()
 
   // 首次加载当前 hash 视图的数据（前面 switchView 已处理 overview 之外；这里补一次确保 tab 渲染）
   const initial = (location.hash || '').slice(1) || 'overview'

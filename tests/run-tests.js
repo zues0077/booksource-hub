@@ -4941,6 +4941,85 @@ console.log('\n隐私防护:')
     }
   })
 
+  console.log('\n档3 测活证据（只读 + 脱敏）:')
+  t('computeHealthEvidence：默认排除 ok/weak，只留失败/异常；byReason 中文 label + 倒序 + 限200', () => {
+    const d = n => { const x = new Date(Date.now() - n * 86400000).toISOString().slice(0, 10).replace(/-/g, ''); return 'health-' + x + '.jsonl' }
+    const rows = [
+      { id: 'u1', name: 'A', status: 'ok', checkedAt: 100, detail: 'ok', evidence: null },                 // 排除
+      { id: 'u2', name: 'B', status: 'weak', checkedAt: 101, detail: 'weak', evidence: null },             // 排除
+      { id: 'u3', name: 'C', status: 'dead', checkedAt: 300, detail: '网络错误', evidence: { failureReason: 'network' } },
+      { id: 'u4', name: 'D', status: 'blocked', checkedAt: 200, detail: '反爬', evidence: { failureReason: 'anti_bot' } },
+      { id: 'u5', name: 'E', status: 'dead', checkedAt: 400, detail: '超时', evidence: { failureReason: 'timeout' } }
+    ]
+    const files = {}
+    files[d(0)] = rows.map(r => JSON.stringify(r)).join('\n')
+    const ctx = {
+      days: 7,
+      store: { dataPath: (...p) => p.join('/') },
+      fs: { existsSync: () => true, readdirSync: () => Object.keys(files), readFileSync: f => files[String(f).split('/').pop()] || '' },
+      path: { join: (...p) => p.join('/') }
+    }
+    const r = webAuth.computeHealthEvidence(ctx)
+    assert.equal(r.ok, true); assert.equal(r.kind, 'bookSource')
+    assert.equal(r.total, 3, '只留 3 条失败')
+    assert.equal(r.items.length, 3)
+    assert.deepEqual(r.items.map(x => x.id), ['u5', 'u3', 'u4'], '按 checkedAt 倒序 400/300/200')
+    assert.deepEqual(r.byStatus, { dead: 2, blocked: 1 })
+    const reasons = Object.fromEntries(r.byReason.map(x => [x.reason, x]))
+    assert.equal(reasons.network.label, '网络错误')
+    assert.equal(reasons.anti_bot.label, '反爬拦截')
+    assert.equal(reasons.timeout.count, 1)
+  })
+  t('computeHealthEvidence：snippet/detail/evidence 字符串里的内网 IP 全部脱敏（隐私红线）', () => {
+    const d = n => { const x = new Date(Date.now() - n * 86400000).toISOString().slice(0, 10).replace(/-/g, ''); return 'health-' + x + '.jsonl' }
+    const files = {}
+    files[d(0)] = JSON.stringify({
+      id: 'u1', name: '源(192.168.1.50)', status: 'dead', checkedAt: 500,
+      detail: '连接 192.168.1.50 失败',
+      evidence: { failureReason: 'network', snippet: '<div>server 192.168.1.50:8080 and 10.0.0.7 ok</div>', resolved: ['192.168.1.50', '8.8.8.8'] }
+    })
+    const ctx = {
+      store: { dataPath: (...p) => p.join('/') },
+      fs: { existsSync: () => true, readdirSync: () => Object.keys(files), readFileSync: f => files[String(f).split('/').pop()] || '' },
+      path: { join: (...p) => p.join('/') }
+    }
+    const r = webAuth.computeHealthEvidence(ctx)
+    const item = r.items[0]
+    assert.ok(!JSON.stringify(item).includes('192.168.'), '私网 IP 不出现在任何返回字段')
+    assert.ok(!JSON.stringify(item).includes('10.0.0.7'))
+    assert.ok(item.evidence.snippet.includes('<internal-ip>'), 'snippet 已脱敏')
+    assert.ok(item.evidence.resolved.includes('8.8.8.8'), '公网 IP 保留')
+    assert.ok(item.name.includes('<internal-ip>'), 'name 字段也脱敏')
+    assert.ok(item.detail.includes('<internal-ip>'), 'detail 脱敏')
+  })
+  t('computeHealthEvidence：无 health 目录返回空结构不抛', () => {
+    const r = webAuth.computeHealthEvidence({
+      store: { dataPath: () => '/x' }, fs: { existsSync: () => false }, path: { join: (...p) => p.join('/') }
+    })
+    assert.equal(r.ok, true); assert.equal(r.total, 0); assert.equal(r.items.length, 0)
+  })
+
+  t('computeHealthEvidence：failureReason 含私网 IP 时 byReason 与 items 都脱敏', () => {
+    const d = n => { const x = new Date(Date.now() - n * 86400000).toISOString().slice(0, 10).replace(/-/g, ''); return 'health-' + x + '.jsonl' }
+    const files = {}
+    files[d(0)] = JSON.stringify({
+      id: 'u1', name: 'E', status: 'dead', checkedAt: 600, detail: 'x',
+      evidence: { failureReason: 'network@192.168.1.50' }
+    })
+    const ctx = {
+      store: { dataPath: (...p) => p.join('/') },
+      fs: { existsSync: () => true, readdirSync: () => Object.keys(files), readFileSync: f => files[String(f).split('/').pop()] || '' },
+      path: { join: (...p) => p.join('/') }
+    }
+    const r = webAuth.computeHealthEvidence(ctx)
+    const all = JSON.stringify(r)
+    assert.ok(!all.includes('192.168.1.50'), '私网 IP 不出现在返回任何字段')
+    const reason = r.byReason[0].reason
+    assert.ok(reason.includes('<internal-ip>'), 'byReason.reason 已脱敏')
+    assert.equal(r.byReason[0].label, reason, '未知原因 label 回退到已脱敏的 reason')
+    assert.equal(r.items[0].failureReason, reason, 'items.failureReason 已脱敏')
+  })
+
   console.log(`\n结果: ${pass} 通过 / ${fail} 失败`)
   process.exit(fail ? 1 : 0)
 })()

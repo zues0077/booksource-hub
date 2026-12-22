@@ -86,6 +86,7 @@
     taskCancel: () => call('/api/task/cancel', { method: 'POST', body: {} }),
     statsPublishAccess: () => call('/api/stats/publish-access'),
     proxyHealth: () => call('/api/proxy/health'),
+    healthEvidence: () => call('/api/health/evidence'),
     changesSummary: () => call('/api/changes/summary'),
     trend: (params) => call('/api/trend' + (params ? ('?' + new URLSearchParams(params)) : '')),
     backupList: () => call('/api/backup/list'),
