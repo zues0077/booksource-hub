@@ -196,6 +196,77 @@ t('buildSearchRequest：根相对路径 /search/ 拼接', () => {
   const req = rule.buildSearchRequest({ bookSourceUrl: 'http://x.com', searchUrl: '/search/?q={{key}}' }, '剑来')
   assert.equal(req.url, 'http://x.com/search/?q=%E5%89%91%E6%9D%A5')
 })
+
+// ===== Legado Default 规则纯正则 P0（官方 AnalyzeByJSoupDomTest 对拍 + 生产高频） =====
+const LEG_HTML = '<div class="row"><span><a href="/posts/11946">Book title</a></span><span class="pull-right smaller-5"><a href="/users/456925">Author</a></span></div><p><a id="a">A</a><a id="b">B</a><a id="c">C</a></p>'
+const LEG_P = '<p><a id="a">A</a><a id="b">B</a><a id="c">C</a></p>'
+t('Legado方言：tag.span.0@tag.a.0@text → Book title', () => {
+  assert.equal(rule.cssSelect(LEG_HTML, 'tag.span.0@tag.a.0@text'), 'Book title')
+})
+t('Legado方言：class.pull-right smaller-5@text → Author', () => {
+  assert.equal(rule.cssSelect(LEG_HTML, 'class.pull-right smaller-5@text'), 'Author')
+})
+t('Legado方言：class.row@tag.span.0@tag.a.-1@href → /posts/11946', () => {
+  assert.equal(rule.cssSelect(LEG_HTML, 'class.row@tag.span.0@tag.a.-1@href'), '/posts/11946')
+})
+t('Legado方言：tag.a!0:2 → 排除0和2', () => {
+  // 官方样例转写把文本 A/B/C 写成小写 a/b/c；按 Legado 默认取 text 语义，实际文本为 B
+  assert.equal(rule.cssSelect(LEG_P, 'tag.a!0:2'), 'B')
+})
+t('Legado方言：tag.a!1 → 排除1', () => {
+  assert.deepEqual(rule.cssSelect(LEG_P, 'tag.a!1'), ['A', 'C'])
+})
+t('Legado方言：tag.a[-1,0] → 按索引给定顺序', () => {
+  assert.deepEqual(rule.cssSelect(LEG_P, 'tag.a[-1,0]'), ['C', 'A'])
+})
+t('Legado方言：tag.a[!0,-1] → 排除0和末位', () => {
+  assert.equal(rule.cssSelect(LEG_P, 'tag.a[!0,-1]'), 'B')
+})
+t('Legado方言：@css: 标记 unsupported，不按简单CSS乱抓', () => {
+  const r = rule.cssSelect(LEG_HTML, '@css:.row > span a')
+  assert.ok(r && r.__unsupported, '应返回 __unsupported，实际 ' + JSON.stringify(r))
+})
+t('Legado方言：生产高频 class.bookbox / class.even.0@tag.a@text / class.author@text', () => {
+  const book = '<table><tr class="head"><th>书名</th></tr><tr class="bookbox"><td><a href="/b/1">剑来</a></td></tr></table>'
+  const grid = '<div class="grid"><div class="even"><a href="/g/1">书一</a><span class="author">作者甲</span></div><div class="odd"><a href="/g/2">书二</a><span class="author">作者乙</span></div></div>'
+  assert.equal(rule.applyRule(book, 'class.bookbox'), '剑来')
+  assert.equal(rule.applyRule(book, 'class.bookbox', { asHtml: true }).includes('剑来'), true)
+  assert.equal(rule.applyRule(grid, 'class.even.0@tag.a@text'), '书一')
+  assert.deepEqual(rule.applyRule(grid, 'class.author@text'), ['作者甲', '作者乙'])
+})
+t('Legado方言：class.grid@tag.tr!0 跳表头', () => {
+  const grid = '<div class="grid"><table><tr class="head"><th>表头</th></tr><tr class="bookbox"><td><a href="/g/1">书一</a></td></tr></table></div>'
+  const rows = rule.applyRule(grid, 'class.grid@tag.tr!0', { asHtml: true })
+  assert.equal(rows, '<tr class="bookbox"><td><a href="/g/1">书一</a></td></tr>')
+})
+t('Legado方言：extractBookList 在行片段上跑字段规则（bookList/name/bookUrl）', () => {
+  const html = '<table><tr class="head"><th>书名</th></tr><tr class="bookbox"><td><a href="/b/1">剑来</a><span class="author">烽火</span></td></tr><tr class="bookbox"><td><a href="/b/2">诡秘</a><span class="author">爱潜水的乌贼</span></td></tr></table>'
+  const r = rule.extractBookList(html, { bookList: 'class.bookbox', name: 'tag.a@text', bookUrl: 'tag.a@href', author: 'class.author@text' })
+  assert.equal(r.unsupported, false)
+  assert.equal(r.items.length, 2, '旧引擎返回0条，新方言应提取2条')
+  assert.equal(r.items[0].name, '剑来')
+  assert.equal(r.items[0].bookUrl, '/b/1')
+  assert.equal(r.items[0].author, '烽火')
+  assert.equal(r.items[1].name, '诡秘')
+})
+t('行上下文专项：pickValue(html, tag.a@href, rowHTML) 只取 row 内链接', () => {
+  const row = '<a href="/only">x</a>'
+  const html = '<div><a href="/all1">a</a>' + row + '<a href="/all2">b</a></div>'
+  assert.equal(rule.pickValue(html, 'tag.a@href', row), '/only')
+})
+t('回归护栏：旧语法逐字节走原路径（.class/#id/裸tag/@text/@href/JSONPath）', () => {
+  const html = '<div class="item"><h3>剑来</h3><a href="/b/1">x</a></div>'
+  assert.equal(rule.cssSelect(html, 'h3@text'), '剑来')
+  assert.equal(rule.cssSelect(html, 'a@href'), '/b/1')
+  assert.equal(rule.cssSelect(html, '.item'), '剑来')
+  assert.deepEqual(rule.jsonPath({ data: { books: [{ name: 'A' }] } }, '$.data.books[*].name'), ['A'])
+  assert.equal(rule.isUnsupported('@js:java.ajax(x)'), true)
+})
+
+t('buildSearchRequest：根相对路径 /search/ 拼接', () => {
+  const req = rule.buildSearchRequest({ bookSourceUrl: 'http://x.com', searchUrl: '/search/?q={{key}}' }, '剑来')
+  assert.equal(req.url, 'http://x.com/search/?q=%E5%89%91%E6%9D%A5')
+})
 t('buildSearchRequest：不带 / 的 s.php 相对拼接', () => {
   const req = rule.buildSearchRequest({ bookSourceUrl: 'http://x.com', searchUrl: 's.php?q={{key}}' }, '剑来')
   assert.equal(req.url, 'http://x.com/s.php?q=%E5%89%91%E6%9D%A5')

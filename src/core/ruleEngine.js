@@ -54,8 +54,321 @@ function deepFind(obj, key) {
   return out.length === 1 ? out[0] : out
 }
 
+// ---------- Legado Default 规则纯正则方言（P0，零依赖） ----------
+// 只在规则含明确方言标志时走新分支；旧语法逐字节走原路径，保证不回归。
+// 只在规则含明确方言标志时走新分支；旧语法（.class/#id/裸tag/##regex##/JSONPath/$./@text/@href）逐字节走原路径。
+// 方言标志：选择器段以 tag./class./id./text./children 开头，或 @css:，或不含这些关键字但有显式索引后缀。
+// 注意：text 单独出现在末段取值（h3@text）是旧取值名，不算方言；须 text.X / text! / text[ / text: 才是方言选择器。
+function isLegadoDialect(e) {
+  const s = String(e || '').trim()
+  if (/^##.*##$/.test(s)) return false // 纯正则 ##regex##（含数字如 ##1.2##）不是方言
+  if (/^\$/.test(s)) return false // JSONPath 逐字节走原路径
+  return LEGADO_DIALECT_RE.test(s)
+}
+const LEGADO_DIALECT_RE = /(?:^|@)(?:tag\.|class\.|id\.|text(?:\.|:|!|\[)|children\b)|@css:|\[[!\-0-9:,]+\]|(?<![A-Za-z_])(?:[.!:]-?\d+)+/
+
+/** 极简 HTML 元素节点：{tag, attrs, text, children, parent}（零依赖，够 P0 方言用） */
+function parseHtmlDom(html) {
+  const s = String(html == null ? '' : html)
+  const root = { tag: '#root', attrs: {}, text: '', children: [], parent: null }
+  const stack = [root]
+  const VOID = new Set(['br', 'hr', 'img', 'input', 'meta', 'link', 'source', 'area', 'base', 'col', 'embed', 'param', 'track', 'wbr'])
+  const tokenRe = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\/?([A-Za-z][\w:-]*)([^>]*)>|([^<]+)/g
+  let m
+  while ((m = tokenRe.exec(s)) !== null) {
+    const tok = m[0]
+    if (tok.startsWith('<!--') || tok.startsWith('<![CDATA[')) continue
+    if (tok.startsWith('</')) {
+      const name = m[1].toLowerCase()
+      for (let i = stack.length - 1; i > 0; i--) {
+        if (stack[i].tag === name) { stack.length = i; break }
+      }
+      continue
+    }
+    if (tok.startsWith('<')) {
+      const tag = m[1].toLowerCase()
+      const attrs = {}
+      const attrRe = /([A-Za-z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g
+      let am
+      while ((am = attrRe.exec(m[2] || '')) !== null) attrs[am[1].toLowerCase()] = am[2] ?? am[3] ?? am[4] ?? ''
+      const node = { tag, attrs, text: '', children: [], parent: stack[stack.length - 1] }
+      node.parent.children.push(node)
+      if (!VOID.has(tag) && !/\/\s*$/.test(tok)) stack.push(node)
+      continue
+    }
+    // 文本节点：挂到当前栈顶元素的 text（保留层级归属）
+    const parent = stack[stack.length - 1]
+    parent.text += m[3]
+  }
+  return root
+}
+
+function descendants(nodes) {
+  const out = []
+  const walk = n => { for (const c of n.children || []) { out.push(c); walk(c) } }
+  for (const n of nodes) walk(n)
+  return out
+}
+/** 匹配单段 Default 规则选择器（不含索引后缀），返回当前元素集合的后代匹配集合（对齐 JSoup getElementsBy*） */
+function selectDefaultStep(nodes, sel) {
+  const out = []
+  const push = n => { if (n && n.tag !== '#root' && !out.includes(n)) out.push(n) }
+  const selTrim = String(sel || '').trim()
+  if (!selTrim || selTrim.toLowerCase() === 'children') {
+    for (const n of nodes) for (const c of n.children) push(c)
+    return out
+  }
+  const lower = selTrim.toLowerCase()
+  const pool = descendants(nodes)
+  if (lower.startsWith('tag.')) {
+    const want = selTrim.slice(4).trim().toLowerCase()
+    for (const c of pool) if (c.tag === want) push(c)
+    return out
+  }
+  if (lower.startsWith('class.')) {
+    const wants = selTrim.slice(6).trim().toLowerCase().split(/\s+/).filter(Boolean)
+    for (const c of pool) {
+      const cls = String(c.attrs.class || '').toLowerCase().split(/\s+/).filter(Boolean)
+      if (wants.length && wants.every(w => cls.includes(w))) push(c)
+    }
+    return out
+  }
+  if (lower.startsWith('id.')) {
+    const want = selTrim.slice(3).trim().toLowerCase()
+    for (const c of pool) if (String(c.attrs.id || '').toLowerCase() === want) push(c)
+    return out
+  }
+  if (lower.startsWith('text.')) {
+    const want = selTrim.slice(5).trim().toLowerCase()
+    for (const c of pool) if (ownText(c).toLowerCase().includes(want)) push(c)
+    return out
+  }
+  // 未知选择器：不猜测，返回空
+  return out
+}
+
+function ownText(n) {
+  if (!n) return ''
+  return String(n.text || '').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim()
+}
+function nodeAllText(n) {
+  if (!n) return ''
+  let t = ownText(n)
+  for (const c of n.children) t += ' ' + nodeAllText(c)
+  return t.replace(/\s+/g, ' ').trim()
+}
+
+/**
+ * 解析 Legado 索引后缀：.N / !N / :n1:n2 / [i,i] / [!i,i] / [a:b:step] / [-1:0]
+ * Legado 索引是「当前匹配集合上的第 n 个」，0-based，负索引倒数；越界忽略、去重保序。
+ * 先剥离末尾索引后缀，再按空白拆出选择器主体（如 "tag.span.0" → 主体 "tag.span"，索引 [0]）。
+ * @returns {{selectors:string[], indexes:object|null, exclude:boolean}}
+ */
+function parseLegadoSelector(sel) {
+  let s = String(sel || '').trim()
+  let indexes = null
+  let exclude = false
+  // 方括号索引：[!0,-1] / [-1,0] / [0:3:2]
+  const br = s.match(/\[([!\-\d:,]+)\]\s*$/)
+  if (br) {
+    s = s.slice(0, br.index).trim()
+    const body = br[1]
+    exclude = body.startsWith('!')
+    const inner = exclude ? body.slice(1) : body
+    if (inner.includes(':')) {
+      const seg = inner.split(':').map(x => x === '' ? '' : Number(x))
+      const a = seg[0], b = seg[1], step = Number.isFinite(seg[2]) && seg[2] !== 0 ? seg[2] : 1
+      return { selectors: s ? s.split(/\s+/) : [], indexes: { slice: [a, b, step] }, exclude }
+    }
+    indexes = inner.split(',').map(x => Number(x)).filter(Number.isFinite)
+    return { selectors: s ? s.split(/\s+/) : [], indexes, exclude }
+  }
+  // 索引后缀（单个或多个连续）：.N / !N / .N.M / !0:2
+  // 注意选择器本身含 tag./class./id./text. 这些点号后跟字母，不会被匹配
+  const idxTailRe = /((?:[.!:]-?\d+)+)\s*$/
+  const im = s.match(idxTailRe)
+  if (im) {
+    s = s.slice(0, im.index).trim()
+    const tail = im[1]
+    exclude = tail.startsWith('!')
+    const tokens = tail.match(/[.!:]-?\d+/g) || []
+    indexes = []
+    for (const tk of tokens) {
+      const n = Number(tk.slice(1))
+      if (!indexes.includes(n)) indexes.push(n)
+    }
+    return { selectors: s ? s.split(/\s+/) : [], indexes, exclude }
+  }
+  return { selectors: s ? s.split(/\s+/) : [], indexes: null, exclude }
+}
+
+/** 按索引规则筛选元素集合（0-based、负索引、越界忽略、去重保序） */
+function applyLegadoIndexes(nodes, spec) {
+  if (!spec || spec.indexes == null) return nodes
+  const len = nodes.length
+  const resolve = n => n < 0 ? len + n : n
+  let idxs = []
+  if (spec.indexes && spec.indexes.slice && !Array.isArray(spec.indexes) && Array.isArray(spec.indexes.slice)) {
+    const [a, b, step] = spec.indexes.slice
+    const start = a === '' ? 0 : resolve(a)
+    const end = b === '' ? len : resolve(b)
+    for (let i = Math.max(0, start); i < Math.min(len, end); i += step) idxs.push(i)
+  } else {
+    for (const raw of spec.indexes) {
+      const i = resolve(raw)
+      if (i >= 0 && i < len) idxs.push(i)
+    }
+  }
+  if (spec.exclude) {
+    const drop = new Set(idxs)
+    return nodes.filter((_, i) => !drop.has(i))
+  }
+  const out = []
+  const seen = new Set()
+  for (const i of idxs) { if (!seen.has(i) && nodes[i]) { seen.add(i); out.push(nodes[i]) } }
+  return out
+}
+
+/** 从 HTML 片段拼回 HTML 字符串（书单行片段用） */
+function nodeHtml(n) {
+  if (!n) return ''
+  if (n.tag === '#root') return n.children.map(nodeHtml).join('')
+  const attrs = Object.entries(n.attrs || {}).map(([k, v]) => ` ${k}="${String(v).replace(/"/g, '&quot;')}"`).join('')
+  if (VOID_TAGS.has(n.tag)) return `<${n.tag}${attrs}>`
+  let inner = String(n.text || '')
+  for (const c of n.children) inner += nodeHtml(c)
+  return `<${n.tag}${attrs}>${inner}</${n.tag}>`
+}
+const VOID_TAGS = new Set(['br', 'hr', 'img', 'input', 'meta', 'link', 'source', 'area', 'base', 'col', 'embed', 'param', 'track', 'wbr'])
+
+/** 按 @ 切分 Default 规则（跳过 []/() 平衡组和 ##正则##），前 n-1 段作用于元素集合，最后一段取值 */
+function splitLegadoSteps(expr) {
+  const parts = []
+  let cur = '', depth = 0, inRegex = false
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i]
+    if (expr.slice(i, i + 2) === '##') { inRegex = !inRegex; cur += '##'; i++; continue }
+    if (!inRegex) {
+      if (ch === '[' || ch === '(') depth++
+      else if (ch === ']' || ch === ')') depth = Math.max(0, depth - 1)
+      if (ch === '@' && depth === 0) { parts.push(cur); cur = ''; continue }
+    }
+    cur += ch
+  }
+  parts.push(cur)
+  return parts
+}
+
+/** 尾段取值：text/textNodes/ownText/html/all/其它=属性名 */
+function legadoValueFromNode(node, finalExpr) {
+  const e = String(finalExpr || 'text').trim().toLowerCase()
+  if (e === 'text' || e === 'textnodes' || e === 'texts') return nodeAllText(node)
+  if (e === 'owntext') return ownText(node)
+  if (e === 'html' || e === 'outerhtml') return nodeHtml(node)
+  if (e === 'all' || e === '') return nodeHtml(node)
+  return node.attrs && node.attrs[e] != null ? node.attrs[e] : ''
+}
+
+/** 求值一条不含连接符的 Legado Default 规则（在给定 HTML 或 DOM 根上） */
+function evalLegadoSingle(htmlOrRoot, expr, opts = {}) {
+  let e = String(expr || '').trim().replace(/^@+/, '')
+  // @css: Complex CSS 本批不支持
+  if (/^css:/i.test(e)) return { __unsupported: expr }
+  // 尾段 ##正则##替换（可选 ### 仅首个）
+  let replaceSpec = null
+  const rg = e.match(/##([^#]+)##(?:###|\s*$)/)
+  if (rg) { replaceSpec = rg[1]; e = e.slice(0, rg.index).trim() }
+
+  const root = htmlOrRoot && htmlOrRoot.__domRoot ? htmlOrRoot.__domRoot : parseHtmlDom(htmlOrRoot)
+  const steps = splitLegadoSteps(e)
+  let nodes = [root]
+  // 前 n-1 段逐级作用于元素集合
+  for (let i = 0; i < steps.length - 1; i++) {
+    const raw = steps[i].trim()
+    if (!raw) continue
+    const parsed = parseLegadoSelector(raw)
+    let next = []
+    for (const p of parsed.selectors) next = next.concat(selectDefaultStep(nodes, p))
+    nodes = applyLegadoIndexes(next, parsed)
+    if (!nodes.length) break
+  }
+  // 最后一段：纯取值名（text/href/...）直接从当前集合取值；含选择器/索引则先筛元素再取文本。
+  // 注意不带 @ 的单段规则如 "tag.a!0:2"：steps 只有一段，此时 nodes 仍是 [root]，需先跑选择器。
+  const finalRaw = steps[steps.length - 1].trim()
+  const isPureValue = /^(?:text|textnodes|texts|owntext|html|outerhtml|all|[a-z][\w-]*)$/i.test(finalRaw)
+    && !/^(?:tag|class|id|text|children)[.:!\[]/.test(finalRaw)
+    && !/[.!:\[]/.test(finalRaw)
+  if (steps.length > 1 && isPureValue) {
+    const vals = nodes.map(n => legadoValueFromNode(n, finalRaw)).filter(v => v !== '')
+    return vals.length === 1 ? vals[0] : vals
+  }
+  const parsedFinal = parseLegadoSelector(finalRaw)
+  let finalNodes = []
+  for (const p of parsedFinal.selectors) finalNodes = finalNodes.concat(selectDefaultStep(nodes, p))
+  finalNodes = applyLegadoIndexes(finalNodes, parsedFinal)
+  // 单段/选择器末段规则：bookList 场景(asHtml)返回行 HTML 片段供字段规则求值；
+  // 普通取值场景取元素全部文本（含后代）。若末段是纯取值名且 steps=1 则按属性值取。
+  const vals = finalNodes.map(n => isPureValue ? legadoValueFromNode(n, finalRaw) : (opts.asHtml ? nodeHtml(n) : nodeAllText(n)))
+  return vals.length === 1 ? vals[0] : vals
+}
+
+/** Legado 复合连接符：&& 合并、|| 取首个非空、%% 交错（切分跳过 []/() 平衡组） */
+function splitLegadoConnectors(expr) {
+  const out = []
+  let cur = '', depth = 0
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i]
+    if (ch === '[' || ch === '(') depth++
+    else if (ch === ']' || ch === ')') depth = Math.max(0, depth - 1)
+    const two = expr.slice(i, i + 2)
+    if (depth === 0 && (two === '&&' || two === '||' || two === '%%')) {
+      out.push({ op: two, expr: cur }); cur = ''; i++; continue
+    }
+    cur += ch
+  }
+  out.push({ op: null, expr: cur })
+  return out
+}
+
+function toArr(v) { return v == null ? [] : (Array.isArray(v) ? v : [v]) }
+
+/** Legado 方言总入口；非方言返回 undefined 以便原路径逐字节处理 */
+function evalLegadoDialect(html, expr, opts = {}) {
+  const e = String(expr || '').trim()
+  if (!isLegadoDialect(e)) return undefined
+  const segs = splitLegadoConnectors(e)
+  if (segs.length === 1) {
+    if (/^css:/i.test(segs[0].expr.trim().replace(/^@+/, ''))) return { __unsupported: expr }
+    return evalLegadoSingle(html, segs[0].expr, opts)
+  }
+  const op = segs[0].op
+  if (op === '||') {
+    for (const s of segs) {
+      if (s.expr == null) continue
+      const v = evalLegadoSingle(html, s.expr, opts)
+      if (v && !(v && v.__unsupported)) return v
+    }
+    return []
+  }
+  if (op === '&&') {
+    const vals = segs.filter(s => s.expr != null).map(s => toArr(evalLegadoSingle(html, s.expr, opts))).flat()
+    return vals.length === 1 ? vals[0] : vals
+  }
+  if (op === '%%') {
+    const arrays = segs.filter(s => s.expr != null).map(s => toArr(evalLegadoSingle(html, s.expr, opts)))
+    const out = []
+    const max = Math.max(0, ...arrays.map(a => a.length))
+    for (let i = 0; i < max; i++) for (const a of arrays) if (a[i] !== undefined) out.push(a[i])
+    return out.length === 1 ? out[0] : out
+  }
+  return undefined
+}
+
 /** CSS 极简选择器：.class / tag / #id / a[attr] —— 用正则从 HTML 里粗提取 */
-function cssSelect(html, expr) {
+function cssSelect(html, expr, opts = {}) {
+  // Legado Default 方言 P0：只在含明确方言标志时走新分支，旧语法逐字节走原路径
+  const dialect = isLegadoDialect(expr) ? evalLegadoDialect(html, expr, opts) : undefined
+  if (dialect !== undefined) return dialect
   // 形如 ".book-name@text" / "a@href" / "div.item h3@text"
   const at = expr.lastIndexOf('@')
   let selector = expr, attr = 'text'
@@ -114,7 +427,7 @@ function evalOne(text, expr, opts = {}) {
       return out.length === 1 ? out[0] : out
     } catch (err) { return undefined }
   }
-  return cssSelect(text, e)
+  return cssSelect(text, e, opts)
 }
 
 /**
@@ -174,15 +487,23 @@ function applyRule(text, expr, opts = {}) {
  */
 function extractBookList(text, ruleSearch) {
   const rr = typeof ruleSearch === 'string' ? safeParseObj(ruleSearch) : (ruleSearch || {})
-  let listRaw = applyRule(text, rr.bookList || rr.bookListCss || rr.bookListXPath)
+  const bookListExpr = rr.bookList || rr.bookListCss || rr.bookListXPath
+  const isDialectList = isLegadoDialect(String(bookListExpr || ''))
+  let listRaw = applyRule(text, bookListExpr, isDialectList ? { asHtml: true } : {})
   if (!listRaw || listRaw.__unsupported) return { items: [], unsupported: !!(listRaw && listRaw.__unsupported) }
 
   let rows = Array.isArray(listRaw) ? listRaw : [listRaw]
-  // 如果 listRaw 是对象数组，直接当行；如果是 URL 数组，则每项当 bookUrl
+  // 方言 bookList 且返回 HTML 片段数组：在行片段上跑字段规则拼 item（旧语法/JSON 路径逐字节不变）
+  const htmlRows = isDialectList && rows.some(r0 => typeof r0 === 'string' && /<[^>]+>/.test(r0))
   const items = []
   for (const row of rows) {
     let name, bookUrl, intro, author
-    if (typeof row === 'string') {
+    if (htmlRows && typeof row === 'string' && /<[^>]+>/.test(row)) {
+      name = pick(row, applyRuleObj(row, rr.name, row))
+      bookUrl = pick(row, applyRuleObj(row, rr.bookUrl, row))
+      intro = pick(row, applyRuleObj(row, rr.intro, row))
+      author = pick(row, applyRuleObj(row, rr.author, row))
+    } else if (typeof row === 'string') {
       bookUrl = row
       name = ''
     } else if (row && typeof row === 'object') {
@@ -222,6 +543,12 @@ function applyRuleObj(text, expr, row) {
     return evalOne(text, e.replace(/^@+/, ''))
   }
   if (/^[A-Za-z_][\w]*$/.test(e)) return r[e]
+  // Legado 方言字段规则必须在 row HTML 片段上求值，避免 tag.a@href 抓全页；
+  // 仅方言规则走此分支，旧语法（.class/#id/裸tag/##regex##/JSONPath）逐字节走原路径。
+  if (isLegadoDialect(e) && row != null && typeof row === 'string' && /<[^>]+>/.test(row)) {
+    const v = applyRule(row, e)
+    if (v !== undefined && !(v && v.__unsupported)) return v
+  }
   return applyRule(text, e)
 }
 function pick(row, v) {
@@ -280,5 +607,6 @@ function buildSearchRequest(source, keyword, page = 1) {
 module.exports = {
   jsonPath, cssSelect, evalOne, applyRule, extractBookList,
   buildSearchRequest, isUnsupported, isPureJsSearchUrl, isJson, stripTags, deepFind,
+  evalLegadoDialect,
   pickValue: applyRuleObj
 }
