@@ -237,8 +237,44 @@ t('Legado方言：tag.a[2:0:-1] → 显式负步长', () => {
 t('Legado方言：tag.a.2.0 → 多点索引按数值升序', () => {
   assert.deepEqual(rule.cssSelect(LEG_P, 'tag.a.2.0'), ['A', 'C'])
 })
-t('Legado方言：@css: 标记 unsupported，不按简单CSS乱抓', () => {
-  const r = rule.cssSelect(LEG_HTML, '@css:.row > span a')
+t('Legado方言：@css: 简单CSS子集复合用例（取值尾段/组合器/伪类/并集/属性）', () => {
+  const H = '<div class="container"><div class="item"><a class="name" href="/b/1">剑来</a><span class="author">烽火</span></div><div class="item"><a class="name" href="/b/2">诡秘</a></div></div><div class="namelist"><a href="/x/1">x1</a><a href="/x/2">x2</a></div><div class="grp"><p class="a">甲</p><p class="b">乙</p></div><ul><li>一</li><li>二</li><li>三</li></ul>'
+  assert.deepEqual(rule.cssSelect(H, '@css:.name@text'), ['剑来', '诡秘'])
+  assert.deepEqual(rule.cssSelect(H, '@css:.namelist>a@href'), ['/x/1', '/x/2'])
+  assert.deepEqual(rule.cssSelect(H, '@css:div.container div.item'), ['剑来 烽火', '诡秘'])
+  assert.equal(rule.cssSelect(H, '@css:.grp p:first-child@text'), '甲')
+  assert.equal(rule.cssSelect(H, '@css:li:nth-child(2)@text'), '二')
+  assert.deepEqual(rule.cssSelect(H, '@css:.a,.b'), ['甲', '乙'])
+  assert.deepEqual(rule.cssSelect(H, '@css:[href]@href'), ['/b/1', '/b/2', '/x/1', '/x/2'])
+  // bookList 场景：@css: 直接取元素集合，opts.asHtml 返回行 HTML 片段
+  const rows = rule.applyRule(H, '@css:.item', { asHtml: true })
+  assert.equal(rows.length, 2)
+  assert.ok(rows[0].includes('剑来') && rows[1].includes('诡秘'))
+})
+t('Legado方言：@css: 复杂伪类 :has( / :eq( / :contains( 一律 unsupported，不误判死源', () => {
+  assert.ok(rule.cssSelect(LEG_HTML, '@css:.row:has(a)').__unsupported)
+  assert.ok(rule.cssSelect(LEG_HTML, '@css:li:eq(0)').__unsupported)
+  assert.ok(rule.cssSelect(LEG_HTML, '@css:.item:contains(剑来)').__unsupported)
+  assert.ok(rule.cssSelect(LEG_HTML, '@css:.item:not(.x)').__unsupported)
+  const r = rule.extractBookList(LEG_HTML, { bookList: '@css:.row:has(a)', name: 'tag.a@text' })
+  assert.equal(r.unsupported, true)
+  assert.deepEqual(r.items, [])
+})
+t('Legado方言：|| 复合分支 unsupported 传播（全 unsupported / 混合）', () => {
+  const H = '<p class="b">乙</p>'
+  const allBad = rule.cssSelect(H, '@css:a:has(x)||@css:b:eq(0)')
+  assert.ok(allBad && allBad.__unsupported, '全 unsupported 应整体 unsupported，实际 ' + JSON.stringify(allBad))
+  const mixed = rule.cssSelect(H, '@css:a:has(x)||@css:.b@text')
+  assert.ok(mixed && mixed.__unsupported, '混合也应整体 unsupported，实际 ' + JSON.stringify(mixed))
+  const r = rule.extractBookList(H, { bookList: '@css:a:has(x)||@css:.b@text', name: 'tag.a@text' })
+  assert.equal(r.unsupported, true)
+  assert.deepEqual(r.items, [])
+})
+t('Legado方言：@css:.row > span a → 简单CSS可解析，取到两处链接文本', () => {
+  assert.deepEqual(rule.cssSelect(LEG_HTML, '@css:.row > span a'), ['Book title', 'Author'])
+})
+t('Legado方言：@css:.row:has(a) → 复杂伪类保持 unsupported', () => {
+  const r = rule.cssSelect(LEG_HTML, '@css:.row:has(a)')
   assert.ok(r && r.__unsupported, '应返回 __unsupported，实际 ' + JSON.stringify(r))
 })
 t('Legado方言：生产高频 class.bookbox / class.even.0@tag.a@text / class.author@text', () => {

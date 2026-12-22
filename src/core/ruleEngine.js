@@ -282,11 +282,210 @@ function legadoValueFromNode(node, finalExpr) {
   return node.attrs && node.attrs[e] != null ? node.attrs[e] : ''
 }
 
+/**
+ * @css: 零依赖简单 CSS 子集求值（复用 parseHtmlDom DOM 树）。
+ * 支持：.class / #id / tag / tag.class / .a.b / [attr] / [attr=val]；
+ *       组合器 空格后代 / > 直接子 / + 相邻兄弟 / ~ 兄弟 / , 并集；
+ *       简单伪类 :first-child / :last-child / :nth-child(n) / :root。
+ * 严格红线：任何超出子集（:has( / :eq( / :contains( / :not( / 解析失败等）立即返回 {__unsupported}，
+ * 绝不把「看不懂」当成「没有匹配」返回 []，以免下游把源误判 empty_result/死源。
+ */
+const CSS_UNSUPPORTED_PSEUDO_RE = /:(?!first-child\b|last-child\b|nth-child\b|root\b)[A-Za-z_-]/i
+
+function evalCssSimple(html, cssExpr, opts = {}) {
+  let raw = String(cssExpr || '').trim().replace(/^@+/, '')
+  if (/^css:/i.test(raw)) raw = raw.replace(/^css:/i, '').trim()
+  if (!raw) return { __unsupported: raw }
+  // 任何未实现伪类 / 非法括号立即 unsupported（允许属性选择器 [attr=val] 与 :nth-child(n) 的括号）
+  const stripped = raw.replace(/\[[^\]]*\]/g, '').replace(/:nth-child\(\s*-?\d+\s*\)/gi, '')
+  if (CSS_UNSUPPORTED_PSEUDO_RE.test(stripped) || /[(){}[\]]/.test(stripped)) return { __unsupported: raw }
+
+  // 按最后一个 @ 拆选择器与取值尾段（@css: 前缀已由调用方去掉）
+  let selector = raw, tail = ''
+  const at = raw.lastIndexOf('@')
+  if (at > 0) { selector = raw.slice(0, at).trim(); tail = raw.slice(at + 1).trim() }
+  if (!selector) return { __unsupported: raw }
+
+  // 复合选择器解析（逗号并集 → 组合器序列 → 简单选择器）
+  let groups
+  try { groups = parseCssSelectorList(selector) }
+  catch (e) { return { __unsupported: raw } }
+  if (!groups) return { __unsupported: raw }
+
+  const root = html && html.__domRoot ? html.__domRoot : parseHtmlDom(html)
+  const matched = []
+  for (const seq of groups) {
+    let cur = [root]
+    for (const item of seq) {
+      if (item.comb === ' ') {
+        const pool = descendants(cur)
+        cur = pool.filter(n => cssMatchesSimple(n, item.sel))
+      } else if (item.comb === '>') {
+        const pool = []
+        for (const n of cur) for (const c of n.children || []) pool.push(c)
+        cur = pool.filter(n => cssMatchesSimple(n, item.sel))
+      } else if (item.comb === '+' || item.comb === '~') {
+        const pool = []
+        for (const n of cur) {
+          const sibs = (n.parent && n.parent.children) || []
+          const idx = sibs.indexOf(n)
+          if (idx < 0) continue
+          if (item.comb === '+') { if (sibs[idx + 1]) pool.push(sibs[idx + 1]) }
+          else for (let j = idx + 1; j < sibs.length; j++) pool.push(sibs[j])
+        }
+        cur = pool.filter(n => cssMatchesSimple(n, item.sel))
+      }
+    }
+    for (const n of cur) if (n && n.tag !== '#root' && !matched.includes(n)) matched.push(n)
+  }
+  if (opts.asHtml) return matched.length === 1 ? nodeHtml(matched[0]) : matched.map(nodeHtml)
+  const vals = matched.map(n => tail ? legadoValueFromNode(n, tail) : nodeAllText(n))
+  return vals.length === 1 ? vals[0] : vals
+}
+
+/** 解析逗号并集 + 组合器序列；语法超出子集抛错（由调用方转 __unsupported） */
+function parseCssSelectorList(selector) {
+  const groups = []
+  for (const part of splitCssTop(selector, ',')) {
+    const s = part.trim()
+    if (!s) throw new Error('empty selector')
+    const seq = []
+    const tokens = tokenizeCssCombinators(s)
+    for (let i = 0; i < tokens.length; i++) {
+      const cs = tokens[i].sel.trim()
+      if (!cs) throw new Error('empty compound')
+      validateCssSimple(cs)
+      // tokens[i].comb 表示「tokens[i] 与前一段之间」的组合器，故用于第 i 段自身（i=0 恒为空格）
+      seq.push({ comb: i === 0 ? ' ' : tokens[i].comb, sel: cs })
+    }
+    if (!seq.length) throw new Error('no compound')
+    groups.push(seq)
+  }
+  return groups.length ? groups : null
+}
+
+/** 按顶层分隔符切分（跳过 [] 属性内） */
+function splitCssTop(s, sep) {
+  const out = []
+  let cur = '', depth = 0
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]
+    if (ch === '[') depth++
+    else if (ch === ']') depth--
+    if (depth < 0) throw new Error('unbalanced ]')
+    if (ch === sep && depth === 0) { out.push(cur); cur = ''; continue }
+    cur += ch
+  }
+  if (depth !== 0) throw new Error('unbalanced [')
+  out.push(cur)
+  return out
+}
+
+/** 拆组合器：返回 [{sel, comb}]，comb 为「该段与前一段之间的组合器」 */
+function tokenizeCssCombinators(s) {
+  const parts = []
+  let cur = ''
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]
+    if (ch === '[') {
+      const end = s.indexOf(']', i)
+      if (end < 0) throw new Error('unclosed [')
+      cur += s.slice(i, end + 1); i = end; continue
+    }
+    if (ch === '>' || ch === '+' || ch === '~') {
+      if (cur.trim()) parts.push({ type: 'sel', val: cur.trim() })
+      cur = ''
+      parts.push({ type: 'comb', val: ch })
+      continue
+    }
+    if (/\s/.test(ch)) {
+      if (cur.trim()) { parts.push({ type: 'sel', val: cur.trim() }); cur = '' }
+      continue
+    }
+    cur += ch
+  }
+  if (cur.trim()) parts.push({ type: 'sel', val: cur.trim() })
+  const out = []
+  let pending = ' '
+  for (const p of parts) {
+    if (p.type === 'comb') pending = p.val
+    else { out.push({ sel: p.val, comb: pending }); pending = ' ' }
+  }
+  return out
+}
+
+/** 校验单个简单选择器：只允许白名单，其余（含未实现伪类）抛错 */
+function validateCssSimple(cs) {
+  if (CSS_UNSUPPORTED_PSEUDO_RE.test(cs)) throw new Error('unsupported pseudo')
+  // 属性选择器单独校验
+  const attrs = cs.match(/\[[^\]]*\]/g) || []
+  for (const a of attrs) {
+    if (!/^\[\s*[A-Za-z_:][\w:.-]*\s*(?:=\s*['"]?[^'"\]]*['"]?)?\s*\]$/.test(a)) throw new Error('invalid attr')
+  }
+  const pseudo = cs.match(/:(?:first-child|last-child|nth-child\(\s*-?\d+\s*\)|root)\b/gi) || []
+  const base = cs.replace(/\[[^\]]*\]/g, '').replace(/:(?:first-child|last-child|nth-child\(\s*-?\d+\s*\)|root)(?![A-Za-z0-9_-])/gi, '').trim()
+  if (/[(){}[\]@>+,~:]/.test(base)) throw new Error('invalid char')
+  // 允许 base 为空（纯属性或纯伪类选择器，如 [href] / :first-child）
+  if (base && !/^(?:\*|[A-Za-z][\w-]*(?:\.[A-Za-z_-][\w-]*)*|[.#][A-Za-z_-][\w-]*(?:\.[A-Za-z_-][\w-]*)*)$/.test(base))
+    throw new Error('invalid compound')
+  if (pseudo.length && !attrs.length && !base && pseudo.length > 1) throw new Error('unsupported pseudo combo')
+}
+
+/** 判断单个元素是否匹配简单选择器（白名单内） */
+function cssMatchesSimple(node, cs) {
+  const pseudo = cs.match(/:(first-child|last-child|nth-child\(\s*(-?\d+)\s*\)|root)(?![A-Za-z0-9_-])/g) || []
+  const attrPart = cs.match(/\[([^\]]+)\]/g) || []
+  let base = cs.replace(/\[[^\]]*\]/g, '').replace(/:(?:first-child|last-child|nth-child\(\s*-?\d+\s*\)|root)(?![A-Za-z0-9_-])/gi, '')
+  base = base.trim()
+  if (base && base !== '*') {
+    let tag = '', ids = [], classes = []
+    if (base.startsWith('#')) {
+      const m = base.match(/^#([A-Za-z_-][\w-]*)/)
+      if (!m) return false
+      ids.push(m[1].toLowerCase()); base = base.slice(m[0].length)
+    }
+    for (const c of base.match(/\.[A-Za-z_-][\w-]*/g) || []) classes.push(c.slice(1).toLowerCase())
+    let rest = base.replace(/\.[A-Za-z_-][\w-]*/g, '')
+    if (rest) tag = rest.toLowerCase()
+    if (tag && tag !== '*' && node.tag !== tag) return false
+    if (ids.length && String(node.attrs.id || '').toLowerCase() !== ids[0]) return false
+    const nodeCls = String(node.attrs.class || '').toLowerCase().split(/\s+/).filter(Boolean)
+    if (classes.length && !classes.every(c => nodeCls.includes(c))) return false
+  }
+  for (const a of attrPart) {
+    const m = a.match(/^\[\s*([A-Za-z_:][\w:.-]*)\s*(?:=\s*['"]?([^'"\]]*)['"]?)?\s*\]$/)
+    if (!m) return false
+    const v = node.attrs[m[1].toLowerCase()]
+    if (v == null) return false
+    if (m[2] !== undefined && String(v) !== m[2]) return false
+  }
+  for (const p of pseudo) {
+    const sibs = (node.parent && node.parent.children) || []
+    if (p === ':root') { if (node.parent && node.parent.tag !== '#root') return false }
+    else if (p === ':first-child') { if (sibs[0] !== node) return false }
+    else if (p === ':last-child') { if (sibs[sibs.length - 1] !== node) return false }
+    else {
+      const m = p.match(/:nth-child\(\s*(-?\d+)\s*\)/)
+      if (m) {
+        const n = Number(m[1]) // CSS 1-based
+        const idx = sibs.indexOf(node) + 1
+        if (idx !== (n < 0 ? sibs.length + 1 + n : n)) return false
+      }
+    }
+  }
+  return true
+}
+
 /** 求值一条不含连接符的 Legado Default 规则（在给定 HTML 或 DOM 根上） */
 function evalLegadoSingle(htmlOrRoot, expr, opts = {}) {
   let e = String(expr || '').trim().replace(/^@+/, '')
-  // @css: Complex CSS 本批不支持
-  if (/^css:/i.test(e)) return { __unsupported: expr }
+  // @css: 简单 CSS 子集：按最后一个 @ 拆尾段，整体交 evalCssSimple（不走 Legado 分步）
+  if (/^css:/i.test(e)) {
+    const at = e.lastIndexOf('@')
+    const cssPart = at > 0 ? e.slice(0, at) : e
+    const tail = at > 0 ? e.slice(at + 1) : ''
+    return evalCssSimple(htmlOrRoot, cssPart.replace(/^css:/i, '') + (tail ? '@' + tail : ''), opts)
+  }
   // 尾段 ##正则##替换（可选 ### 仅首个）
   let replaceSpec = null
   const rg = e.match(/##([^#]+)##(?:###|\s*$)/)
@@ -351,24 +550,25 @@ function evalLegadoDialect(html, expr, opts = {}) {
   if (!isLegadoDialect(e)) return undefined
   const segs = splitLegadoConnectors(e)
   if (segs.length === 1) {
-    if (/^css:/i.test(segs[0].expr.trim().replace(/^@+/, ''))) return { __unsupported: expr }
     return evalLegadoSingle(html, segs[0].expr, opts)
   }
   const op = segs[0].op
   if (op === '||') {
-    for (const s of segs) {
-      if (s.expr == null) continue
-      const v = evalLegadoSingle(html, s.expr, opts)
-      if (v && !(v && v.__unsupported)) return v
-    }
+    const parts = segs.filter(s => s.expr != null).map(s => evalLegadoSingle(html, s.expr, opts))
+    if (parts.some(v => v && v.__unsupported)) return { __unsupported: expr }
+    for (const v of parts) if (v !== '' && v != null && toArr(v).length) return v
     return []
   }
   if (op === '&&') {
-    const vals = segs.filter(s => s.expr != null).map(s => toArr(evalLegadoSingle(html, s.expr, opts))).flat()
+    const parts = segs.filter(s => s.expr != null).map(s => evalLegadoSingle(html, s.expr, opts))
+    if (parts.some(v => v && v.__unsupported)) return { __unsupported: expr }
+    const vals = parts.map(toArr).flat()
     return vals.length === 1 ? vals[0] : vals
   }
   if (op === '%%') {
-    const arrays = segs.filter(s => s.expr != null).map(s => toArr(evalLegadoSingle(html, s.expr, opts)))
+    const parts = segs.filter(s => s.expr != null).map(s => evalLegadoSingle(html, s.expr, opts))
+    if (parts.some(v => v && v.__unsupported)) return { __unsupported: expr }
+    const arrays = parts.map(toArr)
     const out = []
     const max = Math.max(0, ...arrays.map(a => a.length))
     for (let i = 0; i < max; i++) for (const a of arrays) if (a[i] !== undefined) out.push(a[i])
@@ -479,11 +679,9 @@ function applyRule(text, expr, opts = {}) {
   if (!expr) return undefined
   const s = String(expr)
   if (s.includes('||')) {
-    for (const part of s.split('||')) {
-      const v = evalOne(text, part, opts)
-      if (v && !(v && v.__unsupported)) return v
-    }
-    return undefined
+    const parts = s.split('||').map(p => evalOne(text, p, opts))
+    if (parts.some(v => v && v.__unsupported)) return { __unsupported: s }
+    return parts.find(v => v !== undefined && v !== '')
   }
   if (s.includes('&&')) {
     const vals = s.split('&&').map(p => evalOne(text, p, opts))
