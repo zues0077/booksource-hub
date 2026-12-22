@@ -906,10 +906,10 @@
       if (st === 'pending') risks.push('待审核')
       if (['dead', 'invalid'].includes(st)) risks.push('测活失败')
       if (e.resolved === false && h.dupHint) risks.push('重复待裁决')
-      if (e.blacklisted) risks.push('已拉黑')
-      if (e.disabled || s.enabled === false) risks.push('已停用')
       return { s, e, st, risks, checkedAt: h.checkedAt || h.at || 0 }
     }).filter(x => {
+      // 已停用 / 已拉黑 = 已处置完毕，所有 filter 分支都不再计入待办
+      if (x.e.disabled || x.s.enabled === false || x.e.blacklisted) return false
       if (filter === 'pending') return x.st === 'pending'
       if (filter === 'failed') return ['dead', 'invalid'].includes(x.st)
       if (filter === 'duplicate') return x.risks.includes('重复待裁决')

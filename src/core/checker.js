@@ -72,6 +72,25 @@ function withReason(detail, reason) {
   return reason ? String(detail || '') + '（' + reason + '）' : String(detail || '')
 }
 
+/** 4xx 响应头指纹：只取安全字段；set-cookie 只留 cookie 名（去值），全部脱敏，避免写凭据 */
+function headerFingerprint(res) {
+  const out = {}
+  const names = ['server', 'cf-ray', 'set-cookie', 'content-type', 'x-frame-options']
+  for (const n of names) {
+    let v = ''
+    try { v = res && res.headers && res.headers.get ? String(res.headers.get(n) || '') : '' } catch (e) { continue }
+    if (!v) continue
+    if (n === 'set-cookie') {
+      // 只留 cookie 名，丢掉 =值 及属性
+      const namesOnly = v.split(/[,;]/).map(x => x.split('=')[0].trim()).filter(Boolean).slice(0, 5)
+      out[n] = sanitizeDetail(namesOnly.join(','))
+    } else {
+      out[n] = sanitizeDetail(v.slice(0, 120))
+    }
+  }
+  return out
+}
+
 /**
  * JS 源域名兜底（方案 Top1，抄 Legado isDomainReachable + iatneh 合并规则）：
  *  1) node:net 裸 TCP 连 host:port（2s），判站点活着；
@@ -411,6 +430,22 @@ async function doSearch(source, keyword, cfg, mediaType, ctx) {
   }
   if (res.status !== 200) {
     const reason = classifyFailure({ httpStatus: res.status })
+    // 4xx 补采证据（阶段一，只补数据不改处置）：反爬伪装404 与真死404 要能分开。
+    // 401/403/429 已在上方单独判 blocked，这里覆盖其余 4xx（400/404/422...）。
+    if (res.status >= 400 && res.status < 500) {
+      let body = ''
+      try { body = await net.readText(res, Number(cfg.timeoutMs) || 15000) } catch (e) { /* 读不到维持原判，不崩、不改状态 */ }
+      const page = String(body || '').slice(0, 4000)
+      const snippet = sanitizeDetail(page.slice(0, 120))
+      const headers = headerFingerprint(res)
+      // 二次确认：命中挑战/反爬词 → blocked + anti_bot（仍非 ok/weak，不误当成活）
+      const antiBot = /captcha|验证码|access denied|just a moment|checking your browser|cloudflare|访问频繁|请稍后/i.test(page)
+      if (antiBot) {
+        return { status: 'blocked', detail: withReason('HTTP ' + res.status + ' 疑似反爬', 'anti_bot'), latencyMs, evidence: { httpStatus: res.status, failureReason: 'anti_bot', snippet, headers } }
+      }
+      // 未命中反爬：维持 dead + http_4xx 原判，只补 snippet/headers 证据
+      return { status: 'dead', detail: withReason('HTTP ' + res.status, reason), latencyMs, evidence: { httpStatus: res.status, failureReason: reason, snippet, headers } }
+    }
     return { status: 'dead', detail: withReason('HTTP ' + res.status, reason), latencyMs, evidence: { httpStatus: res.status, failureReason: reason } }
   }
 
@@ -421,7 +456,7 @@ async function doSearch(source, keyword, cfg, mediaType, ctx) {
   // 反假活：返回空壳 / 挑战页 / 静态列表
   const page = text.slice(0, 4000)
   if (/captcha|验证码|access denied|just a moment|checking your browser|cloudflare/i.test(page)) {
-    return { status: 'blocked', detail: '返回验证/挑战页（anti_bot）', latencyMs, evidence: { snippet: page.slice(0, 120), failureReason: 'anti_bot' } }
+    return { status: 'blocked', detail: '返回验证/挑战页（anti_bot）', latencyMs, evidence: { snippet: sanitizeDetail(page.slice(0, 120)), failureReason: 'anti_bot' } }
   }
 
   const extracted = rule.extractBookList(text, source.ruleSearch)
@@ -431,9 +466,9 @@ async function doSearch(source, keyword, cfg, mediaType, ctx) {
   const isText = !mediaType || mediaType === 'text'
   if (!extracted.items.length) {
     if (ctx.interactionSignal) {
-      return { status: 'needs_interaction', detail: '搜索可达但未提取到书单（疑似需登录/交互）', latencyMs, evidence: { snippet: page.slice(0, 120), failureReason: 'needs_interaction' } }
+      return { status: 'needs_interaction', detail: '搜索可达但未提取到书单（疑似需登录/交互）', latencyMs, evidence: { snippet: sanitizeDetail(page.slice(0, 120)), failureReason: 'needs_interaction' } }
     }
-    return { status: 'weak', detail: '搜索成功但未提取到书单（规则可能失配）', latencyMs, evidence: { snippet: page.slice(0, 120), failureReason: 'empty_result' } }
+    return { status: 'weak', detail: '搜索成功但未提取到书单（规则可能失配）', latencyMs, evidence: { snippet: sanitizeDetail(page.slice(0, 120)), failureReason: 'empty_result' } }
   }
   if (isText) {
     const kwNorm = String(keyword || '').slice(0, 4)

@@ -129,11 +129,32 @@ function cleanupRaw(maxAgeDays = 30, dryRun = false) {
   return report
 }
 
-/** 手动清理备份/原始快照，dryRun 预览 */
+/**
+ * 纯函数：按文件名日期轮转 health-YYYYMMDD.jsonl（不按 mtime，按数据日期）。
+ * @returns {removed:[], kept:number}
+ */
+function pruneHealthFiles(dir, maxAgeDays = 45, now = Date.now(), dryRun = false) {
+  const report = { removed: [], kept: 0 }
+  if (!dir || !fs.existsSync(dir)) return report
+  const days = Math.max(1, Number(maxAgeDays) || 45)
+  const cutoff = new Date(Number(now) - days * 24 * 3600 * 1000).toISOString().slice(0, 10).replace(/-/g, '')
+  for (const name of fs.readdirSync(dir)) {
+    const m = name.match(/^health-(\d{8})\.jsonl$/)
+    if (!m) continue
+    if (m[1] < cutoff) {
+      if (!dryRun) { try { fs.unlinkSync(path.join(dir, name)) } catch (e) {} }
+      report.removed.push(path.join('health', name))
+    } else report.kept++
+  }
+  return report
+}
+
+/** 手动清理备份/原始快照/健康证据，dryRun 预览 */
 function cleanupData(opts = {}) {
-  const report = { backups: { removed: [], kept: [] }, raw: { removed: [], kept: 0 } }
+  const report = { backups: { removed: [], kept: [] }, raw: { removed: [], kept: 0 }, health: { removed: [], kept: 0 } }
   if (opts.backups !== false) report.backups = rotateBackups(opts.keepBackups || 5, !!opts.dryRun)
   if (opts.raw !== false) report.raw = cleanupRaw(opts.rawMaxAgeDays || 30, !!opts.dryRun)
+  if (opts.health !== false) report.health = pruneHealthFiles(dataPath('health'), opts.healthMaxAgeDays || 45, Date.now(), !!opts.dryRun)
   return report
 }
 
@@ -209,5 +230,5 @@ function restoreBackup(file) {
 module.exports = {
   setDataDir, dataPath, ensureDirs, atomicWriteJson, readJson,
   loadPool, savePool, loadState, saveState, backupPool, rotateBackups, cleanupRaw, cleanupData,
-  appendHealthEvidence, loadedTodayIds, listBackups, restoreBackup
+  appendHealthEvidence, loadedTodayIds, listBackups, restoreBackup, pruneHealthFiles
 }

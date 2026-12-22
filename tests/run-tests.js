@@ -420,6 +420,40 @@ ta('doSearch 失败分类：403 打 anti_bot，超时打 timeout（mock）', asy
     net.resolveHostIps = orig.resolve; net.rateLimitAcquire = orig.rl; net.fetchWithTimeout = orig.fetch
   }
 })
+ta('doSearch 4xx 补证据：验证码页→blocked+anti_bot+snippet；正常页→dead+http_4xx+snippet+headers（脱敏）', async () => {
+  const orig = { resolve: net.resolveHostIps, rl: net.rateLimitAcquire, fetch: net.fetchWithTimeout, read: net.readText }
+  net.resolveHostIps = async () => ({ ok: true, ips: ['8.8.8.8'] })
+  net.rateLimitAcquire = async () => {}
+  const mkRes = (status, cookie) => ({
+    status, ok: false,
+    headers: { get: (n) => ({ server: 'nginx', 'cf-ray': 'abc-DEF', 'set-cookie': cookie || '', 'content-type': 'text/html; charset=utf-8', 'x-frame-options': 'SAMEORIGIN' }[n] || '') }
+  })
+  const src = { bookSourceUrl: 'https://c.example.com', searchUrl: 'https://c.example.com/s?q={{key}}' }
+  try {
+    net.fetchWithTimeout = async () => mkRes(404, 'session=SECRET123; Path=/')
+    net.readText = async () => '<html><body>请输入验证码 verification code 继续访问</body></html>'
+    const r = await checker.doSearch(src, 'k', { timeoutMs: 1000 }, 'text')
+    assert.equal(r.status, 'blocked', '验证码页应转 blocked')
+    assert.equal(r.evidence.failureReason, 'anti_bot')
+    assert.ok(r.evidence.snippet && r.evidence.snippet.includes('验证码'), '应写脱敏 snippet')
+    assert.ok(r.detail.includes('疑似反爬'))
+    net.readText = async () => '<html><body>404 Not Found - nothing here</body></html>'
+    const r2 = await checker.doSearch(src, 'k', { timeoutMs: 1000 }, 'text')
+    assert.equal(r2.status, 'dead', '正常404维持 dead')
+    assert.equal(r2.evidence.failureReason, 'http_4xx')
+    assert.ok(r2.evidence.snippet && r2.evidence.snippet.includes('404'), '应补 snippet')
+    assert.ok(r2.evidence.headers && r2.evidence.headers.server === 'nginx', '应补 headers 指纹')
+    assert.ok(!JSON.stringify(r2.evidence.headers).includes('SECRET123'), 'set-cookie 值必须脱敏，不留真实值')
+    assert.equal(r2.evidence.headers['set-cookie'], 'session,Path', 'set-cookie 只留 cookie 名')
+    net.fetchWithTimeout = async () => mkRes(422)
+    net.readText = async () => { throw new Error('body read fail') }
+    const r3 = await checker.doSearch(src, 'k', { timeoutMs: 1000 }, 'text')
+    assert.equal(r3.status, 'dead', '读 body 失败维持 dead')
+    assert.equal(r3.evidence.failureReason, 'http_4xx')
+  } finally {
+    net.readText = orig.read; net.resolveHostIps = orig.resolve; net.rateLimitAcquire = orig.rl; net.fetchWithTimeout = orig.fetch
+  }
+})
 ta('doSearch：残留301/302不判dead，归weak(redirect_unfollowed)', async () => {
   const orig = { resolve: net.resolveHostIps, rl: net.rateLimitAcquire, fetch: net.fetchWithTimeout }
   net.resolveHostIps = async () => ({ ok: true, ips: ['8.8.8.8'] })
@@ -1807,6 +1841,38 @@ t('store.cleanupRaw：过期快照清理但保留每上游最新一份', () => {
     assert.ok(fs.existsSync(latest), '最新一份必须保留')
     const rep = store.cleanupData({ dryRun: true })
     assert.ok(rep.raw && Array.isArray(rep.raw.removed), 'cleanupData 应返回 raw 清理报告')
+  } finally {
+    if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
+    store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))
+  }
+})
+t('store.pruneHealthFiles：按文件名日期轮转（45天），边界保留、dryRun 不删、cleanupData 集成', () => {
+  const fs = require('node:fs'), p = require('node:path'), os = require('node:os')
+  const td = fs.mkdtempSync(p.join(os.tmpdir(), 'bsh-health-'))
+  const hdir = p.join(td, 'health'); fs.mkdirSync(hdir, { recursive: true })
+  const oldDir = process.env.DATA_DIR
+  const now = Date.parse('2026-12-21T00:00:00.000Z')
+  try {
+    for (const f of ['health-20261101.jsonl', 'health-20261106.jsonl', 'health-20261105.jsonl', 'health-20261221.jsonl', 'notes.txt']) {
+      fs.writeFileSync(p.join(hdir, f), '[]\n')
+    }
+    // cutoff = 2026-12-21 减 45 天 = 2026-11-06；仅 20261101/20261105 早于 cutoff
+    const dry = store.pruneHealthFiles(hdir, 45, now, true)
+    assert.equal(dry.removed.length, 2, '应识别出 2 个过期文件（20261101/20261105）')
+    assert.equal(dry.kept, 2, '边界日与当天保留')
+    assert.ok(fs.existsSync(p.join(hdir, 'health-20261101.jsonl')), 'dryRun 不应真删')
+    // 真删
+    const r = store.pruneHealthFiles(hdir, 45, now, false)
+    assert.equal(r.removed.length, 2)
+    assert.ok(fs.existsSync(p.join(hdir, 'health-20261106.jsonl')), '边界日(=cutoff)应保留')
+    assert.ok(fs.existsSync(p.join(hdir, 'notes.txt')), '非 health 文件不受影响')
+    assert.ok(!fs.existsSync(p.join(hdir, 'health-20261101.jsonl')), '旧文件应删')
+    // cleanupData 集成：report.health 结构 + health:false 开关
+    process.env.DATA_DIR = td; store.setDataDir(td)
+    const rep = store.cleanupData({ backups: false, raw: false, dryRun: true })
+    assert.ok(rep.health && Array.isArray(rep.health.removed) && typeof rep.health.kept === 'number', 'cleanupData 应返回 health 报告')
+    const rep2 = store.cleanupData({ backups: false, raw: false, health: false, dryRun: true })
+    assert.deepEqual(rep2.health, { removed: [], kept: 0 }, 'health:false 应跳过轮转')
   } finally {
     if (oldDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = oldDir
     store.setDataDir(process.env.DATA_DIR || p.join(__dirname, '..', 'data'))
