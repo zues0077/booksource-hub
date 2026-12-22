@@ -284,6 +284,86 @@ function taskEnd(detail, err) {
   taskState.error = err ? String(err && err.message || err).slice(0, 200) : ''
 }
 
+// ---------- 档1 变化摘要（只读）：采集时间 + 测活 ok→失效变化，数据不可靠时 available:false ----------
+// 正常→失效口径：ok/weak 视为"正常"，只有 dead/invalid 算"真失效"。
+// 刻意排除 blocked：blocked=本机测不通（风控/私网/缺网），≠源坏，与前端脚注/徽章口径一致，避免误导用户以为源失效。
+const CHANGE_OK = new Set(['ok', 'weak'])
+const CHANGE_DEAD = new Set(['dead', 'invalid'])
+
+/**
+ * 从 health jsonl 还原"相邻两次同 id 的 ok/weak→真失效(dead/invalid)"变化数；blocked 不计（本机测不了≠源坏）。
+ * 行字段见 checker.js:872（id/checkedAt/status）。读不到或无法解析返回 available:false，绝不编造。
+ */
+function computeChangesSummary(ctx) {
+  const c = ctx || {}
+  const S = c.store || store
+  const F = c.fs || fs
+  const P = c.path || path
+  const days = Math.max(1, Math.min(90, Number(c.days || 7) || 7))
+  // 采集：只有 lastCollect 是真实落盘数据；added/updated 未落盘历史，明确给 null
+  let state = {}
+  try { state = S.loadState() || {} } catch (e) {}
+  const lastCollectAt = Number(state.lastCollect) || 0
+  const collect = {
+    available: !!lastCollectAt,
+    lastCollectAt,
+    added: null,   // 未落盘，不虚构
+    updated: null,
+    reason: lastCollectAt ? '' : '尚无采集记录'
+  }
+  // 测活变化
+  const health = { available: false, okToFailed: 0, sample: [], reason: '' }
+  try {
+    const dir = S.dataPath('health')
+    if (!F.existsSync(dir)) { health.reason = '无健康记录目录'; return { ok: true, collect, health } }
+    const cutoff = new Date(Date.now() - (days - 1) * 86400000).toISOString().slice(0, 10).replace(/-/g, '')
+    let files = F.readdirSync(dir).filter(f => /^health-\d{8}\.jsonl$/.test(f)).sort()
+    files = files.filter(f => f.slice(7, 15) >= cutoff)
+    if (!files.length) { health.reason = '回溯期内无健康记录'; return { ok: true, collect, health } }
+    const byId = new Map()
+    for (const f of files) {
+      let text = ''
+      try { text = F.readFileSync(P.join(dir, f), 'utf8') } catch (e) { continue }
+      for (const line of text.split(/\r?\n/)) {
+        if (!line.trim()) continue
+        let r
+        try { r = JSON.parse(line) } catch (e) { continue }
+        if (!r || typeof r !== 'object') continue
+        const id = String(r.id || r.url || '')
+        const status = String(r.status || '')
+        const at = Number(r.checkedAt) || 0
+        if (!id || !status || !at) continue
+        const arr = byId.get(id) || []
+        arr.push({ at, status })
+        byId.set(id, arr)
+      }
+    }
+    let okToFailed = 0
+    const sample = []
+    for (const [id, arr] of byId) {
+      arr.sort((a, b) => a.at - b.at)
+      for (let i = 1; i < arr.length; i++) {
+        if (CHANGE_OK.has(arr[i - 1].status) && CHANGE_DEAD.has(arr[i].status)) {
+          okToFailed++
+          if (sample.length < 20) sample.push({ id, from: arr[i - 1].status, to: arr[i].status, at: arr[i].at })
+        }
+      }
+    }
+    health.available = true
+    health.okToFailed = okToFailed
+    health.sample = sample
+  } catch (e) {
+    health.reason = '健康记录解析失败：' + String(e && e.message || e).slice(0, 80)
+  }
+  return { ok: true, collect, health }
+}
+
+/** 代理健康直观摘要：无代理 none / 全冷却 cooldown / 至少一个可用 ok。纯函数，便于单测。 */
+function proxyHealthStatus(proxies) {
+  const vals = Object.values(proxies || {})
+  return vals.length === 0 ? 'none' : (vals.some(h => h && h.usable !== false) ? 'ok' : 'cooldown')
+}
+
 // ---------- 订阅访问统计：内存累加 + 定时落盘（避免每次订阅请求写盘） ----------
 const publishAccess = new Map()
 const publishAccessFile = store.dataPath('stats', 'publish-access.jsonl')
@@ -1692,13 +1772,20 @@ const routes = {
   // 通用任务进度（只读）：采集/测活当前状态
   'GET /api/task/status': async () => taskSnapshot(),
 
+  // 档1 变化摘要（只读）：本轮采集时间 + 测活 ok→失效变化；数据不可靠时对应 available:false
+  'GET /api/changes/summary': async () => {
+    try { return computeChangesSummary() }
+    catch (e) { return { ok: false, error: String(e && e.message || e).slice(0, 200) } }
+  },
+
   // 代理/通道健康快照（只读）：契约第三、四节，供前端与排查用；core 未导出时优雅降级
-  'GET /api/proxy/health': async () => ({
-    ok: true,
-    proxies: typeof net.getProxyHealth === 'function' ? net.getProxyHealth() : {},
-    channels: typeof net.getChannelStats === 'function' ? net.getChannelStats() : null,
-    preferred: typeof net.getPreferredChannel === 'function' ? net.getPreferredChannel() : null
-  }),
+  'GET /api/proxy/health': async () => {
+    const proxies = typeof net.getProxyHealth === 'function' ? net.getProxyHealth() : {}
+    const channels = typeof net.getChannelStats === 'function' ? net.getChannelStats() : null
+    const preferred = typeof net.getPreferredChannel === 'function' ? net.getPreferredChannel() : null
+    const status = proxyHealthStatus(proxies)
+    return { ok: true, status, proxies, channels, preferred }
+  },
 
   // 协作式取消：collectAll/checkAll 无中断钩子，当前只记录请求，不硬杀任务
   'POST /api/task/cancel': async () => {
@@ -2216,4 +2303,4 @@ if (!process.env.BSH_NO_LISTEN) server.listen(PORT, '0.0.0.0', () => {
 })
 
 // 导出纯函数供离线单测（鉴权分支），不影响生产运行
-module.exports = { safeEqual, checkBasicAuth, isPublicPath, routes, summarizeCollect, computePublishPreview, normalizeUpstreamUrl, findDuplicateUpstream, rssKey, mergeCollected }
+module.exports = { safeEqual, checkBasicAuth, isPublicPath, routes, summarizeCollect, computePublishPreview, normalizeUpstreamUrl, findDuplicateUpstream, rssKey, mergeCollected, computeChangesSummary, proxyHealthStatus }

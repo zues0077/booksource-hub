@@ -41,7 +41,10 @@
   }
   function statusBadge(st) {
     const [label, cls] = STATUS_MAP[st] || [st || '未知', 'gray']
-    return `<span class="badge ${cls}">${esc(label)}</span>`
+    let tip = ''
+    if (['blocked', 'uncheckable'].includes(st)) tip = '本机/容器测不通（代理·反爬·DNS），不代表源坏了；发布给您的订阅不含此状态。'
+    else if (['needs_interaction', 'unsupported', 'js_error'].includes(st)) tip = '需交互/规则引擎判不了，未作结论；不计入停用或拉黑。'
+    return `<span class="badge ${cls}"${tip ? ` title="${esc(tip)}"` : ''}>${esc(label)}</span>`
   }
 
   // ---------- 主题 ----------
@@ -120,6 +123,47 @@
         $('ovUpstreamHealth').innerHTML = rows.length ? rows.join('') : '暂无已入库的上游数据'
       }
     } catch (e) { $('ovUpstreamHealth').textContent = '上游健康加载失败' }
+    loadProxyHealth()
+    loadChangesSummary()
+  }
+  // 通道健康：常态一行折叠（正常），仅 cooldown 显示熔断提示；接口不通/无代理则整块隐藏
+  async function loadProxyHealth() {
+    const card = $('ovProxyCard'), box = $('ovProxyHealth')
+    if (!card || !box) return
+    try {
+      const r = await api.proxyHealth()
+      if (!r || r.ok === false || !r.proxies) { card.style.display = 'none'; return }
+      // 优先用后端顶层 status（none/ok/cooldown），最稳，不依赖 proxies 内部字段
+      if (r.status === 'none') { card.style.display = 'none'; return }
+      if (r.status === 'cooldown') {
+        box.innerHTML = '⚠️ 通道健康：代理处于熔断冷却，已临时走直连'
+      } else {
+        const pref = r.preferred || (r.channels && r.channels.preferred)
+        box.innerHTML = '通道健康：正常' + (pref ? ` · 当前偏好 ${esc(pref)}` : '')
+      }
+      card.style.display = ''
+    } catch (_) { card.style.display = 'none' }
+  }
+  // 本轮变化：后端只在 health 有 ok→失效时给数；采集 added/updated 明确为 null 不编造。
+  // 无数据时整块隐藏（写日志即可），不弹不报。
+  async function loadChangesSummary() {
+    const card = $('ovChangeCard'), box = $('ovChanges')
+    if (!card || !box) return
+    try {
+      const r = await api.changesSummary()
+      if (!r || r.ok === false) { card.style.display = 'none'; return }
+      const h = r.health || {}
+      const c = r.collect || {}
+      if (h.available !== true || !(h.okToFailed > 0)) { card.style.display = 'none'; return }
+      const parts = [`正常→失效 ${Number(h.okToFailed) || 0} 条`]
+      // 上次采集时间仅作辅助信息，不单独触发显示
+      if (c.available && c.lastCollectAt) {
+        const d = new Date(c.lastCollectAt)
+        parts.push(`上次采集 ${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`)
+      }
+      box.innerHTML = parts.join(' · ')
+      card.style.display = ''
+    } catch (_) { card.style.display = 'none' }
   }
   // 统计展示适配批次4口径：新字段 fetched/added/updated/skipped.reasons/failed.reason；
   // 后端未切过来时回退旧字段，实在没有就原样 JSON，保证不白屏。
@@ -1159,6 +1203,7 @@
   }
   let publishAccessStats = null // GET /api/stats/publish-access 结果（URL/文件名 → 次数），取不到则静默不显示
   let publishSubscribe = null // 当前 manifest.subscribe（用于「功能」角标判定）
+  let publishManifest = null // 当前 manifest（用于发布状态元数据行）
   let lastPublishUrls = {} // 最近一次渲染用的 urls，供访问次数异步回填重渲染
   function subEntry(label, url, key) {
     const sec = (publishSubscribe && publishSubscribe[key] && publishSubscribe[key].section) || ''
@@ -1176,8 +1221,9 @@
         <a class="ghost sub-scheme" href="yuedu://booksource/importonline?src=${encodeURIComponent(url)}" title="Legado 一键导入">一键导入</a>
       </div></div>`
   }
-  function renderPublishGroups(urls, subscribe) {
+  function renderPublishGroups(urls, subscribe, manifest) {
     if (subscribe !== undefined) publishSubscribe = subscribe
+    if (manifest !== undefined) publishManifest = manifest
     lastPublishUrls = urls || {}
     const box = $('subGroups'); if (!box) return
     const wasMoreOpen = $('subMoreBody') && $('subMoreBody').style.display !== 'none'
@@ -1194,8 +1240,17 @@
         <div class="page-head" style="margin-bottom:8px"><div><h3 style="font-size:15px;margin:0">${esc(g.title)}</h3><div class="sub">${esc(g.hint)}</div></div></div>
         ${entries}</div>`
     }
+    // 发布状态元小区：常驻一行（条数 · 版本指纹前8 · 生成时间），拿不到就只显示有值的部分
+    let metaHtml = ''
+    const mf = publishManifest || {}
+    const sf = mf.files && mf.files['sources.json'] || {}
+    const metaParts = []
+    if (sf.count != null) metaParts.push(`条数 ${Number(sf.count) || 0}`)
+    if (sf.sha256) metaParts.push(`指纹 ${esc(String(sf.sha256).slice(0, 8))}`)
+    if (mf.generated_at) metaParts.push(`生成于 ${esc(String(mf.generated_at).slice(0, 16).replace('T', ' '))}`)
+    if (metaParts.length) metaHtml = `<div class="sub" style="margin-bottom:10px;font-size:11px">发布状态：${metaParts.join(' · ')}${mf.blocked ? ' · <span style="color:#c66">已拦截，保留上一版</span>' : ''}</div>`
     // 首屏四组常显
-    let html = SUB_GROUPS.map(groupHtml).join('')
+    let html = metaHtml + SUB_GROUPS.map(groupHtml).join('')
     // 次级区：默认收起，点标题才展开（明确点击，不是藏垃圾）
     html += `<div class="sub-more" id="subMoreWrap">
       <button class="sub-more-toggle" id="subMoreToggle" aria-expanded="false">更多订阅（女频 / 待测 / 仅发现） ▾</button>
@@ -1241,7 +1296,7 @@
         $('pubResult').innerHTML = `发布成功：${esc((mf.release_id) || '')}　书源 ${cnt} 条。下方订阅链接已刷新。`
         toast('发布完成')
       }
-      renderPublishGroups(r.urls || {}, r.manifest && r.manifest.subscribe)
+      renderPublishGroups(r.urls || {}, r.manifest && r.manifest.subscribe, r.manifest)
       loadPublishAccess()
     }
     e.target.disabled = false
@@ -1249,6 +1304,10 @@
   // 一进页面就用固定路径渲染（未发布时也能复制链接；发布后 urls 刷新）
   renderPublishGroups({})
   loadPublishAccess()
+  // 已发布元数据（公开 manifest.json）：只用于发布状态元小区，取不到不显示
+  fetch(location.origin + '/publish/manifest.json').then(r => r.ok ? r.json() : null)
+    .then(mf => { if (mf && mf.files) { publishManifest = mf; renderPublishGroups(lastPublishUrls, publishSubscribe, mf) } })
+    .catch(() => {})
 
   // ===== 发布前变更预览（只读，不强制发布） =====
   const PREVIEW_KIND = { bookSource: '书源', rssSource: '订阅', replaceRule: '规则', tts: '朗读', sources: '书源', rss: '订阅', rules: '规则' }

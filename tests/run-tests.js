@@ -4842,6 +4842,105 @@ console.log('\n隐私防护:')
     ], '入库保留原始 sourceUrl 写法，不被归一改写')
   })
 
+  console.log('\n档1 变化摘要（只读）:')
+  t('computeChangesSummary：从 health jsonl 还原相邻 ok→失效，采集时间真实', () => {
+    const d = n => { const x = new Date(Date.now() - n * 86400000).toISOString().slice(0, 10).replace(/-/g, ''); return 'health-' + x + '.jsonl' }
+    const files = {}
+    files[d(1)] = [
+      JSON.stringify({ id: 'u1', status: 'ok', checkedAt: 1000 }),
+      JSON.stringify({ id: 'u2', status: 'ok', checkedAt: 1001 })
+    ].join('\n')
+    files[d(0)] = [
+      JSON.stringify({ id: 'u1', status: 'dead', checkedAt: 900000000001 }),
+      JSON.stringify({ id: 'u2', status: 'ok', checkedAt: 900000000002 }),
+      '坏行'
+    ].join('\n')
+    const ctx = {
+      store: { loadState: () => ({ lastCollect: 123456 }), dataPath: (...p) => p.join('/') },
+      fs: {
+        existsSync: () => true,
+        readdirSync: () => Object.keys(files),
+        readFileSync: f => files[String(f).split('/').pop()] || ''
+      },
+      path: { join: (...p) => p.join('/') }
+    }
+    const r = webAuth.computeChangesSummary(ctx)
+    assert.equal(r.ok, true)
+    assert.equal(r.collect.available, true)
+    assert.equal(r.collect.lastCollectAt, 123456)
+    assert.equal(r.collect.added, null, 'added 未落盘不虚构')
+    assert.equal(r.collect.updated, null)
+    assert.equal(r.health.available, true)
+    assert.equal(r.health.okToFailed, 1, 'u1 ok→dead 一次；u2 一直 ok 不计')
+    assert.equal(r.health.sample[0].id, 'u1')
+  })
+  t('computeChangesSummary：无数据/无采集记录时 available:false，不编造', () => {
+    const ctx = {
+      store: { loadState: () => ({}), dataPath: () => '/x' },
+      fs: { existsSync: () => false },
+      path: { join: (...p) => p.join('/') }
+    }
+    const r = webAuth.computeChangesSummary(ctx)
+    assert.equal(r.collect.available, false)
+    assert.equal(r.collect.lastCollectAt, 0)
+    assert.equal(r.health.available, false)
+    assert.ok(r.health.reason, '给出不可用原因')
+  })
+  t('computeChangesSummary：weak→dead 算1、weak→blocked 不算、ok→invalid 算1', () => {
+    const d = n => { const x = new Date(Date.now() - n * 86400000).toISOString().slice(0, 10).replace(/-/g, ''); return 'health-' + x + '.jsonl' }
+    const files = {}
+    files[d(1)] = [
+      JSON.stringify({ id: 'u1', status: 'weak', checkedAt: 1000 }),
+      JSON.stringify({ id: 'u2', status: 'weak', checkedAt: 1001 }),
+      JSON.stringify({ id: 'u3', status: 'ok', checkedAt: 1002 })
+    ].join('\n')
+    files[d(0)] = [
+      JSON.stringify({ id: 'u1', status: 'dead', checkedAt: 900000000001 }),   // 算
+      JSON.stringify({ id: 'u2', status: 'blocked', checkedAt: 900000000002 }), // 不算：本机测不了≠源坏
+      JSON.stringify({ id: 'u3', status: 'invalid', checkedAt: 900000000003 })  // 算
+    ].join('\n')
+    const ctx = {
+      store: { loadState: () => ({}), dataPath: (...p) => p.join('/') },
+      fs: { existsSync: () => true, readdirSync: () => Object.keys(files), readFileSync: f => files[String(f).split('/').pop()] || '' },
+      path: { join: (...p) => p.join('/') }
+    }
+    const r = webAuth.computeChangesSummary(ctx)
+    assert.equal(r.health.okToFailed, 2, 'weak→dead 与 ok→invalid 各1；weak→blocked 排除')
+    assert.deepEqual(r.health.sample.map(x => x.id).sort(), ['u1', 'u3'])
+  })
+  t('proxyHealthStatus：三态 none/ok/cooldown 判定正确', () => {
+    const f = webAuth.proxyHealthStatus
+    assert.equal(f({}), 'none')
+    assert.equal(f({ 'http://p': { usable: true } }), 'ok')
+    assert.equal(f({ 'http://p': { usable: false } }), 'cooldown')
+    assert.equal(f({ a: { usable: false }, b: { usable: true } }), 'ok', '任一可用即 ok')
+  })
+  await rt('GET /api/proxy/health：status 三态正确且保留 proxies/channels/preferred（向后兼容）', async () => {
+    const net = require('../src/core/net')
+    const orig = { gph: net.getProxyHealth, gcs: net.getChannelStats, gpc: net.getPreferredChannel }
+    const route = webAuth.routes['GET /api/proxy/health']
+    try {
+      net.getProxyHealth = () => ({})
+      let r = await route()
+      assert.equal(r.status, 'none'); assert.equal(r.ok, true)
+
+      net.getProxyHealth = () => ({ 'http://p': { usable: true } })
+      net.getChannelStats = () => ({ proxy: { ok: 1 }, direct: { ok: 0 } })
+      net.getPreferredChannel = () => 'proxy'
+      r = await route()
+      assert.equal(r.status, 'ok')
+      assert.deepEqual(r.proxies, { 'http://p': { usable: true } }, '原字段 proxies 保留')
+      assert.deepEqual(r.channels, { proxy: { ok: 1 }, direct: { ok: 0 } }, '原字段 channels 保留')
+      assert.equal(r.preferred, 'proxy', '原字段 preferred 保留')
+
+      net.getProxyHealth = () => ({ 'http://p': { usable: false } })
+      r = await route()
+      assert.equal(r.status, 'cooldown')
+    } finally {
+      net.getProxyHealth = orig.gph; net.getChannelStats = orig.gcs; net.getPreferredChannel = orig.gpc
+    }
+  })
+
   console.log(`\n结果: ${pass} 通过 / ${fail} 失败`)
   process.exit(fail ? 1 : 0)
 })()

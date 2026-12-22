@@ -61,6 +61,14 @@
         <h3>上游健康</h3>
         <div id="ovUpstreamHealth" class="sub">加载中…</div>
       </div>
+      <div class="card" id="ovChangeCard" style="display:none">
+        <h3>本轮变化</h3>
+        <div id="ovChanges" class="sub"></div>
+      </div>
+      <div class="card" id="ovProxyCard" style="display:none">
+        <h3>通道健康</h3>
+        <div id="ovProxyHealth" class="sub"></div>
+      </div>
     </section>
 
     <!-- 书源 -->
@@ -106,6 +114,7 @@
         <div class="sub" id="srcCheckResult" style="margin-top:6px"></div>
         <div id="srcTableView">
           <table><thead><tr><th>名称</th><th>类型</th><th>分组标签</th><th>状态</th><th>延迟</th><th>来源</th><th>操作</th></tr></thead><tbody id="srcBody"></tbody></table>
+          <div class="sub" style="margin:6px 0;font-size:11px">受限/拦截=本机测不了（代理·反爬·DNS），≠源坏；真死源已单列。悬浮状态徽章看详情。</div>
           <div class="pager" id="srcPager"></div>
         </div>
         <div id="srcSiteView" style="display:none">
