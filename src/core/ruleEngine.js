@@ -177,7 +177,9 @@ function parseLegadoSelector(sel) {
     const inner = exclude ? body.slice(1) : body
     if (inner.includes(':')) {
       const seg = inner.split(':').map(x => x === '' ? '' : Number(x))
-      const a = seg[0], b = seg[1], step = Number.isFinite(seg[2]) && seg[2] !== 0 ? seg[2] : 1
+      const a = seg[0], b = seg[1]
+      // 显式 step（可为负）；缺省传 undefined，交给 applyLegadoIndexes 按 start>end 自动判负步进
+      const step = seg[2] !== undefined && seg[2] !== '' && Number.isFinite(seg[2]) && seg[2] !== 0 ? seg[2] : undefined
       return { selectors: s ? s.split(/\s+/) : [], indexes: { slice: [a, b, step] }, exclude }
     }
     indexes = inner.split(',').map(x => Number(x)).filter(Number.isFinite)
@@ -197,7 +199,9 @@ function parseLegadoSelector(sel) {
       const n = Number(tk.slice(1))
       if (!indexes.includes(n)) indexes.push(n)
     }
-    return { selectors: s ? s.split(/\s+/) : [], indexes, exclude }
+    // .N.M 多点索引按数值升序（官方语义）；逗号形式保书写顺序（[-1,0] → [c,a]）
+    const sortAsc = /^\./.test(tail) && tokens.filter(t => t.startsWith('.')).length > 1
+    return { selectors: s ? s.split(/\s+/) : [], indexes, exclude, sortAsc }
   }
   return { selectors: s ? s.split(/\s+/) : [], indexes: null, exclude }
 }
@@ -209,12 +213,21 @@ function applyLegadoIndexes(nodes, spec) {
   const resolve = n => n < 0 ? len + n : n
   let idxs = []
   if (spec.indexes && spec.indexes.slice && !Array.isArray(spec.indexes) && Array.isArray(spec.indexes.slice)) {
-    const [a, b, step] = spec.indexes.slice
+    const [a, b, explicitStep] = spec.indexes.slice
     const start = a === '' ? 0 : resolve(a)
     const end = b === '' ? len : resolve(b)
-    for (let i = Math.max(0, start); i < Math.min(len, end); i += step) idxs.push(i)
+    const step = explicitStep !== undefined ? explicitStep : (start > end ? -1 : 1)
+    if (step > 0) {
+      const upper = Math.min(len, end)
+      for (let i = Math.max(0, start); i < upper; i += step) idxs.push(i)
+    } else if (step < 0) {
+      // 反向：官方 [-1:0] / [2:0] 的右端 0 含索引 0（取到头），其余右端为 exclusive 下界
+      const lower = b === 0 || b === '' ? 0 : Math.max(0, end + 1)
+      for (let i = Math.min(len - 1, start); i >= lower; i += step) idxs.push(i)
+    }
   } else {
-    for (const raw of spec.indexes) {
+    const rawList = spec.sortAsc ? spec.indexes.slice().sort((x, y) => x - y) : spec.indexes
+    for (const raw of rawList) {
       const i = resolve(raw)
       if (i >= 0 && i < len) idxs.push(i)
     }

@@ -222,6 +222,21 @@ t('Legado方言：tag.a[-1,0] → 按索引给定顺序', () => {
 t('Legado方言：tag.a[!0,-1] → 排除0和末位', () => {
   assert.equal(rule.cssSelect(LEG_P, 'tag.a[!0,-1]'), 'B')
 })
+t('Legado方言：tag.a[-1:0] → 官方反向全部（区间形式三元素反转）', () => {
+  assert.deepEqual(rule.cssSelect(LEG_P, 'tag.a[-1:0]'), ['C', 'B', 'A'])
+})
+t('Legado方言：tag.a[2:0] → start>end 自动负步进', () => {
+  assert.deepEqual(rule.cssSelect(LEG_P, 'tag.a[2:0]'), ['C', 'B', 'A'])
+})
+t('Legado方言：tag.a[0:3:2] → 正向步长2', () => {
+  assert.deepEqual(rule.cssSelect(LEG_P, 'tag.a[0:3:2]'), ['A', 'C'])
+})
+t('Legado方言：tag.a[2:0:-1] → 显式负步长', () => {
+  assert.deepEqual(rule.cssSelect(LEG_P, 'tag.a[2:0:-1]'), ['C', 'B', 'A'])
+})
+t('Legado方言：tag.a.2.0 → 多点索引按数值升序', () => {
+  assert.deepEqual(rule.cssSelect(LEG_P, 'tag.a.2.0'), ['A', 'C'])
+})
 t('Legado方言：@css: 标记 unsupported，不按简单CSS乱抓', () => {
   const r = rule.cssSelect(LEG_HTML, '@css:.row > span a')
   assert.ok(r && r.__unsupported, '应返回 __unsupported，实际 ' + JSON.stringify(r))
